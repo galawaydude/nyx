@@ -1,0 +1,29 @@
+[package]
+name = "nyx-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+argon2.workspace = true
+bip39.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+curve25519-dalek.workspace = true
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+hmac.workspace = true
+libc.workspace = true
+ml-kem.workspace = true
+rand.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true

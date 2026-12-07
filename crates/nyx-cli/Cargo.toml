@@ -1,0 +1,29 @@
+[package]
+name = "nyx-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nyx"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+nyx-broker = { path = "../nyx-broker" }
+nyx-core = { path = "../nyx-core" }
+nyx-crypto = { path = "../nyx-crypto" }
+nyx-send = { path = "../nyx-send" }
+nyx-store = { path = "../nyx-store" }
+nyx-sync = { path = "../nyx-sync" }
+rand_core.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,974 @@
+#![forbid(unsafe_code)]
+
+//! Background Unix-socket daemon holding unlocked device keys in page-locked RAM,
+//! enforcing `SO_PEERCRED` + `TaintTable` isolation, auto-lock, and encrypted activity auditing.
+
+use crate::proto::{
+    DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, FieldHistoryEntry, ItemDetail,
+    ItemSummary, ResolvedSecret, VaultSummary,
+};
+use anyhow::{Context, Result};
+use nyx_broker::proc_guard::{ProcId, TaintTable, proc_exe_name};
+use nyx_core::fold::{SecretRef, VaultView};
+use nyx_core::frame::{EpochBundle, FrameBody, MemberOp, SignedFrame, VaultId};
+use nyx_core::health::audit_items;
+use nyx_core::item::{DataOp, FieldValue, ItemId, ItemKind};
+use nyx_core::membership::MembershipState;
+use nyx_core::totp::TotpConfig;
+use nyx_crypto::kdf::PassphraseSealed;
+use nyx_crypto::keys::{DeviceIdentity, RecoveryRoot};
+use nyx_crypto::mem::LockedSecret;
+use nyx_store::activity::{ActivityKind, ActivityLog, ActivityRow};
+use nyx_store::device::{DeviceStatePayload, DeviceStore};
+use nyx_store::vault_store::VaultStore;
+use nyx_sync::remote::{DirObjectStore, sync_with_remote};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, Notify};
+
+struct UnlockedSession {
+    device_root: LockedSecret<32>,
+    identity: DeviceIdentity,
+    state: DeviceStatePayload,
+    state_gen: u64,
+    passphrase_slot: PassphraseSealed,
+    last_active: Instant,
+}
+
+struct DaemonInner {
+    data_dir: PathBuf,
+    device_store: DeviceStore,
+    session: Option<UnlockedSession>,
+    taint: TaintTable,
+}
+
+impl DaemonInner {
+    fn check_idle_lock(&mut self) {
+        if let Some(ref s) = self.session {
+            let timeout = Duration::from_secs(s.state.unlock_timeout_secs.max(30));
+            if s.last_active.elapsed() > timeout {
+                self.session = None;
+            }
+        }
+    }
+
+    fn log_activity(
+        &self,
+        kind: ActivityKind,
+        caller_pid: Option<u32>,
+        vault: Option<String>,
+        target: impl Into<String>,
+        detail: impl Into<String>,
+        outcome: impl Into<String>,
+    ) {
+        if let Some(ref s) = self.session {
+            if let Ok(log) = ActivityLog::open(self.device_store.device_dir(), &s.device_root) {
+                let _ = log.append(&ActivityRow {
+                    timestamp_unix: now_unix(),
+                    kind,
+                    caller_pid,
+                    caller_exe: caller_pid.and_then(proc_exe_name),
+                    vault,
+                    target: target.into(),
+                    detail: detail.into(),
+                    outcome: outcome.into(),
+                });
+            }
+        }
+    }
+
+    fn resolve_vault_id(&self, name_or_id: Option<&str>) -> std::result::Result<VaultId, DaemonResponse> {
+        let Some(ref s) = self.session else {
+            return Err(err_resp("locked", "vault is locked; run `nyx unlock`"));
+        };
+        match name_or_id {
+            None => s
+                .state
+                .default_vault
+                .ok_or_else(|| err_resp("no-vault", "no default vault configured")),
+            Some(q) => {
+                if let Ok(vid) = VaultId::from_hex(q) {
+                    if s.state.vault_names.contains_key(&vid) {
+                        return Ok(vid);
+                    }
+                }
+                for (vid, vname) in &s.state.vault_names {
+                    if vname.eq_ignore_ascii_case(q) || vid.to_hex().starts_with(&q.to_ascii_lowercase()) {
+                        return Ok(*vid);
+                    }
+                }
+                Err(err_resp("not-found", &format!("vault '{q}' not found")))
+            }
+        }
+    }
+
+    fn load_vault(
+        &self,
+        vid: VaultId,
+    ) -> std::result::Result<(VaultStore, MembershipState, VaultView), DaemonResponse> {
+        let Some(ref s) = self.session else {
+            return Err(err_resp("locked", "vault is locked"));
+        };
+        let store = VaultStore::open(&self.data_dir, vid)
+            .map_err(|e| err_resp("store", &e.to_string()))?;
+        let mf = store
+            .read_member_frames()
+            .map_err(|e| err_resp("store", &e.to_string()))?;
+        let membership = MembershipState::resolve(&mf)
+            .map_err(|e| err_resp("core", &e.to_string()))?;
+        let keys = membership.derive_epoch_keys(s.identity.kem_secret());
+        let df = store
+            .read_data_frames()
+            .map_err(|e| err_resp("store", &e.to_string()))?;
+        let view = VaultView::fold(&membership, &df, &keys)
+            .map_err(|e| err_resp("core", &e.to_string()))?;
+        Ok((store, membership, view))
+    }
+
+    fn write_data_ops(
+        &self,
+        vid: VaultId,
+        ops: &[DataOp],
+    ) -> std::result::Result<(), DaemonResponse> {
+        let Some(ref s) = self.session else {
+            return Err(err_resp("locked", "vault is locked"));
+        };
+        let (store, membership, view) = self.load_vault(vid)?;
+        let keys = membership.derive_epoch_keys(s.identity.kem_secret());
+        if let Some(reason) = membership.check_parking(s.identity.sign_id(), &keys) {
+            return Err(err_resp("parked", &format!("writes parked: {reason:?}")));
+        }
+        let role = membership.role_of(s.identity.sign_id());
+        if !role.is_some_and(|r| r.can_write_items()) {
+            return Err(err_resp("forbidden", "device role cannot modify vault items"));
+        }
+        let cur_ep = membership.current_epoch;
+        let ep_key = keys
+            .get(&cur_ep)
+            .ok_or_else(|| err_resp("missing-key", "missing current epoch key"))?;
+
+        let mut clock = view.clock;
+        let next_seq = clock.0.get(&s.identity.sign_id()).copied().unwrap_or(0) + 1;
+        clock.tick(s.identity.sign_id(), next_seq);
+
+        let frame = SignedFrame::sign_data_ops(
+            &s.identity,
+            vid,
+            next_seq,
+            view.heads.into_iter().collect(),
+            cur_ep,
+            ep_key,
+            clock,
+            ops,
+        )
+        .map_err(|e| err_resp("core", &e.to_string()))?;
+        store
+            .append_data_frame(&frame)
+            .map_err(|e| err_resp("store", &e.to_string()))?;
+        Ok(())
+    }
+}
+
+pub fn socket_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon.sock")
+}
+
+/// Run the Nyx Unix-socket daemon until stopped.
+pub async fn run_daemon(data_dir: PathBuf) -> Result<()> {
+    nyx_broker::proc_guard::harden_current_process();
+    let device_store = DeviceStore::new(&data_dir)?;
+    let sock = socket_path(&data_dir);
+    if sock.exists() {
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    let listener = UnixListener::bind(&sock).context("bind daemon.sock")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let state = Arc::new(Mutex::new(DaemonInner {
+        data_dir,
+        device_store,
+        session: None,
+        taint: TaintTable::default(),
+    }));
+    let shutdown = Arc::new(Notify::new());
+
+    loop {
+        tokio::select! {
+            _ = shutdown.notified() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                let st = state.clone();
+                let sd = shutdown.clone();
+                tokio::spawn(async move {
+                    let _ = handle_client(stream, st, sd).await;
+                });
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&sock);
+    Ok(())
+}
+
+async fn handle_client(
+    stream: UnixStream,
+    state: Arc<Mutex<DaemonInner>>,
+    shutdown: Arc<Notify>,
+) -> Result<()> {
+    let caller_pid = stream.peer_cred().ok().and_then(|c| c.pid()).map(|p| p as u32);
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+
+    while reader.read_line(&mut line).await? > 0 {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            line.clear();
+            continue;
+        }
+        let req: DaemonRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let resp = err_resp("bad-request", &e.to_string());
+                send_resp(&mut write_half, &resp).await?;
+                line.clear();
+                continue;
+            }
+        };
+
+        let should_stop = matches!(req, DaemonRequest::Stop);
+        let resp = dispatch_request(&state, req, caller_pid).await;
+        send_resp(&mut write_half, &resp).await?;
+        line.clear();
+
+        if should_stop {
+            shutdown.notify_waiters();
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn send_resp(w: &mut tokio::net::unix::OwnedWriteHalf, resp: &DaemonResponse) -> Result<()> {
+    let mut json = serde_json::to_string(resp)?;
+    json.push('\n');
+    w.write_all(json.as_bytes()).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+async fn dispatch_request(
+    state: &Arc<Mutex<DaemonInner>>,
+    req: DaemonRequest,
+    caller_pid: Option<u32>,
+) -> DaemonResponse {
+    let mut inner = state.lock().await;
+    inner.check_idle_lock();
+
+    // Enforce process-tree taint: descendants of `nyx run` may ONLY call `Status`, `RunUntaint`, or `RecordBrokerAudit`.
+    let allowed_while_tainted = matches!(
+        req,
+        DaemonRequest::Status
+            | DaemonRequest::RunUntaint { .. }
+            | DaemonRequest::RecordBrokerAudit { .. }
+    );
+    if !allowed_while_tainted {
+        if let Some(pid) = caller_pid {
+            if inner.taint.is_tainted(pid) {
+                return err_resp(
+                    "forbidden",
+                    "process is running inside `nyx run` taint boundary and cannot access daemon secrets",
+                );
+            }
+        }
+    }
+
+    match req {
+        DaemonRequest::Status => {
+            let initialized = inner.device_store.is_initialized();
+            let (unlocked, device_name, device_id, vault_count) = match &inner.session {
+                Some(s) => (
+                    true,
+                    Some(s.state.device_name.clone()),
+                    Some(s.identity.sign_id().short_hex()),
+                    s.state.vault_names.len(),
+                ),
+                None => (false, None, None, 0),
+            };
+            DaemonResponse::Status {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                initialized,
+                unlocked,
+                device_name,
+                device_id,
+                vault_count,
+            }
+        }
+        DaemonRequest::Stop => {
+            inner.session = None;
+            DaemonResponse::Ok {
+                message: Some("daemon stopping".into()),
+            }
+        }
+        DaemonRequest::Unlock { passphrase } => {
+            match inner.device_store.unlock(passphrase.as_bytes()) {
+                Ok((device_root, identity, dev_state, state_gen, passphrase_slot)) => {
+                    inner.session = Some(UnlockedSession {
+                        device_root,
+                        identity,
+                        state: dev_state,
+                        state_gen,
+                        passphrase_slot,
+                        last_active: Instant::now(),
+                    });
+                    inner.log_activity(
+                        ActivityKind::Unlock,
+                        caller_pid,
+                        None,
+                        "device",
+                        "passphrase unlock",
+                        "ok",
+                    );
+                    DaemonResponse::Ok {
+                        message: Some("unlocked".into()),
+                    }
+                }
+                Err(e) => err_resp("unlock-failed", &e.to_string()),
+            }
+        }
+        DaemonRequest::Lock => {
+            inner.log_activity(ActivityKind::Lock, caller_pid, None, "device", "explicit lock", "ok");
+            inner.session = None;
+            DaemonResponse::Ok {
+                message: Some("locked".into()),
+            }
+        }
+        DaemonRequest::VaultList => {
+            let Some(ref mut s) = inner.session else {
+                return err_resp("locked", "vault is locked");
+            };
+            s.last_active = Instant::now();
+            let default_vid = s.state.default_vault;
+            let entries: Vec<(VaultId, String)> = s
+                .state
+                .vault_names
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect();
+            let mut vaults = Vec::new();
+            for (vid, name) in entries {
+                if let Ok((_, m, v)) = inner.load_vault(vid) {
+                    vaults.push(VaultSummary {
+                        id: vid.to_hex(),
+                        name,
+                        is_default: default_vid == Some(vid),
+                        item_count: v.live_items().len(),
+                        current_epoch: m.current_epoch,
+                        member_count: m.active_members.len(),
+                    });
+                }
+            }
+            DaemonResponse::Vaults { vaults }
+        }
+        DaemonRequest::VaultCreate { name } => {
+            let DaemonInner {
+                data_dir,
+                device_store,
+                session,
+                ..
+            } = &mut *inner;
+            let Some(s) = session.as_mut() else {
+                return err_resp("locked", "vault is locked");
+            };
+            s.last_active = Instant::now();
+            let vid = VaultId::random();
+            let rec = RecoveryRoot::generate();
+            let mnemonic = match rec.to_mnemonic() {
+                Ok(m) => m,
+                Err(e) => return err_resp("crypto", &e.to_string()),
+            };
+            let (ep0, _) = match EpochBundle::mint(
+                vid,
+                0,
+                &[s.identity.kem_secret().public(), rec.kem_secret().public()],
+                None,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_resp("crypto", &e.to_string()),
+            };
+            let create = match SignedFrame::sign_device(
+                &s.identity,
+                vid,
+                1,
+                vec![],
+                FrameBody::Member(MemberOp::Create {
+                    vault_name: name.clone(),
+                    creator: s.identity.public_bundle(),
+                    creator_name: s.state.device_name.clone(),
+                    recovery: rec.public_bundle(),
+                    initial_epoch: ep0,
+                }),
+            ) {
+                Ok(f) => f,
+                Err(e) => return err_resp("core", &e.to_string()),
+            };
+            let store = match VaultStore::open(data_dir, vid) {
+                Ok(st) => st,
+                Err(e) => return err_resp("store", &e.to_string()),
+            };
+            if let Err(e) = store.append_member_frame(&create) {
+                return err_resp("store", &e.to_string());
+            }
+            s.state.vault_names.insert(vid, name.clone());
+            if s.state.default_vault.is_none() {
+                s.state.default_vault = Some(vid);
+            }
+            match device_store.save_state(
+                s.state_gen,
+                s.passphrase_slot.clone(),
+                &s.device_root,
+                &s.state,
+            ) {
+                Ok(new_gen) => s.state_gen = new_gen,
+                Err(e) => return err_resp("store", &e.to_string()),
+            }
+            DaemonResponse::VaultCreated {
+                vault_id: vid.to_hex(),
+                name,
+                recovery_mnemonic: mnemonic.to_string(),
+            }
+        }
+        DaemonRequest::VaultCompact { vault } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match VaultStore::open(&inner.data_dir, vid).and_then(|s| s.compact()) {
+                Ok((generation, digest)) => DaemonResponse::Ok {
+                    message: Some(format!("compacted to gen-{generation}.pack ({})", hex::encode(&digest[..8]))),
+                },
+                Err(e) => err_resp("store", &e.to_string()),
+            }
+        }
+        DaemonRequest::ItemAdd {
+            vault,
+            kind,
+            title,
+            fields,
+            tags,
+            favorite,
+            expires_day,
+            rotation_days,
+        } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            if let Some(ref mut s) = inner.session {
+                s.last_active = Instant::now();
+            }
+            let item_kind = match ItemKind::parse(&kind) {
+                Ok(k) => k,
+                Err(e) => return err_resp("invalid-kind", &e.to_string()),
+            };
+            let id = ItemId::random();
+            let mut typed_fields = BTreeMap::new();
+            for (k, v) in fields {
+                let ft = item_kind.default_field_type(&k);
+                typed_fields.insert(k, FieldValue::typed(ft, v));
+            }
+            let op = DataOp::CreateItem {
+                id,
+                kind: item_kind,
+                title: title.clone(),
+                fields: typed_fields,
+                tags,
+                favorite,
+                created_day: Some(today_ymd()),
+                expires_day,
+                rotation_days,
+            };
+            if let Err(r) = inner.write_data_ops(vid, &[op]) {
+                return r;
+            }
+            DaemonResponse::ItemAdded {
+                id: id.to_hex(),
+                title,
+            }
+        }
+        DaemonRequest::ItemList {
+            vault,
+            query,
+            deleted,
+        } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let (_, _, view) = match inner.load_vault(vid) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let q = query.unwrap_or_default();
+            let source = if deleted {
+                view.deleted_items()
+            } else {
+                view.live_items()
+            };
+            let items = source
+                .into_iter()
+                .filter(|i| i.matches_query(&q))
+                .map(summarize_item)
+                .collect();
+            DaemonResponse::Items { items }
+        }
+        DaemonRequest::ItemGet {
+            vault,
+            query,
+            reveal,
+        } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            if let Some(ref mut s) = inner.session {
+                s.last_active = Instant::now();
+            }
+            let (_, _, view) = match inner.load_vault(vid) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let item = match view.find_item(&query) {
+                Ok(i) => i,
+                Err(e) => return err_resp("not-found", &e.to_string()),
+            };
+            let mut fields = BTreeMap::new();
+            for (k, fv) in &item.fields {
+                if fv.is_secret() && !reveal {
+                    fields.insert(k.clone(), "••••••••".into());
+                } else {
+                    fields.insert(
+                        k.clone(),
+                        fv.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("<binary {} bytes>", fv.value.len())),
+                    );
+                }
+            }
+            if reveal {
+                inner.log_activity(
+                    ActivityKind::ResolveRead,
+                    caller_pid,
+                    Some(view.vault_name.clone()),
+                    item.display_label(),
+                    "show --reveal",
+                    "ok",
+                );
+            }
+            DaemonResponse::Item {
+                detail: ItemDetail {
+                    summary: summarize_item(item),
+                    fields,
+                },
+            }
+        }
+        DaemonRequest::ItemEdit {
+            vault,
+            query,
+            title,
+            fields,
+            favorite,
+        } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let (_, _, view) = match inner.load_vault(vid) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let item = match view.find_item(&query) {
+                Ok(i) => i.clone(),
+                Err(e) => return err_resp("not-found", &e.to_string()),
+            };
+            let mut ops = Vec::new();
+            if let Some(t) = title {
+                ops.push(DataOp::SetTitle { id: item.id, title: t });
+            }
+            if let Some(fav) = favorite {
+                ops.push(DataOp::SetFavorite {
+                    id: item.id,
+                    favorite: fav,
+                });
+            }
+            for (k, v) in fields {
+                let ft = item.kind.default_field_type(&k);
+                ops.push(DataOp::SetField {
+                    id: item.id,
+                    name: k,
+                    value: FieldValue::typed(ft, v),
+                    changed_day: Some(today_ymd()),
+                });
+            }
+            if ops.is_empty() {
+                return err_resp("no-changes", "nothing to update");
+            }
+            if let Err(r) = inner.write_data_ops(vid, &ops) {
+                return r;
+            }
+            DaemonResponse::Ok {
+                message: Some(format!("updated {}", item.display_label())),
+            }
+        }
+        DaemonRequest::ItemDelete { vault, query } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let (_, _, view) = match inner.load_vault(vid) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let item = match view.find_item(&query) {
+                Ok(i) => i.clone(),
+                Err(e) => return err_resp("not-found", &e.to_string()),
+            };
+            if let Err(r) = inner.write_data_ops(
+                vid,
+                &[DataOp::SoftDelete {
+                    id: item.id,
+                    deleted_day: Some(today_ymd()),
+                }],
+            ) {
+                return r;
+            }
+            DaemonResponse::Ok {
+                message: Some(format!("moved {} to Recently Deleted", item.display_label())),
+            }
+        }
+        DaemonRequest::ItemRestore { vault, query } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let (_, _, view) = match inner.load_vault(vid) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let q = query.to_ascii_lowercase();
+            let target = view
+                .deleted_items()
+                .into_iter()
+                .find(|i| i.title.eq_ignore_ascii_case(&query) || i.id.to_hex().starts_with(&q))
+                .cloned();
+            let Some(item) = target else {
+                return err_resp("not-found", &format!("no deleted item matching '{query}'"));
+            };
+            if let Err(r) = inner.write_data_ops(vid, &[DataOp::Restore { id: item.id }]) {
+                return r;
+            }
+            DaemonResponse::Ok {
+                message: Some(format!("restored {}", item.display_label())),
+            }
+        }
+        DaemonRequest::ItemHistory { vault, query } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let (_, _, view) = match inner.load_vault(vid) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let item = match view.find_item(&query) {
+                Ok(i) => i,
+                Err(e) => return err_resp("not-found", &e.to_string()),
+            };
+            let mut entries = Vec::new();
+            for (fname, revs) in &item.history {
+                for r in revs {
+                    entries.push(FieldHistoryEntry {
+                        field: fname.clone(),
+                        author: r.author.short_hex(),
+                        seq: r.seq,
+                        changed_day: r.changed_day.clone(),
+                        present: r.value.is_some(),
+                    });
+                }
+            }
+            DaemonResponse::History { entries }
+        }
+        DaemonRequest::ItemCode { vault, query } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let (_, _, view) = match inner.load_vault(vid) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let item = match view.find_item(&query) {
+                Ok(i) => i,
+                Err(e) => return err_resp("not-found", &e.to_string()),
+            };
+            let otp_raw = item
+                .fields
+                .get("otp")
+                .or_else(|| item.fields.get("totp"))
+                .and_then(|f| f.as_str());
+            let Some(otp_str) = otp_raw else {
+                return err_resp("no-otp", "item has no otp/totp field");
+            };
+            match TotpConfig::parse(otp_str) {
+                Ok(cfg) => {
+                    let c = cfg.generate_at(now_unix());
+                    DaemonResponse::Code {
+                        code: c.code,
+                        period: c.period,
+                        remaining_secs: c.remaining_secs,
+                    }
+                }
+                Err(e) => err_resp("totp-error", &e.to_string()),
+            }
+        }
+        DaemonRequest::Health { vault } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let (_, _, view) = match inner.load_vault(vid) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let live = view.live_items();
+            let report = audit_items(&live, &today_ymd());
+            DaemonResponse::Health { report }
+        }
+        DaemonRequest::ResolveRefs { refs, purpose } => {
+            let mut secrets = Vec::with_capacity(refs.len());
+            let kind = match purpose.as_str() {
+                "run" => ActivityKind::ResolveRun,
+                "inject" => ActivityKind::ResolveInject,
+                _ => ActivityKind::ResolveRead,
+            };
+            for raw_ref in &refs {
+                let parsed = match SecretRef::parse(raw_ref) {
+                    Ok(p) => p,
+                    Err(e) => return err_resp("invalid-ref", &e.to_string()),
+                };
+                let vid = match inner.resolve_vault_id(parsed.vault.as_deref()) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                let (_, _, view) = match inner.load_vault(vid) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                let item = match view.find_item(&parsed.item) {
+                    Ok(i) => i,
+                    Err(e) => return err_resp("not-found", &e.to_string()),
+                };
+                let Some(fv) = item.fields.get(&parsed.field) else {
+                    let available: Vec<&str> = item.fields.keys().map(String::as_str).collect();
+                    return err_resp(
+                        "field-not-found",
+                        &format!(
+                            "field '{}' not on '{}'; available: {}",
+                            parsed.field,
+                            item.display_label(),
+                            available.join(", ")
+                        ),
+                    );
+                };
+                let val = if fv.field_type == nyx_core::item::FieldType::Otp {
+                    let otp_str = fv.as_str().unwrap_or("");
+                    match TotpConfig::parse(otp_str) {
+                        Ok(cfg) => cfg.generate_at(now_unix()).code,
+                        Err(e) => return err_resp("totp-error", &e.to_string()),
+                    }
+                } else {
+                    match fv.as_str() {
+                        Some(s) => s.to_string(),
+                        None => return err_resp("binary-field", "binary field cannot resolve as text"),
+                    }
+                };
+                inner.log_activity(
+                    kind.clone(),
+                    caller_pid,
+                    Some(view.vault_name.clone()),
+                    format!("{}/{}", item.display_label(), parsed.field),
+                    format!("purpose={purpose}"),
+                    "ok",
+                );
+                secrets.push(ResolvedSecret {
+                    reference: raw_ref.clone(),
+                    vault: view.vault_name.clone(),
+                    item_title: item.display_label(),
+                    field: parsed.field,
+                    value: val,
+                });
+            }
+            DaemonResponse::Resolved { secrets }
+        }
+        DaemonRequest::RunTaint {
+            run_id,
+            pid,
+            start_time,
+        } => {
+            inner.taint.register(run_id, ProcId { pid, start_time });
+            DaemonResponse::Ok {
+                message: Some("tainted".into()),
+            }
+        }
+        DaemonRequest::RunUntaint {
+            run_id,
+            pid,
+            start_time,
+        } => {
+            if inner.taint.unregister(&run_id, ProcId { pid, start_time }) {
+                DaemonResponse::Ok {
+                    message: Some("untainted".into()),
+                }
+            } else {
+                err_resp("forbidden", "caller does not own taint run id")
+            }
+        }
+        DaemonRequest::RecordBrokerAudit {
+            route_alias,
+            method,
+            path,
+            status,
+            latency_ms,
+            redacted_count,
+            outcome,
+        } => {
+            let kind = if outcome.contains("deny") {
+                ActivityKind::BrokerPolicyDeny
+            } else {
+                ActivityKind::BrokerHttpRequest
+            };
+            inner.log_activity(
+                kind,
+                caller_pid,
+                None,
+                format!("{route_alias} {method} {path}"),
+                format!("status={status} latency_ms={latency_ms} redacted={redacted_count}"),
+                outcome,
+            );
+            DaemonResponse::Ok { message: None }
+        }
+        DaemonRequest::Activity { limit } => {
+            let Some(ref s) = inner.session else {
+                return err_resp("locked", "vault is locked");
+            };
+            match ActivityLog::open(inner.device_store.device_dir(), &s.device_root)
+                .and_then(|l| l.read_recent(limit))
+            {
+                Ok(rows) => DaemonResponse::Activity { rows },
+                Err(e) => err_resp("store", &e.to_string()),
+            }
+        }
+        DaemonRequest::SyncRemoteDir { vault, remote_dir } => {
+            let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let store = match VaultStore::open(&inner.data_dir, vid) {
+                Ok(s) => s,
+                Err(e) => return err_resp("store", &e.to_string()),
+            };
+            let mut remote = match DirObjectStore::open(&remote_dir) {
+                Ok(r) => r,
+                Err(e) => return err_resp("remote", &e.to_string()),
+            };
+            let DaemonInner {
+                device_store,
+                session,
+                ..
+            } = &mut *inner;
+            let Some(s) = session.as_mut() else {
+                return err_resp("locked", "vault is locked");
+            };
+            let mut anchor: BTreeSet<_> = s
+                .state
+                .rollback_anchors
+                .get(&vid)
+                .map(|(_, hs)| hs.iter().copied().collect())
+                .unwrap_or_default();
+            match sync_with_remote(&store, &mut remote, &mut anchor) {
+                Ok(rep) => {
+                    s.state
+                        .rollback_anchors
+                        .insert(vid, (0, anchor.into_iter().collect()));
+                    if let Ok(new_gen) = device_store.save_state(
+                        s.state_gen,
+                        s.passphrase_slot.clone(),
+                        &s.device_root,
+                        &s.state,
+                    ) {
+                        s.state_gen = new_gen;
+                    }
+                    DaemonResponse::SyncReport {
+                        pushed_members: rep.pushed_members,
+                        pulled_members: rep.pulled_members,
+                        pushed_data: rep.pushed_data,
+                        pulled_data: rep.pulled_data,
+                    }
+                }
+                Err(e) => err_resp("sync-error", &e.to_string()),
+            }
+        }
+    }
+}
+
+fn summarize_item(i: &nyx_core::item::ItemView) -> ItemSummary {
+    ItemSummary {
+        id: i.id.to_hex(),
+        short_id: i.id.short_hex(),
+        kind: i.kind.as_str().into(),
+        title: i.display_label(),
+        favorite: i.favorite,
+        tags: i.tags.values().cloned().collect(),
+        field_names: i.fields.keys().cloned().collect(),
+        deleted: i.deleted,
+        expires_day: i.expires_day.clone(),
+    }
+}
+
+fn err_resp(code: &str, msg: &str) -> DaemonResponse {
+    DaemonResponse::Error {
+        code: code.into(),
+        message: msg.into(),
+    }
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn today_ymd() -> String {
+    let days = (now_unix() / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + i64::from(mo <= 2);
+    format!("{yr:04}-{mo:02}-{d:02}")
+}

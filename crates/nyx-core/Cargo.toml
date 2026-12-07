@@ -1,0 +1,24 @@
+[package]
+name = "nyx-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+ciborium.workspace = true
+data-encoding.workspace = true
+hex.workspace = true
+hmac.workspace = true
+nyx-crypto = { path = "../nyx-crypto" }
+rand_core.workspace = true
+serde.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+zxcvbn.workspace = true

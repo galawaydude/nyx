@@ -1,0 +1,22 @@
+[package]
+name = "nyx-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ciborium.workspace = true
+hex.workspace = true
+nyx-core = { path = "../nyx-core" }
+nyx-crypto = { path = "../nyx-crypto" }
+nyx-store = { path = "../nyx-store" }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
