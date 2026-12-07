@@ -196,6 +196,9 @@ pub struct RemoteSyncReport {
     pub pushed_data: usize,
     pub pulled_data: usize,
     pub quarantined_objects: usize,
+    /// Unanchored frame hashes declared by a peer's signed head that are absent from the remote
+    /// (surfaced as withholding warnings without allowing a rogue peer to DoS other devices, H9).
+    pub missing_peer_refs: Vec<(KeyId, FrameHash)>,
 }
 
 /// Synchronize a `VaultStore` with a blind remote object store, checking both local anchors AND
@@ -330,12 +333,27 @@ pub fn sync_with_remote<R: BlindObjectStore>(
     }
 
     // 4. H9: Verify all active members' signed DeviceHead statements on remote!
-    //    Detects withholding even of frames this device NEVER previously observed!
+    //    - Deleting any previously anchored active peer's head file triggers RemoteRollbackDetected!
+    //    - Missing hashes declared by a peer are recorded in `missing_peer_refs` without letting a
+    //      single rogue member DoS sync for all other devices!
     let all_members = store.read_member_frames()?;
     if let Ok(membership) = MembershipState::resolve_for_vault(Some(vid), &all_members) {
-        let remote_heads = remote.list(&h_prefix)?;
-        for hkey in remote_heads {
-            let Some(raw) = remote.get(&hkey)? else {
+        let remote_heads: BTreeSet<String> = remote.list(&h_prefix)?.into_iter().collect();
+
+        // Detect deletion of any anchored active device's head file!
+        for &anchored_peer in anchor.device_max_seq.keys() {
+            if membership.is_active_member(anchored_peer) {
+                let expected = format!("{h_prefix}{}.head", anchored_peer.to_hex());
+                if !remote_heads.contains(&expected) {
+                    return Err(SyncError::RemoteRollbackDetected(format!(
+                        "remote deleted device head {expected}"
+                    )));
+                }
+            }
+        }
+
+        for hkey in &remote_heads {
+            let Some(raw) = remote.get(hkey)? else {
                 continue;
             };
             let Ok(signed_head) = ciborium::from_reader::<SignedDeviceHead, _>(raw.as_slice()) else {
@@ -357,22 +375,27 @@ pub fn sync_with_remote<R: BlindObjectStore>(
                     )));
                 }
             }
+            let is_self = identity.is_some_and(|d| d.sign_id() == hp.author);
             for mh in &hp.member_wire_hashes {
                 if !known_m_wire.contains(mh) {
-                    return Err(SyncError::RemoteRollbackDetected(format!(
-                        "remote withheld member frame {} declared by {}",
-                        mh.short_hex(),
-                        hp.author.short_hex()
-                    )));
+                    if is_self {
+                        return Err(SyncError::RemoteRollbackDetected(format!(
+                            "remote withheld own member frame {}",
+                            mh.short_hex()
+                        )));
+                    }
+                    report.missing_peer_refs.push((hp.author, *mh));
                 }
             }
             for dh in &hp.data_wire_hashes {
                 if !known_d_wire.contains(dh) {
-                    return Err(SyncError::RemoteRollbackDetected(format!(
-                        "remote withheld data frame {} declared by {}",
-                        dh.short_hex(),
-                        hp.author.short_hex()
-                    )));
+                    if is_self {
+                        return Err(SyncError::RemoteRollbackDetected(format!(
+                            "remote withheld own data frame {}",
+                            dh.short_hex()
+                        )));
+                    }
+                    report.missing_peer_refs.push((hp.author, *dh));
                 }
             }
             anchor.device_max_seq.insert(hp.author, hp.head_seq);

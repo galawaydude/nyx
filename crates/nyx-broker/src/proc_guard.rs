@@ -34,26 +34,73 @@ pub fn enable_child_subreaper() {
     }
 }
 
-/// Check whether `root` still has any surviving descendant processes (reaped via subreaper).
+/// Collect all live descendant PIDs of `root` (excluding `root.pid` itself).
 #[cfg(target_os = "linux")]
-pub fn has_live_descendants(root: ProcId) -> bool {
+pub fn list_live_descendants(root: ProcId) -> Vec<u32> {
+    let mut pids = Vec::new();
     let Ok(proc_dir) = std::fs::read_dir("/proc") else {
-        return false;
+        return pids;
     };
     for entry in proc_dir.flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
         if pid != root.pid && is_descendant_of(pid, root) {
-            return true;
+            pids.push(pid);
         }
     }
-    false
+    pids
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn has_live_descendants(_root: ProcId) -> bool {
-    false
+pub fn list_live_descendants(_root: ProcId) -> Vec<u32> {
+    Vec::new()
+}
+
+/// Terminate (SIGTERM, then SIGKILL) and reap every surviving subreaped descendant of `root`.
+/// Returns `true` only when ZERO live descendants remain (C5(b)).
+#[cfg(target_os = "linux")]
+pub fn terminate_all_descendants(root: ProcId) -> bool {
+    let reap = || unsafe {
+        while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
+    };
+
+    reap();
+    let pids = list_live_descendants(root);
+    if pids.is_empty() {
+        return true;
+    }
+    for &pid in &pids {
+        unsafe {
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        reap();
+        if list_live_descendants(root).is_empty() {
+            return true;
+        }
+    }
+    for _ in 0..5 {
+        let remaining = list_live_descendants(root);
+        if remaining.is_empty() {
+            return true;
+        }
+        for pid in remaining {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        reap();
+    }
+    list_live_descendants(root).is_empty()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn terminate_all_descendants(_root: ProcId) -> bool {
+    true
 }
 
 #[cfg(target_os = "linux")]

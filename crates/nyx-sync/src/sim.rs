@@ -297,7 +297,8 @@ mod tests {
         assert_eq!(rep2.quarantined_objects, 1);
 
         // Remote deletes ONE data frame -> Alice detects rollback against her anchor,
-        // AND even a fresh Charlie (empty anchor, never saw the frame!) detects withholding via Alice's signed DeviceHead!
+        // AND a fresh Charlie (empty anchor, never saw the frame!) sees Alice's missing ref in `missing_peer_refs`
+        // without being DoS'd if a rogue peer advertises a nonexistent hash!
         let d_keys = remote.list(&format!("{}/d/", vid.to_hex())).unwrap();
         let real_d_key = d_keys
             .iter()
@@ -314,14 +315,26 @@ mod tests {
         let mut fresh_charlie_anchor = RemoteAnchor::default();
         let charlie_fresh = SimNode::new(vid);
         charlie_fresh.store.append_member_frame(&create).unwrap();
-        let err_c = sync_with_remote(
+        let rep_c = sync_with_remote(
+            &charlie_fresh.store,
+            &mut remote,
+            &mut fresh_charlie_anchor,
+            None,
+        )
+        .unwrap();
+        assert!(!rep_c.missing_peer_refs.is_empty());
+
+        // Remote deletes Alice's signed head file -> Charlie detects head deletion via anchored `device_max_seq`!
+        let alice_head_key = format!("{}/h/{}.head", vid.to_hex(), alice.id.sign_id().to_hex());
+        remote.delete(&alice_head_key).unwrap();
+        let err_del_head = sync_with_remote(
             &charlie_fresh.store,
             &mut remote,
             &mut fresh_charlie_anchor,
             None,
         );
         assert!(matches!(
-            err_c,
+            err_del_head,
             Err(crate::SyncError::RemoteRollbackDetected(_))
         ));
     }

@@ -1212,4 +1212,335 @@ mod tests {
             Some("carol-legit-v1")
         ); // R6 defeated & pre-demotion edit preserved!
     }
+
+    #[test]
+    fn poc_n1_n4_n6_all_defeated() {
+        let alice = DeviceIdentity::generate();
+        let bob = DeviceIdentity::generate();
+        let carol = DeviceIdentity::generate();
+        let rec0 = RecoveryRoot::generate();
+        let rec1 = RecoveryRoot::generate();
+        let rec_evil = RecoveryRoot::generate();
+
+        let (f0, vid, k0) =
+            SignedFrame::create_vault(&alice, &rec0, "citadel".into(), "alice".into()).unwrap();
+        let h0 = f0.hash();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+        let ep0_id = m0.current_epoch_id;
+
+        // Alice adds Bob as Owner
+        let f_add_bob = SignedFrame::sign_device(
+            &alice,
+            vid,
+            2,
+            vec![h0],
+            FrameBody::Member(MemberOp::Add {
+                member: bob.public_bundle(),
+                role: MemberRole::Owner,
+                device_name: "bob".into(),
+                join_consent: sign_join_consent(&bob, vid, MemberRole::Owner),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(bob.kem_secret().public(), &wrap_aad(ep0_id), &*k0)
+                        .unwrap(),
+                )),
+            }),
+        )
+        .unwrap();
+        let h_bob = f_add_bob.hash();
+
+        // Bob adds Carol (Editor) AND rotates to Epoch 1!
+        let f_bob_add_carol = SignedFrame::sign_device(
+            &bob,
+            vid,
+            1,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::Add {
+                member: carol.public_bundle(),
+                role: MemberRole::Editor,
+                device_name: "carol".into(),
+                join_consent: sign_join_consent(&carol, vid, MemberRole::Editor),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(
+                        carol.kem_secret().public(),
+                        &wrap_aad(ep0_id),
+                        &*k0,
+                    )
+                    .unwrap(),
+                )),
+            }),
+        )
+        .unwrap();
+        let h_carol = f_bob_add_carol.hash();
+
+        let (ep1, k1) = EpochBundle::mint(
+            1,
+            &[
+                alice.kem_secret().public(),
+                bob.kem_secret().public(),
+                carol.kem_secret().public(),
+                rec0.kem_secret().public(),
+            ],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let ep1_id = ep1.id();
+        let f_bob_rot1 = SignedFrame::sign_device(
+            &bob,
+            vid,
+            2,
+            vec![h_carol],
+            FrameBody::Member(MemberOp::RotateEpoch { new_epoch: ep1 }),
+        )
+        .unwrap();
+        let h_rot1 = f_bob_rot1.hash();
+
+        // RecoveryRoot removes Alice at Epoch 2 (descending from Bob's Epoch 1 rotation!)
+        let (ep2, k2) = EpochBundle::mint(
+            2,
+            &[
+                bob.kem_secret().public(),
+                carol.kem_secret().public(),
+                rec0.kem_secret().public(),
+            ],
+            Some((ep1_id, &k1)),
+        )
+        .unwrap();
+        let ep2_id = ep2.id();
+        let f_rec_rm_alice = SignedFrame::sign_recovery(
+            &rec0,
+            vid,
+            1,
+            vec![h_rot1],
+            FrameBody::Member(MemberOp::Remove {
+                target: alice.sign_id(),
+                cutoff_data_head: None,
+                new_epoch: ep2,
+            }),
+        )
+        .unwrap();
+        let h_rm_alice = f_rec_rm_alice.hash();
+
+        // N1 PoC: Revoked Creator Alice backdates Remove(Bob) at [h_bob] (epoch 1)!
+        // MUST NOT void Bob's epoch 1 rotation, MUST NOT evict Carol, MUST NOT revive Alice!
+        let (ep_alice_evil, _) =
+            EpochBundle::mint(1, &[alice.kem_secret().public(), rec0.kem_secret().public()], Some((ep0_id, &k0)))
+                .unwrap();
+        let f_alice_backdate_rm_bob = SignedFrame::sign_device(
+            &alice,
+            vid,
+            3,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::Remove {
+                target: bob.sign_id(),
+                cutoff_data_head: None,
+                new_epoch: ep_alice_evil,
+            }),
+        )
+        .unwrap();
+
+        let m_n1 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[
+                f0.clone(),
+                f_add_bob.clone(),
+                f_bob_add_carol.clone(),
+                f_bob_rot1.clone(),
+                f_rec_rm_alice.clone(),
+                f_alice_backdate_rm_bob,
+            ],
+        )
+        .unwrap();
+        assert!(!m_n1.is_active_member(alice.sign_id())); // N1 defeated: Alice stays removed!
+        assert!(m_n1.is_active_member(bob.sign_id())); // Bob survives!
+        assert!(m_n1.is_active_member(carol.sign_id())); // Carol (added by Bob) survives!
+        assert_eq!(m_n1.current_epoch(), 2);
+
+        // N4 PoC: rec0 legitimately rotates recovery to rec1 at [h_rm_alice] (epoch 3, seq=10).
+        // Retired/compromised rec0 then backdates RotateRecovery(rec_evil) at [h0] (epoch 1, seq=1)!
+        // Legitimate rotation MUST win and rec_evil MUST NOT become recovery root!
+        let (ep3, _k3) = EpochBundle::mint(
+            3,
+            &[
+                bob.kem_secret().public(),
+                carol.kem_secret().public(),
+                rec1.kem_secret().public(),
+            ],
+            Some((ep2_id, &k2)),
+        )
+        .unwrap();
+        let f_rot_rec_good = SignedFrame::sign_recovery(
+            &rec0,
+            vid,
+            10,
+            vec![h_rm_alice],
+            FrameBody::Member(MemberOp::RotateRecovery {
+                new_recovery: rec1.public_bundle(),
+                new_epoch: ep3,
+            }),
+        )
+        .unwrap();
+        let (ep_rec_evil, _) = EpochBundle::mint(
+            1,
+            &[alice.kem_secret().public(), rec_evil.kem_secret().public()],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let f_rot_rec_backdate = SignedFrame::sign_recovery(
+            &rec0,
+            vid,
+            1, // lower seq!
+            vec![h0],
+            FrameBody::Member(MemberOp::RotateRecovery {
+                new_recovery: rec_evil.public_bundle(),
+                new_epoch: ep_rec_evil,
+            }),
+        )
+        .unwrap();
+
+        let m_n4 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[
+                f0.clone(),
+                f_add_bob.clone(),
+                f_bob_add_carol.clone(),
+                f_bob_rot1.clone(),
+                f_rec_rm_alice.clone(),
+                f_rot_rec_backdate,
+                f_rot_rec_good.clone(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(m_n4.recovery_root.sign_key, rec1.sign_id()); // N4 defeated!
+
+        // N6 PoC: Editor Carol writes d1, Bob demotes Carol -> Reader (pinning d1), Carol forges
+        // d_forged while demoted (citing old member_heads=[h_carol]), then Bob promotes Carol BACK to Editor!
+        // d_forged MUST remain rejected, while d1 (before demotion) and d_after_prom (citing >= h_prom) MUST succeed!
+        let item_id = ItemId::random();
+        let mut f_init = BTreeMap::new();
+        f_init.insert("password".into(), FieldValue::secret("carol-before-demote"));
+        let d1 = SignedFrame::sign_data_ops(
+            &carol,
+            vid,
+            1,
+            vec![],
+            vec![h_carol],
+            ep0_id,
+            &k0,
+            &[DataOp::CreateItem {
+                id: item_id,
+                kind: ItemKind::Login,
+                title: "Cloud".into(),
+                fields: f_init,
+                tags: vec![],
+                favorite: false,
+                created_day: None,
+                expires_day: None,
+                rotation_days: None,
+            }],
+        )
+        .unwrap();
+
+        let f_demote_carol = SignedFrame::sign_device(
+            &bob,
+            vid,
+            3,
+            vec![h_rm_alice],
+            FrameBody::Member(MemberOp::SetRole {
+                target: carol.sign_id(),
+                role: MemberRole::Reader,
+                cutoff_data_head: Some(d1.hash()),
+            }),
+        )
+        .unwrap();
+        let h_demote = f_demote_carol.hash();
+
+        // Forged write while demoted citing old frontier [h_carol]
+        let d_forged_while_demoted = SignedFrame::sign_data_ops(
+            &carol,
+            vid,
+            2,
+            vec![d1.hash()],
+            vec![h_carol],
+            ep0_id,
+            &k0,
+            &[DataOp::SetField {
+                id: item_id,
+                name: "password".into(),
+                value: FieldValue::secret("FORGED_DURING_DEMOTION_N6"),
+                changed_day: None,
+            }],
+        )
+        .unwrap();
+
+        // Bob promotes Carol BACK to Editor
+        let f_promote_carol = SignedFrame::sign_device(
+            &bob,
+            vid,
+            4,
+            vec![h_demote],
+            FrameBody::Member(MemberOp::SetRole {
+                target: carol.sign_id(),
+                role: MemberRole::Editor,
+                cutoff_data_head: None,
+            }),
+        )
+        .unwrap();
+        let h_promote = f_promote_carol.hash();
+
+        let m_n6 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[
+                f0,
+                f_add_bob,
+                f_bob_add_carol,
+                f_bob_rot1,
+                f_rec_rm_alice,
+                f_demote_carol,
+                f_promote_carol,
+            ],
+        )
+        .unwrap();
+        let bob_keys = m_n6.derive_epoch_keys(bob.kem_secret());
+
+        // Check WITHOUT any post-promotion write: d_forged MUST stay rejected even after re-promotion!
+        let v_n6_a =
+            VaultView::fold(&m_n6, &[d1.clone(), d_forged_while_demoted.clone()], &bob_keys)
+                .unwrap();
+        assert_eq!(v_n6_a.rejected_frames, 1);
+        assert_eq!(
+            v_n6_a.items[&item_id].fields["password"].as_str(),
+            Some("carol-before-demote")
+        ); // N6 defeated!
+
+        // Legitimate write AFTER re-promotion citing [h_promote] succeeds!
+        let d_legit_after_prom = SignedFrame::sign_data_ops(
+            &carol,
+            vid,
+            3,
+            vec![d1.hash()],
+            vec![h_promote],
+            ep2_id,
+            &k2,
+            &[DataOp::SetField {
+                id: item_id,
+                name: "password".into(),
+                value: FieldValue::secret("carol-after-repromotion"),
+                changed_day: None,
+            }],
+        )
+        .unwrap();
+        let v_n6_b = VaultView::fold(
+            &m_n6,
+            &[d1, d_forged_while_demoted, d_legit_after_prom],
+            &bob_keys,
+        )
+        .unwrap();
+        assert_eq!(v_n6_b.rejected_frames, 1);
+        assert_eq!(
+            v_n6_b.items[&item_id].fields["password"].as_str(),
+            Some("carol-after-repromotion")
+        );
+    }
 }

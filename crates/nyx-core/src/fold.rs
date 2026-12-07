@@ -161,27 +161,41 @@ impl VaultView {
         // Compute raw data DAG ancestors so we can verify hash-pinned cutoffs (R5, R6)!
         let (_, raw_ancestors, _) = compute_data_dag(&raw_verified);
 
-        // Enforce R5 & R6:
-        // 1. For any author in `membership.writer_data_cutoffs` (removed OR demoted to Reader/BrokerOnly):
-        //    ONLY accept frames that are EQUAL TO or a STRICT CRYPTOGRAPHIC ANCESTOR of `cutoff_data_head`!
-        //    Any forged post-removal or post-demotion frame (even reusing an old seq or old member_heads!)
-        //    is cryptographically impossible to insert as an ancestor of `cutoff_data_head` -> REJECTED!
-        // 2. Enforce `(author, seq)` uniqueness on surviving data frames (rejects duplicate seq equivocation, R5).
+        // Enforce R5, R6 & N6:
+        // 1. For EVERY historical `DemotionGap` recorded for `payload.author`, the data frame MUST
+        //    satisfy EITHER:
+        //      (a) pre-demotion: `h == pin_h || h ∈ raw_ancestors[pin_h]` (for `cutoff_data_head = Some(pin_h)`), OR
+        //      (b) post-repromotion: `repromote_frame = Some(prom_h)` AND `member_heads >= prom_h`!
+        //    This keeps demotion gaps permanently sealed even after re-promotion (fixes N6)!
+        // 2. Enforce `(author, seq)` uniqueness on surviving data frames (R5).
         let mut cutoff_filtered: BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)> = BTreeMap::new();
         let mut author_seq_counts: BTreeMap<(KeyId, u64), usize> = BTreeMap::new();
 
         for (h, (payload, ops)) in raw_verified {
-            if let Some(cutoff_opt) = membership.writer_data_cutoffs.get(&payload.author) {
-                let allowed = match cutoff_opt {
-                    None => false,
-                    Some(pin_h) => {
-                        h == *pin_h
-                            || raw_ancestors
-                                .get(pin_h)
-                                .is_some_and(|anc| anc.contains(&h))
+            let FrameBody::Data(ref d) = payload.body else {
+                continue;
+            };
+            if let Some(gaps) = membership.writer_demotion_gaps.get(&payload.author) {
+                let mut ok = true;
+                for gap in gaps {
+                    let before_demote = match gap.cutoff_data_head {
+                        None => false,
+                        Some(pin_h) => {
+                            h == pin_h
+                                || raw_ancestors
+                                    .get(&pin_h)
+                                    .is_some_and(|anc| anc.contains(&h))
+                        }
+                    };
+                    let after_repromote = gap.repromote_frame.is_some_and(|prom_h| {
+                        membership.frontier_is_at_or_after(&d.member_heads, prom_h)
+                    });
+                    if !before_demote && !after_repromote {
+                        ok = false;
+                        break;
                     }
-                };
-                if !allowed {
+                }
+                if !ok {
                     rejected += 1;
                     continue;
                 }

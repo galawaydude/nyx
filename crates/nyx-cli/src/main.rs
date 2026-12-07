@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nyx_broker::http_broker::{BrokerRoute, RouteAuth, generate_placeholder, start_broker};
 use nyx_broker::policy::{RoutePolicy, build_secret_patterns, redact_with_patterns};
-use nyx_broker::proc_guard::{current_proc_id, enable_child_subreaper, has_live_descendants};
+use nyx_broker::proc_guard::{current_proc_id, enable_child_subreaper, terminate_all_descendants};
 use nyx_core::fold::SecretRef;
 use nyx_core::frame::SignedFrame;
 use nyx_core::health::generate_password;
@@ -1282,23 +1282,21 @@ async fn run_sandboxed_command(
         status.code().unwrap_or(1)
     };
 
-    // Wait briefly for any subreaped orphaned grandchildren so they stay inside the taint boundary
-    // rather than getting untainted the instant the immediate child exits (C5(b))!
-    if let Some(me) = current_proc_id() {
-        for _ in 0..40 {
-            if !has_live_descendants(me) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }
+    // C5(b): Actively terminate & reap ALL surviving subreaped orphans (e.g. `(sleep 3; nyx read ...) &`)
+    // BEFORE untainting! If any descendant cannot be killed, do NOT untaint.
+    let safe_to_untaint = match current_proc_id() {
+        Some(me) => terminate_all_descendants(me),
+        None => true,
+    };
     if let Some(rb) = running_broker {
         rb.shutdown();
     }
     if let Some(p) = ca_temp_path {
         let _ = std::fs::remove_file(p);
     }
-    let _ = send_daemon_request(data_dir, &DaemonRequest::RunUntaint { run_id }, false).await;
+    if safe_to_untaint {
+        let _ = send_daemon_request(data_dir, &DaemonRequest::RunUntaint { run_id }, false).await;
+    }
 
     if exit_code != 0 {
         std::process::exit(exit_code);

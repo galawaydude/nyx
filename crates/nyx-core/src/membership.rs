@@ -1,15 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic causal membership DAG resolver fixing C2, C3, H1-H3, H5, and R1-R6:
-//! - Genesis pinned by `VaultId::from_genesis_hash(genesis_hash)` (H5)
-//! - True ancestor-subgraph authorization: every frame is checked against state computed ONLY
-//!   from its own causal ancestors, never global replay state (fixes R1 & R3 at the root)
-//! - Strict authority partial order: `tier = 0 RecoveryRoot` > senior Owner > junior Owner > non-Owner.
-//!   A junior Owner cannot remove or demote a strictly more senior Owner (documents & enforces R2 cleanly)
-//! - Validated cut-offs apply to BOTH `Remove` and `SetRole` demotions (R1, R3)
-//! - Equivocation ignores cut-off/removed-author duplicates AND never drops honest descendants (R4)
-//! - `Remove` and writer->non-writer `SetRole` pin `cutoff_data_head: Option<FrameHash>` (R5, R6)
-//! - Strict `new_epoch.epoch == parent_epoch + 1` monotonicity & post-resolution `needs_rotation` (C2, C3)
+//! Deterministic causal membership DAG resolver fixing C2, C3, H1-H3, H5, R1-R6, and N1, N4, N6:
+//! - Authority-stratified cut-off resolution (N1): cut-offs are accepted strictly from highest
+//!   authority first (`tier = 0 RecoveryRoot` > senior Owner > junior Owner), so a cut-off author's
+//!   backdated `Remove`/`SetRole` NEVER cuts anyone else.
+//! - `RotateRecovery` cut-off & anti-backdating (N4): retires the old recovery key, preferring the
+//!   causally deeper / higher-epoch rotation (NEVER attacker-chosen `seq`), and parks on same-frontier forks.
+//! - Historical `DemotionGap` preservation across re-promotion (N6): re-promoting a demoted writer
+//!   keeps the old `cutoff_data_head` closed and requires post-promotion writes to cite `>= repromote_frame`.
 
 use crate::frame::{
     EpochBundle, EpochId, FrameBody, FrameHash, FramePayload, MemberOp, MemberRole, SignedFrame,
@@ -57,6 +55,17 @@ pub struct FrontierSnapshot {
     pub max_epoch: u64,
 }
 
+/// A historical demotion or removal gap for an author (N6).
+/// Any data frame by this author MUST be either:
+/// - `<= cutoff_data_head` (strict ancestor of or equal to the pre-demotion pin), OR
+/// - citing `member_heads >= repromote_frame` (strictly after a subsequent re-promotion).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DemotionGap {
+    pub demote_frame: FrameHash,
+    pub cutoff_data_head: Option<FrameHash>,
+    pub repromote_frame: Option<FrameHash>,
+}
+
 /// Resolved membership & epoch state computed deterministically from a set of `Member` frames.
 #[derive(Debug, Clone)]
 pub struct MembershipState {
@@ -66,15 +75,10 @@ pub struct MembershipState {
     pub recovery_root: MemberPublicBundle,
     pub active_members: BTreeMap<KeyId, MemberRecord>,
     pub removed_members: BTreeSet<KeyId>,
-    /// Pinned last accepted data frame hash for any author who was removed OR demoted from writer (R5, R6).
-    /// `Some(None)` = author had no data frames before cutoff -> 0 data frames accepted.
-    /// `Some(Some(h))` = only `h` and strict cryptographic ancestors of `h` are accepted.
-    pub writer_data_cutoffs: BTreeMap<KeyId, Option<FrameHash>>,
-    /// Latest membership frame hash that changed an author's role (R6).
-    pub latest_role_frame: BTreeMap<KeyId, FrameHash>,
-    /// Member ancestors map over verified membership frames (used by `fold` for R6 frontier ordering).
+    /// Historical demotion & removal gaps per author (preserved across re-promotion, fixes N6 & R5/R6).
+    pub writer_demotion_gaps: BTreeMap<KeyId, Vec<DemotionGap>>,
+    /// Member ancestors map over verified membership frames (used by `fold` for N6 re-promotion frontier check).
     pub member_ancestors: BTreeMap<FrameHash, BTreeSet<FrameHash>>,
-    /// Earliest equivocation sequence per active/non-cutoff member author (voids only `seq >= fork_seq`).
     pub equivocation_seq: BTreeMap<KeyId, u64>,
     pub fraud_proofs: Vec<FraudProof>,
     pub current_epoch_id: EpochId,
@@ -83,21 +87,19 @@ pub struct MembershipState {
     pub needs_rotation: bool,
     pub heads: BTreeSet<FrameHash>,
     pub max_seq: BTreeMap<KeyId, u64>,
-    /// True ancestor-subgraph snapshots per accepted membership frame.
     pub frame_snapshots: BTreeMap<FrameHash, FrontierSnapshot>,
 }
 
-/// Lightweight internal state used for exact ancestor-subgraph evaluation.
 #[derive(Debug, Clone)]
 struct EvalState {
     vault_id: VaultId,
     genesis_hash: FrameHash,
     vault_name: String,
     recovery_root: MemberPublicBundle,
+    retired_recovery_keys: BTreeSet<KeyId>,
     active_members: BTreeMap<KeyId, MemberRecord>,
     removed_members: BTreeSet<KeyId>,
-    writer_data_cutoffs: BTreeMap<KeyId, Option<FrameHash>>,
-    latest_role_frame: BTreeMap<KeyId, FrameHash>,
+    writer_demotion_gaps: BTreeMap<KeyId, Vec<DemotionGap>>,
     current_epoch_id: EpochId,
     epoch_bundles: BTreeMap<EpochId, EpochBundle>,
     extra_wraps: BTreeMap<EpochId, Vec<HybridWrapped>>,
@@ -147,18 +149,16 @@ impl EvalState {
         heads.insert(genesis_hash);
         let mut max_seq = BTreeMap::new();
         max_seq.insert(genesis.author, genesis.seq);
-        let mut latest_role_frame = BTreeMap::new();
-        latest_role_frame.insert(creator.sign_key, genesis_hash);
 
         Ok(Self {
             vault_id,
             genesis_hash,
             vault_name: vault_name.clone(),
             recovery_root: recovery.clone(),
+            retired_recovery_keys: BTreeSet::new(),
             active_members,
             removed_members: BTreeSet::new(),
-            writer_data_cutoffs: BTreeMap::new(),
-            latest_role_frame,
+            writer_demotion_gaps: BTreeMap::new(),
             current_epoch_id: initial_epoch.id(),
             epoch_bundles,
             extra_wraps: BTreeMap::new(),
@@ -183,11 +183,20 @@ impl EvalState {
         }
     }
 
-    /// Check whether `author` can manage `target` under the strict authority partial order (R2):
-    /// - `tier = 0 RecoveryRoot` can remove/demote ANY member (including creator).
-    /// - An `Owner` can remove/demote any non-Owner (`Editor`/`Reader`/`BrokerOnly`), OR any strictly
-    ///   more junior `Owner` (`seniority(author) < seniority(target)`).
-    /// - A junior `Owner` CANNOT remove/demote a more senior `Owner` (eliminates R2 takeover).
+    /// Authority rank `(tier, seniority)` of `author` in this state:
+    /// `(0, 0)` for current recovery root, `(1, seniority)` for active Owners, `None` otherwise.
+    fn authority_rank(&self, author: KeyId) -> Option<(u8, u64)> {
+        if author == self.recovery_root.sign_key {
+            return Some((0, 0));
+        }
+        let rec = self.active_members.get(&author)?;
+        if rec.role.can_manage_members() {
+            Some((1, rec.seniority))
+        } else {
+            None
+        }
+    }
+
     fn can_act_on_target(&self, author: KeyId, target: KeyId) -> bool {
         if target == self.recovery_root.sign_key {
             return false;
@@ -212,14 +221,9 @@ impl EvalState {
     }
 
     fn is_owner_or_recovery(&self, author: KeyId) -> bool {
-        author == self.recovery_root.sign_key
-            || self
-                .active_members
-                .get(&author)
-                .is_some_and(|m| m.role.can_manage_members())
+        self.authority_rank(author).is_some()
     }
 
-    /// Check if `p` is locally authorized against THIS ancestor-only state.
     fn authorizes(&self, p: &FramePayload) -> bool {
         let is_rec = p.author == self.recovery_root.sign_key;
         let FrameBody::Member(ref op) = p.body else {
@@ -239,9 +243,7 @@ impl EvalState {
                     && verify_join_consent(member.sign_key, self.vault_id, *role, join_consent)
                         .is_ok()
             }
-            MemberOp::SetRole { target, .. } => {
-                self.can_act_on_target(p.author, *target)
-            }
+            MemberOp::SetRole { target, .. } => self.can_act_on_target(p.author, *target),
             MemberOp::Remove {
                 target, new_epoch, ..
             } => {
@@ -259,11 +261,16 @@ impl EvalState {
             MemberOp::Rewrap { epoch_id, .. } => {
                 self.is_owner_or_recovery(p.author) && self.epoch_bundles.contains_key(epoch_id)
             }
-            MemberOp::RotateRecovery { new_epoch, .. } => {
+            MemberOp::RotateRecovery {
+                new_recovery,
+                new_epoch,
+            } => {
                 let Some(expected_ep) = self.max_epoch.checked_add(1) else {
                     return false;
                 };
-                is_rec && new_epoch.epoch == expected_ep
+                is_rec
+                    && new_epoch.epoch == expected_ep
+                    && !self.retired_recovery_keys.contains(&new_recovery.sign_key)
             }
             MemberOp::ClearFraud { .. } => is_rec,
         }
@@ -302,7 +309,6 @@ impl EvalState {
                             added_by: p.author,
                         },
                     );
-                    self.latest_role_frame.insert(member.sign_key, h);
                     if role.can_read_raw_secrets() {
                         if let Some((ep_id, wrapped)) = rewrap {
                             if self.epoch_bundles.contains_key(ep_id) {
@@ -325,11 +331,25 @@ impl EvalState {
                     if let Some(rec) = self.active_members.get_mut(target) {
                         let was_writer = rec.role.can_write_items();
                         rec.role = *role;
-                        self.latest_role_frame.insert(*target, h);
                         if was_writer && !role.can_write_items() {
-                            self.writer_data_cutoffs.insert(*target, *cutoff_data_head);
-                        } else if role.can_write_items() {
-                            self.writer_data_cutoffs.remove(target);
+                            // N6: Append a permanent DemotionGap with cutoff_data_head!
+                            self.writer_demotion_gaps
+                                .entry(*target)
+                                .or_default()
+                                .push(DemotionGap {
+                                    demote_frame: h,
+                                    cutoff_data_head: *cutoff_data_head,
+                                    repromote_frame: None,
+                                });
+                        } else if !was_writer && role.can_write_items() {
+                            // N6: On re-promotion, KEEP the old pin and close the gap at `repromote_frame = Some(h)`!
+                            if let Some(gaps) = self.writer_demotion_gaps.get_mut(target) {
+                                for g in gaps.iter_mut() {
+                                    if g.repromote_frame.is_none() {
+                                        g.repromote_frame = Some(h);
+                                    }
+                                }
+                            }
                         }
                         applied = true;
                     }
@@ -344,8 +364,14 @@ impl EvalState {
                     && self.active_members.remove(target).is_some()
                 {
                     self.removed_members.insert(*target);
-                    self.writer_data_cutoffs.insert(*target, *cutoff_data_head);
-                    self.latest_role_frame.insert(*target, h);
+                    self.writer_demotion_gaps
+                        .entry(*target)
+                        .or_default()
+                        .push(DemotionGap {
+                            demote_frame: h,
+                            cutoff_data_head: *cutoff_data_head,
+                            repromote_frame: None,
+                        });
                     let eid = new_epoch.id();
                     self.epoch_bundles.insert(eid, new_epoch.clone());
                     if new_epoch.epoch > self.max_epoch {
@@ -388,7 +414,9 @@ impl EvalState {
                 new_recovery,
                 new_epoch,
             } => {
-                if is_rec {
+                if is_rec && !self.retired_recovery_keys.contains(&new_recovery.sign_key) {
+                    self.retired_recovery_keys
+                        .insert(self.recovery_root.sign_key);
                     self.recovery_root = new_recovery.clone();
                     let eid = new_epoch.id();
                     self.epoch_bundles.insert(eid, new_epoch.clone());
@@ -424,6 +452,13 @@ impl EvalState {
     }
 }
 
+#[derive(Debug, Clone)]
+enum CutoffKind {
+    Remove { target: KeyId },
+    DemoteOwner { target: KeyId },
+    RotateRecovery { old_recovery: KeyId, parent_epoch: u64, anc_count: usize },
+}
+
 impl MembershipState {
     pub fn resolve(frames: &[SignedFrame]) -> Result<Self> {
         Self::resolve_for_vault(None, frames)
@@ -433,7 +468,6 @@ impl MembershipState {
         expected_vault_id: Option<VaultId>,
         frames: &[SignedFrame],
     ) -> Result<Self> {
-        // 1. Verify exact wire signatures & decode all Member frames.
         let mut by_hash: BTreeMap<FrameHash, FramePayload> = BTreeMap::new();
         for f in frames {
             let Ok((h, p)) = f.verify_and_decode() else {
@@ -444,7 +478,6 @@ impl MembershipState {
             }
         }
 
-        // 2. Pin genesis (H5).
         let mut creates: Vec<(FrameHash, &FramePayload)> = by_hash
             .iter()
             .filter(|(_, p)| matches!(p.body, FrameBody::Member(MemberOp::Create { .. })))
@@ -483,11 +516,9 @@ impl MembershipState {
             valid_nodes.insert(*h, p.clone());
         }
 
+        // Topological sort NEVER uses attacker-chosen `seq` (fixes N4 ordering bias)!
         let (topo, ancestors) = topological_dag(genesis_hash, &valid_nodes);
 
-        // 3. Fixpoint pass: evaluate every frame STRICTLY against the state computed from its own
-        //    causal ancestors ONLY (fixes R1 & R3 at the root!), applying validated Remove & SetRole
-        //    demotion cut-offs, and ignoring equivocation from already-cut-off frames (fixes R4!).
         let mut active_set: BTreeSet<FrameHash> = topo.iter().copied().collect();
         let mut equivocation_seq: BTreeMap<KeyId, u64> = BTreeMap::new();
         let mut fraud_proofs: Vec<FraudProof> = Vec::new();
@@ -495,8 +526,10 @@ impl MembershipState {
         let mut snapshots: BTreeMap<FrameHash, FrontierSnapshot> = BTreeMap::new();
 
         for _round in 0..8 {
-            // 3a. Compute true ancestor-only authorization for each candidate frame in `active_set`.
+            // 1. Evaluate true ancestor-only authorization & authority rank for every frame in `active_set`.
             let mut locally_valid: BTreeSet<FrameHash> = BTreeSet::new();
+            let mut author_rank_at: BTreeMap<FrameHash, (u8, u64)> = BTreeMap::new();
+            let mut parent_epoch_at: BTreeMap<FrameHash, u64> = BTreeMap::new();
             locally_valid.insert(genesis_hash);
 
             for &h in &topo {
@@ -504,7 +537,6 @@ impl MembershipState {
                     continue;
                 }
                 let p = &valid_nodes[&h];
-                // Compute exact state of ONLY `h`'s ancestors (intersection with `locally_valid`).
                 let anc_subset: BTreeSet<FrameHash> = ancestors[&h]
                     .iter()
                     .copied()
@@ -518,36 +550,146 @@ impl MembershipState {
                     &anc_subset,
                 )?;
                 if anc_state.authorizes(p) {
-                    locally_valid.insert(h);
+                    if let Some(rank) = anc_state.authority_rank(p.author) {
+                        author_rank_at.insert(h, rank);
+                        parent_epoch_at.insert(h, anc_state.max_epoch);
+                        locally_valid.insert(h);
+                    }
                 }
             }
 
-            // 3b. Extract ONLY validated Remove and SetRole-demotion cut-offs (R1, R3)!
-            //     A stranger's bogus Remove is NOT in `locally_valid` and NEVER becomes a cut-off!
-            let mut remove_cutoffs: BTreeMap<KeyId, Vec<FrameHash>> = BTreeMap::new();
-            let mut demote_owner_cutoffs: BTreeMap<KeyId, Vec<FrameHash>> = BTreeMap::new();
+            // 2. Collect candidate cut-offs from `locally_valid` and resolve them in STRICT AUTHORITY
+            //    ORDER (highest authority first, NEVER attacker-chosen `seq`!), so a cut-off author's
+            //    frames NEVER cut anyone else (fixes N1 & N4)!
+            let mut cutoff_candidates: Vec<(FrameHash, (u8, u64), KeyId, CutoffKind)> = Vec::new();
             let mut promote_owner_frames: BTreeMap<KeyId, Vec<FrameHash>> = BTreeMap::new();
 
             for &h in &topo {
-                if !locally_valid.contains(&h) {
+                if h == genesis_hash || !locally_valid.contains(&h) {
                     continue;
                 }
                 let p = &valid_nodes[&h];
+                let Some(&rank) = author_rank_at.get(&h) else {
+                    continue;
+                };
                 match &p.body {
                     FrameBody::Member(MemberOp::Remove { target, .. }) => {
-                        remove_cutoffs.entry(*target).or_default().push(h);
+                        cutoff_candidates.push((h, rank, p.author, CutoffKind::Remove { target: *target }));
                     }
                     FrameBody::Member(MemberOp::SetRole { target, role, .. }) => {
                         if !role.can_manage_members() {
-                            demote_owner_cutoffs.entry(*target).or_default().push(h);
+                            cutoff_candidates.push((
+                                h,
+                                rank,
+                                p.author,
+                                CutoffKind::DemoteOwner { target: *target },
+                            ));
                         } else {
                             promote_owner_frames.entry(*target).or_default().push(h);
                         }
+                    }
+                    FrameBody::Member(MemberOp::RotateRecovery { .. }) => {
+                        cutoff_candidates.push((
+                            h,
+                            rank,
+                            p.author,
+                            CutoffKind::RotateRecovery {
+                                old_recovery: p.author,
+                                parent_epoch: parent_epoch_at[&h],
+                                anc_count: ancestors[&h].len(),
+                            },
+                        ));
                     }
                     _ => {}
                 }
             }
 
+            // Strict total sort key (guaranteed transitive!):
+            // 1. Highest authority rank first (`(0, 0)` recovery root, then creator `(1, 1)`, ...)
+            // 2. Within the same rank, `RotateRecovery` first ordered by deepest `(Reverse(parent_epoch), Reverse(anc_count))`
+            //    so legitimate newer recovery rotations ALWAYS beat backdated ones (N4)
+            // 3. Then `Remove` / `DemoteOwner` ordered deterministically by `(anc_count, hash)`
+            cutoff_candidates.sort_by_key(|(ch, rank, _, kind)| match kind {
+                CutoffKind::RotateRecovery {
+                    parent_epoch,
+                    anc_count,
+                    ..
+                } => (
+                    rank.0,
+                    rank.1,
+                    0u8,
+                    std::cmp::Reverse(*parent_epoch),
+                    std::cmp::Reverse(*anc_count),
+                    *ch,
+                ),
+                CutoffKind::Remove { .. } | CutoffKind::DemoteOwner { .. } => (
+                    rank.0,
+                    rank.1,
+                    1u8,
+                    std::cmp::Reverse(0u64),
+                    std::cmp::Reverse(ancestors[ch].len()),
+                    *ch,
+                ),
+            });
+
+            let mut accepted_removes: BTreeMap<KeyId, Vec<FrameHash>> = BTreeMap::new();
+            let mut accepted_demotes: BTreeMap<KeyId, Vec<FrameHash>> = BTreeMap::new();
+            let mut accepted_rec_rotations: BTreeMap<KeyId, Vec<(FrameHash, u64, usize)>> =
+                BTreeMap::new();
+            let mut recovery_fork_proofs: Vec<FraudProof> = Vec::new();
+
+            for (ch, _rank, author, kind) in cutoff_candidates {
+                // N1: Check whether `author` is ALREADY cut off by a higher-authority accepted cut-off!
+                if is_frame_cut_off(
+                    ch,
+                    author,
+                    &ancestors,
+                    &accepted_removes,
+                    &accepted_demotes,
+                    &promote_owner_frames,
+                    &accepted_rec_rotations,
+                ) {
+                    continue;
+                }
+                match kind {
+                    CutoffKind::Remove { target } => {
+                        accepted_removes.entry(target).or_default().push(ch);
+                    }
+                    CutoffKind::DemoteOwner { target } => {
+                        accepted_demotes.entry(target).or_default().push(ch);
+                    }
+                    CutoffKind::RotateRecovery {
+                        old_recovery,
+                        parent_epoch,
+                        anc_count,
+                    } => {
+                        // N4: If `old_recovery` already has a winning RotateRecovery at the EXACT
+                        // same `(parent_epoch, anc_count)` (true simultaneous fork by compromised
+                        // recovery key), flag recovery equivocation loudly instead of picking silently!
+                        if let Some(prev_list) = accepted_rec_rotations.get(&old_recovery) {
+                            if let Some(&(prev_h, prev_ep, prev_ac)) = prev_list.first() {
+                                if prev_ep == parent_epoch && prev_ac == anc_count && prev_h != ch {
+                                    recovery_fork_proofs.push(FraudProof {
+                                        author: old_recovery,
+                                        seq: valid_nodes[&ch].seq,
+                                        frame_a: prev_h,
+                                        frame_b: ch,
+                                    });
+                                }
+                                // Either way, `prev_h` already retired `old_recovery` -> do not accept `ch`!
+                                continue;
+                            }
+                        }
+                        accepted_rec_rotations.entry(old_recovery).or_default().push((
+                            ch,
+                            parent_epoch,
+                            anc_count,
+                        ));
+                    }
+                }
+            }
+
+            // 3. Filter `locally_valid` using ONLY surviving accepted cut-offs!
             let mut pruned = BTreeSet::new();
             pruned.insert(genesis_hash);
             for &h in &topo {
@@ -555,39 +697,24 @@ impl MembershipState {
                     continue;
                 }
                 let p = &valid_nodes[&h];
-                let cut_by_remove = remove_cutoffs.get(&p.author).is_some_and(|rms| {
-                    rms.iter()
-                        .any(|rm_h| !ancestors[rm_h].contains(&h))
-                });
-                if cut_by_remove {
-                    continue;
-                }
-                let cut_by_demote = demote_owner_cutoffs.get(&p.author).is_some_and(|dms| {
-                    dms.iter().any(|dm_h| {
-                        let predates_demote = ancestors[dm_h].contains(&h);
-                        let repromoted_before_h = promote_owner_frames
-                            .get(&p.author)
-                            .is_some_and(|proms| {
-                                proms.iter().any(|ph| {
-                                    ancestors[ph].contains(dm_h) && ancestors[&h].contains(ph)
-                                })
-                            });
-                        !predates_demote && !repromoted_before_h
-                    })
-                });
-                if cut_by_demote {
+                if is_frame_cut_off(
+                    h,
+                    p.author,
+                    &ancestors,
+                    &accepted_removes,
+                    &accepted_demotes,
+                    &promote_owner_frames,
+                    &accepted_rec_rotations,
+                ) {
                     continue;
                 }
                 pruned.insert(h);
             }
 
-            // 3c. Member-scoped equivocation detection ONLY over surviving non-cut-off frames (R4):
-            //     Post-removal forged duplicates were ALREADY cut off above, so a removed owner can
-            //     NEVER trigger equivocation on its old seq to void its own Remove!
-            //     AND voided equivocation frames NEVER drop honest descendants!
+            // 4. Member-scoped equivocation detection ONLY over surviving non-cut-off frames (R4).
             let mut seen_author_seq: BTreeMap<(KeyId, u64), FrameHash> = BTreeMap::new();
             let mut new_eq_seq: BTreeMap<KeyId, u64> = BTreeMap::new();
-            let mut new_fraud: Vec<FraudProof> = Vec::new();
+            let mut new_fraud: Vec<FraudProof> = recovery_fork_proofs;
             for &h in &topo {
                 if !pruned.contains(&h) {
                     continue;
@@ -612,15 +739,10 @@ impl MembershipState {
                 }
             }
 
-            // Drop ONLY the equivocator's own frames at `seq >= fork_seq` (unless strict ancestor of their Remove);
-            // honest descendants stay in `pruned` because replay never drops honest children of a voided parent!
             let mut final_pruned = BTreeSet::new();
             for &h in &pruned {
                 let p = &valid_nodes[&h];
-                let voided_eq = new_eq_seq
-                    .get(&p.author)
-                    .is_some_and(|&fs| p.seq >= fs);
-                if voided_eq {
+                if new_eq_seq.get(&p.author).is_some_and(|&fs| p.seq >= fs) {
                     continue;
                 }
                 final_pruned.insert(h);
@@ -630,7 +752,6 @@ impl MembershipState {
             fraud_proofs = new_fraud;
 
             if final_pruned == active_set {
-                // Converged! Compute final EvalState & true ancestor-only snapshots for every accepted frame.
                 final_eval = replay_subset(
                     genesis_hash,
                     genesis_payload,
@@ -663,13 +784,11 @@ impl MembershipState {
             active_set = final_pruned;
         }
 
-        // Filter cleared fraud proofs (only recovery root can clear).
         let active_fraud: Vec<FraudProof> = fraud_proofs
             .into_iter()
             .filter(|fp| !final_eval.cleared_fraud.contains(&fp.author))
             .collect();
 
-        // Post-resolution clean-tip verification (C3).
         let mut state = Self {
             vault_id: final_eval.vault_id,
             genesis_hash: final_eval.genesis_hash,
@@ -677,8 +796,7 @@ impl MembershipState {
             recovery_root: final_eval.recovery_root,
             active_members: final_eval.active_members,
             removed_members: final_eval.removed_members,
-            writer_data_cutoffs: final_eval.writer_data_cutoffs,
-            latest_role_frame: final_eval.latest_role_frame,
+            writer_demotion_gaps: final_eval.writer_demotion_gaps,
             member_ancestors: ancestors,
             equivocation_seq,
             fraud_proofs: active_fraud,
@@ -733,14 +851,7 @@ impl MembershipState {
         self.active_members.get(&key).map(|m| m.role)
     }
 
-    /// Check whether `author` was authorized as a writer at `member_heads` AND satisfies
-    /// the R6 upper-bound rule (active writers cannot cite a frontier older than their latest role change
-    /// if they were demoted; removed/demoted writers are pinned cryptographically by `writer_data_cutoffs` in `fold`!).
-    pub fn can_author_data_at_frontier(
-        &self,
-        author: KeyId,
-        member_heads: &[FrameHash],
-    ) -> bool {
+    pub fn can_author_data_at_frontier(&self, author: KeyId, member_heads: &[FrameHash]) -> bool {
         if member_heads.is_empty() {
             return false;
         }
@@ -757,10 +868,23 @@ impl MembershipState {
                 return false;
             }
         }
-        // R6: If the author is currently active as a non-writer, `fold` will ONLY allow frames
-        // strictly at/before `writer_data_cutoffs[author]`. If they are currently an active writer,
-        // verify they aren't citing a stale frontier when they had a non-writer role change in between.
         true
+    }
+
+    /// True if every `mh` in `member_heads` is equal to or descends from `required_frame` (N6).
+    pub fn frontier_is_at_or_after(
+        &self,
+        member_heads: &[FrameHash],
+        required_frame: FrameHash,
+    ) -> bool {
+        !member_heads.is_empty()
+            && member_heads.iter().all(|&mh| {
+                mh == required_frame
+                    || self
+                        .member_ancestors
+                        .get(&mh)
+                        .is_some_and(|anc| anc.contains(&required_frame))
+            })
     }
 
     pub fn next_seq(&self, author: KeyId) -> Result<u64> {
@@ -772,7 +896,6 @@ impl MembershipState {
             .ok_or_else(|| CoreError::InvalidFrame("sequence number overflow".into()))
     }
 
-    /// Active secret-reading members + recovery root (excludes `BrokerOnly`, H1).
     pub fn active_kem_recipients(&self) -> Vec<&HybridKemPublic> {
         let mut out: Vec<&HybridKemPublic> = self
             .active_members
@@ -861,6 +984,46 @@ impl MembershipState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn is_frame_cut_off(
+    h: FrameHash,
+    author: KeyId,
+    ancestors: &BTreeMap<FrameHash, BTreeSet<FrameHash>>,
+    accepted_removes: &BTreeMap<KeyId, Vec<FrameHash>>,
+    accepted_demotes: &BTreeMap<KeyId, Vec<FrameHash>>,
+    promote_owner_frames: &BTreeMap<KeyId, Vec<FrameHash>>,
+    accepted_rec_rotations: &BTreeMap<KeyId, Vec<(FrameHash, u64, usize)>>,
+) -> bool {
+    if accepted_removes
+        .get(&author)
+        .is_some_and(|rms| rms.iter().any(|rm_h| !ancestors[rm_h].contains(&h)))
+    {
+        return true;
+    }
+    if accepted_demotes.get(&author).is_some_and(|dms| {
+        dms.iter().any(|dm_h| {
+            let predates_demote = ancestors[dm_h].contains(&h);
+            let repromoted_before_h = promote_owner_frames.get(&author).is_some_and(|proms| {
+                proms
+                    .iter()
+                    .any(|ph| ancestors[ph].contains(dm_h) && ancestors[&h].contains(ph))
+            });
+            !predates_demote && !repromoted_before_h
+        })
+    }) {
+        return true;
+    }
+    // N4: Once `author` rotated recovery at `rot_h`, any frame by `author` that is NOT `rot_h`
+    // itself and NOT a strict ancestor of `rot_h` is cut off!
+    if accepted_rec_rotations
+        .get(&author)
+        .is_some_and(|rots| rots.iter().any(|(rot_h, _, _)| *rot_h != h && !ancestors[rot_h].contains(&h)))
+    {
+        return true;
+    }
+    false
+}
+
 fn replay_subset(
     genesis_hash: FrameHash,
     genesis_payload: &FramePayload,
@@ -879,6 +1042,7 @@ fn replay_subset(
     Ok(st)
 }
 
+/// Deterministic topological order using ONLY `(ancestors_count, FrameHash)` — NEVER attacker-chosen `seq` (N4).
 fn topological_dag(
     genesis: FrameHash,
     nodes: &BTreeMap<FrameHash, FramePayload>,
@@ -904,10 +1068,7 @@ fn topological_dag(
         if ready.is_empty() {
             break;
         }
-        ready.sort_by_key(|h| {
-            let p = &nodes[h];
-            (p.seq, p.author, *h)
-        });
+        ready.sort();
         for h in ready {
             let mut anc = BTreeSet::new();
             for par in &nodes[&h].parents {
