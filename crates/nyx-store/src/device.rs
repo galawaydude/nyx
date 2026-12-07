@@ -52,6 +52,9 @@ pub struct DeviceStatePayload {
     pub vault_names: BTreeMap<VaultId, String>,
     /// Keyed by `(remote_id, vault_id)` so multiple remotes never trigger false rollback alarms (H9).
     pub remote_anchors: BTreeMap<(String, VaultId), RemoteAnchor>,
+    /// Per-vault device-local pinned recovery rotations (`vault_id -> (old_recovery_key -> accepted_rot_hash)`, N4b).
+    #[serde(default)]
+    pub pinned_recovery_rotations: BTreeMap<VaultId, BTreeMap<KeyId, FrameHash>>,
     pub auto_approve_vaults: Vec<String>,
     pub unlock_timeout_secs: u64,
 }
@@ -104,6 +107,7 @@ impl DeviceStore {
             default_vault: None,
             vault_names: BTreeMap::new(),
             remote_anchors: BTreeMap::new(),
+            pinned_recovery_rotations: BTreeMap::new(),
             auto_approve_vaults: Vec::new(),
             unlock_timeout_secs: 900,
         };

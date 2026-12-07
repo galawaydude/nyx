@@ -222,6 +222,9 @@ fn find_tcp_socket_inode(client_port: u16, server_port: u16) -> Option<u64> {
 
 struct TaintEntry {
     root: ProcId,
+    /// Surviving descendants observed by the daemon; keeps the taint entry alive even if `root`
+    /// exits early while a stubborn descendant is still running (C5(b)).
+    tracked_descendants: Vec<ProcId>,
     audit_token: String,
 }
 
@@ -235,21 +238,47 @@ pub struct TaintTable {
 impl TaintTable {
     pub fn register(&mut self, run_id: String, root: ProcId, audit_token: String) {
         self.prune_dead();
-        self.runs.insert(run_id, TaintEntry { root, audit_token });
+        self.runs.insert(
+            run_id,
+            TaintEntry {
+                root,
+                tracked_descendants: Vec::new(),
+                audit_token,
+            },
+        );
     }
 
-    /// Only the exact `SO_PEERCRED`-verified `(pid, start_time)` process that registered `run_id` can end it!
-    pub fn unregister(&mut self, run_id: &str, verified_caller: ProcId) -> bool {
-        if self
-            .runs
-            .get(run_id)
-            .is_some_and(|e| e.root == verified_caller)
-        {
-            self.runs.remove(run_id);
-            true
-        } else {
-            false
+    /// Record any currently live descendants of `root` before checking/unregistering.
+    fn snapshot_descendants(entry: &mut TaintEntry) {
+        for pid in list_live_descendants(entry.root) {
+            if let Some(id) = proc_id_for_pid(pid) {
+                if !entry.tracked_descendants.contains(&id) {
+                    entry.tracked_descendants.push(id);
+                }
+            }
         }
+    }
+
+    /// Only the exact `SO_PEERCRED`-verified `(pid, start_time)` process that registered `run_id` can end it,
+    /// AND only when ZERO tracked/live descendants remain (C5(b))!
+    pub fn unregister(&mut self, run_id: &str, verified_caller: ProcId) -> bool {
+        self.prune_dead();
+        let Some(entry) = self.runs.get_mut(run_id) else {
+            return false;
+        };
+        if entry.root != verified_caller {
+            return false;
+        }
+        Self::snapshot_descendants(entry);
+        entry
+            .tracked_descendants
+            .retain(|d| is_proc_alive(*d));
+        if !entry.tracked_descendants.is_empty() {
+            // Keep taint alive while any descendant is still running!
+            return false;
+        }
+        self.runs.remove(run_id);
+        true
     }
 
     /// Verify a broker audit token in constant time so tainted children cannot forge audit entries.
@@ -260,16 +289,40 @@ impl TaintTable {
             .any(|e| nyx_crypto::mem::ct_eq(e.audit_token.as_bytes(), token.as_bytes()))
     }
 
+    /// Check whether `caller_pid` belongs to any tainted run's root OR any surviving tracked descendant.
+    /// Automatically records newly observed descendants so they stay tainted even if `root` exits!
     pub fn is_tainted(&mut self, caller_pid: u32) -> bool {
         self.prune_dead();
-        self.runs
-            .values()
-            .any(|e| is_descendant_of(caller_pid, e.root))
+        let caller_id = proc_id_for_pid(caller_pid);
+        let mut hit = false;
+        for entry in self.runs.values_mut() {
+            Self::snapshot_descendants(entry);
+            let under_root = is_proc_alive(entry.root) && is_descendant_of(caller_pid, entry.root);
+            let under_tracked = entry
+                .tracked_descendants
+                .iter()
+                .any(|&d| is_proc_alive(d) && is_descendant_of(caller_pid, d));
+            if under_root || under_tracked {
+                if let Some(cid) = caller_id {
+                    if cid != entry.root && !entry.tracked_descendants.contains(&cid) {
+                        entry.tracked_descendants.push(cid);
+                    }
+                }
+                hit = true;
+            }
+        }
+        hit
     }
 
     fn prune_dead(&mut self) {
         self.runs.retain(|_, e| {
-            read_proc_stat(e.root.pid).is_some_and(|(_, st)| st == e.root.start_time)
+            Self::snapshot_descendants(e);
+            e.tracked_descendants.retain(|d| is_proc_alive(*d));
+            is_proc_alive(e.root) || !e.tracked_descendants.is_empty()
         });
     }
+}
+
+fn is_proc_alive(p: ProcId) -> bool {
+    read_proc_stat(p.pid).is_some_and(|(_, st)| st == p.start_time)
 }

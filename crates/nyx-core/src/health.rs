@@ -1357,9 +1357,12 @@ mod tests {
         assert!(m_n1.is_active_member(carol.sign_id())); // Carol (added by Bob) survives!
         assert_eq!(m_n1.current_epoch(), 2);
 
-        // N4 PoC: rec0 legitimately rotates recovery to rec1 at [h_rm_alice] (epoch 3, seq=10).
-        // Retired/compromised rec0 then backdates RotateRecovery(rec_evil) at [h0] (epoch 1, seq=1)!
-        // Legitimate rotation MUST win and rec_evil MUST NOT become recovery root!
+        // N4 & N4b PoC: rec0 legitimately rotates recovery to rec1 at [h_rm_alice].
+        // Compromised rec0 pads a backdated RotateEpoch + RotateRecovery(rec_evil) on top of [h0] to
+        // inflate epoch & ancestor count!
+        // 1. Without a local pin: conflicting rotations MUST emit a FraudProof, park writes, and
+        //    NEVER silently hand the recovery root to rec_evil!
+        // 2. With a device-local pin on `f_rot_rec_good`: `rec1` stays recovery root AND FraudProof is surfaced!
         let (ep3, _k3) = EpochBundle::mint(
             3,
             &[
@@ -1381,17 +1384,41 @@ mod tests {
             }),
         )
         .unwrap();
+        // Attacker pads 3 epochs on a backdated fork off [h0] so its parent_epoch (3) > real parent_epoch (2)!
+        let mut pad_parent = h0;
+        let mut pad_frames = Vec::new();
+        let mut prev_ep = (ep0_id, k0.clone());
+        for ep_num in 1..=3u64 {
+            let (ep_p, kp) = EpochBundle::mint(
+                ep_num,
+                &[alice.kem_secret().public(), rec0.kem_secret().public()],
+                Some((prev_ep.0, &prev_ep.1)),
+            )
+            .unwrap();
+            let ep_p_id = ep_p.id();
+            let fp = SignedFrame::sign_recovery(
+                &rec0,
+                vid,
+                ep_num,
+                vec![pad_parent],
+                FrameBody::Member(MemberOp::RotateEpoch { new_epoch: ep_p }),
+            )
+            .unwrap();
+            pad_parent = fp.hash();
+            pad_frames.push(fp);
+            prev_ep = (ep_p_id, kp);
+        }
         let (ep_rec_evil, _) = EpochBundle::mint(
-            1,
+            4,
             &[alice.kem_secret().public(), rec_evil.kem_secret().public()],
-            Some((ep0_id, &k0)),
+            Some((prev_ep.0, &prev_ep.1)),
         )
         .unwrap();
         let f_rot_rec_backdate = SignedFrame::sign_recovery(
             &rec0,
             vid,
-            1, // lower seq!
-            vec![h0],
+            4,
+            vec![pad_parent],
             FrameBody::Member(MemberOp::RotateRecovery {
                 new_recovery: rec_evil.public_bundle(),
                 new_epoch: ep_rec_evil,
@@ -1399,20 +1426,200 @@ mod tests {
         )
         .unwrap();
 
-        let m_n4 = MembershipState::resolve_for_vault(
-            Some(vid),
-            &[
-                f0.clone(),
-                f_add_bob.clone(),
-                f_bob_add_carol.clone(),
-                f_bob_rot1.clone(),
-                f_rec_rm_alice.clone(),
-                f_rot_rec_backdate,
-                f_rot_rec_good.clone(),
-            ],
+        let mut n4b_frames = vec![
+            f0.clone(),
+            f_add_bob.clone(),
+            f_bob_add_carol.clone(),
+            f_bob_rot1.clone(),
+            f_rec_rm_alice.clone(),
+            f_rot_rec_good.clone(),
+            f_rot_rec_backdate,
+        ];
+        n4b_frames.extend(pad_frames);
+
+        // Unpinned: MUST emit FraudProof, park vault, and NEVER accept rec_evil!
+        let m_n4b_unpinned =
+            MembershipState::resolve_for_vault(Some(vid), &n4b_frames).unwrap();
+        assert_ne!(m_n4b_unpinned.recovery_root.sign_key, rec_evil.sign_id());
+        assert!(!m_n4b_unpinned.fraud_proofs.is_empty());
+
+        // Pinned to legitimate first rotation: rec1 wins AND FraudProof is still surfaced!
+        let mut pins = BTreeMap::new();
+        pins.insert(rec0.sign_id(), f_rot_rec_good.hash());
+        let m_n4b_pinned =
+            MembershipState::resolve_with_pins(Some(vid), &n4b_frames, &pins).unwrap();
+        assert_eq!(m_n4b_pinned.recovery_root.sign_key, rec1.sign_id());
+        assert!(!m_n4b_pinned.fraud_proofs.is_empty());
+        assert!(m_n4b_pinned.retired_recovery_keys.contains(&rec0.sign_id()));
+        assert!(!m_n4b_pinned.can_author_data_at_frontier(rec0.sign_id(), &[h0]));
+
+        // N7 PoC: Two owners (o1, o2) added concurrently by Alice; junior owner j added by the
+        // higher-ranked owner rotates epoch 1; higher-ranked owner removes the lower-ranked owner at epoch 2.
+        // The removed lower-ranked owner pads 12 empty Rewrap frames and backdates Remove(j) at epoch 1!
+        // Immutable MemberRank + fixpoint MUST reject the padded backdated Remove and keep the removed owner evicted!
+        let o1 = DeviceIdentity::generate();
+        let o2 = DeviceIdentity::generate();
+        let junior = DeviceIdentity::generate();
+        let f_add_o1 = SignedFrame::sign_device(
+            &alice,
+            vid,
+            20,
+            vec![h0],
+            FrameBody::Member(MemberOp::Add {
+                member: o1.public_bundle(),
+                role: MemberRole::Owner,
+                device_name: "o1".into(),
+                join_consent: sign_join_consent(&o1, vid, MemberRole::Owner),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(o1.kem_secret().public(), &wrap_aad(ep0_id), &*k0)
+                        .unwrap(),
+                )),
+            }),
         )
         .unwrap();
-        assert_eq!(m_n4.recovery_root.sign_key, rec1.sign_id()); // N4 defeated!
+        let f_add_o2 = SignedFrame::sign_device(
+            &alice,
+            vid,
+            21,
+            vec![h0],
+            FrameBody::Member(MemberOp::Add {
+                member: o2.public_bundle(),
+                role: MemberRole::Owner,
+                device_name: "o2".into(),
+                join_consent: sign_join_consent(&o2, vid, MemberRole::Owner),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(o2.kem_secret().public(), &wrap_aad(ep0_id), &*k0)
+                        .unwrap(),
+                )),
+            }),
+        )
+        .unwrap();
+        // Identify strictly senior vs junior between concurrent o1 & o2 by immutable add_hash!
+        let (senior, h_sen, victim, h_vic) = if f_add_o1.hash() < f_add_o2.hash() {
+            (&o1, f_add_o1.hash(), &o2, f_add_o2.hash())
+        } else {
+            (&o2, f_add_o2.hash(), &o1, f_add_o1.hash())
+        };
+        let f_add_j = SignedFrame::sign_device(
+            senior,
+            vid,
+            1,
+            vec![h_sen, h_vic],
+            FrameBody::Member(MemberOp::Add {
+                member: junior.public_bundle(),
+                role: MemberRole::Owner,
+                device_name: "junior".into(),
+                join_consent: sign_join_consent(&junior, vid, MemberRole::Owner),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(
+                        junior.kem_secret().public(),
+                        &wrap_aad(ep0_id),
+                        &*k0,
+                    )
+                    .unwrap(),
+                )),
+            }),
+        )
+        .unwrap();
+        let h_j = f_add_j.hash();
+        let (ep1_n7, k1_n7) = EpochBundle::mint(
+            1,
+            &[
+                alice.kem_secret().public(),
+                senior.kem_secret().public(),
+                victim.kem_secret().public(),
+                junior.kem_secret().public(),
+                rec0.kem_secret().public(),
+            ],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let ep1_n7_id = ep1_n7.id();
+        let f_j_rot1 = SignedFrame::sign_device(
+            &junior,
+            vid,
+            1,
+            vec![h_j],
+            FrameBody::Member(MemberOp::RotateEpoch { new_epoch: ep1_n7 }),
+        )
+        .unwrap();
+        let h_j_rot1 = f_j_rot1.hash();
+        let (ep2_n7, _) = EpochBundle::mint(
+            2,
+            &[
+                alice.kem_secret().public(),
+                senior.kem_secret().public(),
+                junior.kem_secret().public(),
+                rec0.kem_secret().public(),
+            ],
+            Some((ep1_n7_id, &k1_n7)),
+        )
+        .unwrap();
+        let f_sen_rm_vic = SignedFrame::sign_device(
+            senior,
+            vid,
+            2,
+            vec![h_j_rot1],
+            FrameBody::Member(MemberOp::Remove {
+                target: victim.sign_id(),
+                cutoff_data_head: None,
+                new_epoch: ep2_n7,
+            }),
+        )
+        .unwrap();
+
+        // Removed `victim` pads 12 empty Rewrap frames on [h_j] then backdates Remove(junior) at epoch 1!
+        let mut n7_frames = vec![
+            f0.clone(),
+            f_add_o1,
+            f_add_o2,
+            f_add_j,
+            f_j_rot1,
+            f_sen_rm_vic,
+        ];
+        let mut v_par = h_j;
+        for i in 1..=12u64 {
+            let rw = SignedFrame::sign_device(
+                victim,
+                vid,
+                i,
+                vec![v_par],
+                FrameBody::Member(MemberOp::Rewrap {
+                    epoch_id: ep0_id,
+                    wraps: vec![],
+                }),
+            )
+            .unwrap();
+            v_par = rw.hash();
+            n7_frames.push(rw);
+        }
+        let (ep1_vic_evil, _) = EpochBundle::mint(
+            1,
+            &[victim.kem_secret().public(), rec0.kem_secret().public()],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let f_vic_rm_j = SignedFrame::sign_device(
+            victim,
+            vid,
+            13,
+            vec![v_par],
+            FrameBody::Member(MemberOp::Remove {
+                target: junior.sign_id(),
+                cutoff_data_head: None,
+                new_epoch: ep1_vic_evil,
+            }),
+        )
+        .unwrap();
+        n7_frames.push(f_vic_rm_j);
+
+        let m_n7 = MembershipState::resolve_for_vault(Some(vid), &n7_frames).unwrap();
+        assert!(!m_n7.is_active_member(victim.sign_id())); // N7 defeated!
+        assert!(m_n7.is_active_member(junior.sign_id())); // Junior survives!
+        assert_eq!(m_n7.current_epoch(), 2);
 
         // N6 PoC: Editor Carol writes d1, Bob demotes Carol -> Reader (pinning d1), Carol forges
         // d_forged while demoted (citing old member_heads=[h_carol]), then Bob promotes Carol BACK to Editor!

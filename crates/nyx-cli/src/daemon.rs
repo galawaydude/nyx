@@ -129,7 +129,13 @@ impl DaemonInner {
         let mf = store
             .read_member_frames()
             .map_err(|e| err_resp("store", &e.to_string()))?;
-        let membership = MembershipState::resolve_for_vault(Some(vid), &mf)
+        let empty_pins = BTreeMap::new();
+        let pins = s
+            .state
+            .pinned_recovery_rotations
+            .get(&vid)
+            .unwrap_or(&empty_pins);
+        let membership = MembershipState::resolve_with_pins(Some(vid), &mf, pins)
             .map_err(|e| err_resp("core", &e.to_string()))?;
         let keys = membership.derive_epoch_keys(s.identity.kem_secret());
         let df = store
@@ -988,6 +994,30 @@ async fn dispatch_request(
                 .unwrap_or_default();
             match sync_with_remote(&store, &mut remote, &mut anchor, Some(&s.identity)) {
                 Ok(rep) => {
+                    // N4b: Durably pin any newly accepted conflict-free recovery rotations!
+                    if let Ok(mf) = store.read_member_frames() {
+                        let empty_pins = BTreeMap::new();
+                        let existing_pins = s
+                            .state
+                            .pinned_recovery_rotations
+                            .get(&vid)
+                            .unwrap_or(&empty_pins);
+                        if let Ok(m) =
+                            MembershipState::resolve_with_pins(Some(vid), &mf, existing_pins)
+                        {
+                            if m.fraud_proofs.is_empty() && !m.accepted_recovery_rotations.is_empty()
+                            {
+                                let entry = s
+                                    .state
+                                    .pinned_recovery_rotations
+                                    .entry(vid)
+                                    .or_default();
+                                for (old_rec, rot_h) in m.accepted_recovery_rotations {
+                                    entry.entry(old_rec).or_insert(rot_h);
+                                }
+                            }
+                        }
+                    }
                     s.state.remote_anchors.insert(anchor_key, anchor);
                     if let Ok(new_gen) = device_store.save_state(
                         s.state_gen,
