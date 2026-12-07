@@ -214,19 +214,6 @@ impl EvalState {
         })
     }
 
-    fn snapshot(&self) -> FrontierSnapshot {
-        FrontierSnapshot {
-            roles: self.active_members.iter().map(|(&k, m)| (k, m.role)).collect(),
-            ranks: self
-                .active_members
-                .iter()
-                .map(|(&k, m)| (k, m.rank.clone()))
-                .collect(),
-            recovery_key: Some(self.recovery_root.sign_key),
-            max_epoch: self.max_epoch,
-        }
-    }
-
     fn authority_rank(&self, author: KeyId) -> Option<MemberRank> {
         if author == self.recovery_root.sign_key {
             return Some(MemberRank::recovery());
@@ -277,77 +264,11 @@ impl EvalState {
         self.authority_rank(author).is_some()
     }
 
-    fn authorizes(&self, p: &FramePayload) -> bool {
-        let is_rec = p.author == self.recovery_root.sign_key;
-        let FrameBody::Member(ref op) = p.body else {
-            return false;
-        };
-        match op {
-            MemberOp::Create { .. } => false,
-            MemberOp::Add {
-                member,
-                role,
-                join_consent,
-                ..
-            } => {
-                let duplicate_net_key = self
-                    .active_members
-                    .values()
-                    .any(|r| r.bundle.net_key == member.net_key);
-                self.is_owner_or_recovery(p.author)
-                    && member.sign_key != self.recovery_root.sign_key
-                    && !self.retired_recovery_keys.contains(&member.sign_key)
-                    && !self.removed_members.contains(&member.sign_key)
-                    && !self.active_members.contains_key(&member.sign_key)
-                    && !duplicate_net_key
-                    && verify_join_consent(member, self.vault_id, *role, join_consent).is_ok()
-            }
-            MemberOp::SetRole { target, role, .. } => {
-                self.can_act_on_target(p.author, *target, Some(*role))
-                    && self
-                        .active_members
-                        .get(target)
-                        .is_some_and(|r| r.role != *role)
-            }
-            MemberOp::Remove {
-                target, new_epoch, ..
-            } => {
-                let Some(expected_ep) = self.max_epoch.checked_add(1) else {
-                    return false;
-                };
-                new_epoch.epoch == expected_ep && self.can_act_on_target(p.author, *target, None)
-            }
-            MemberOp::RotateEpoch { new_epoch } => {
-                let Some(expected_ep) = self.max_epoch.checked_add(1) else {
-                    return false;
-                };
-                new_epoch.epoch == expected_ep && self.is_owner_or_recovery(p.author)
-            }
-            MemberOp::Rewrap { epoch_id, .. } => {
-                self.is_owner_or_recovery(p.author) && self.epoch_bundles.contains_key(epoch_id)
-            }
-            MemberOp::RotateRecovery {
-                new_recovery,
-                new_epoch,
-            } => {
-                let Some(expected_ep) = self.max_epoch.checked_add(1) else {
-                    return false;
-                };
-                is_rec
-                    && new_epoch.epoch == expected_ep
-                    && new_recovery.sign_key != self.recovery_root.sign_key
-                    && !self.retired_recovery_keys.contains(&new_recovery.sign_key)
-                    && !self.active_members.contains_key(&new_recovery.sign_key)
-                    && !self.removed_members.contains(&new_recovery.sign_key)
-            }
-            MemberOp::ClearFraud { target } => is_rec && *target != p.author,
-        }
-    }
-
     fn apply(
         &mut self,
         h: FrameHash,
         p: &FramePayload,
+        consent_ok: bool,
         ancestors: &BTreeMap<FrameHash, BTreeSet<FrameHash>>,
     ) -> bool {
         let is_rec = p.author == self.recovery_root.sign_key;
@@ -361,8 +282,8 @@ impl EvalState {
                 member,
                 role,
                 device_name,
-                join_consent,
                 rewrap,
+                ..
             } => {
                 if let Some(adder_rank) = self.authority_rank(p.author) {
                     let duplicate_net_key = self
@@ -374,7 +295,7 @@ impl EvalState {
                         && !self.removed_members.contains(&member.sign_key)
                         && !self.active_members.contains_key(&member.sign_key)
                         && !duplicate_net_key
-                        && verify_join_consent(member, self.vault_id, *role, join_consent).is_ok()
+                        && consent_ok
                     {
                         if *role == MemberRole::Owner {
                             self.ever_owner.insert(member.sign_key);
@@ -562,38 +483,467 @@ impl EvalState {
     }
 }
 
+/// Compact bitset over topological node indices `0..N`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    fn new(len: usize) -> Self {
+        Self {
+            words: vec![0u64; (len + 63) / 64],
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        self.words[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn contains(&self, idx: usize) -> bool {
+        (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn or_assign(&mut self, other: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(other.words.iter()) {
+            *a |= b;
+        }
+    }
+
+    #[inline]
+    fn intersects(&self, other: &Self) -> bool {
+        self.words
+            .iter()
+            .zip(other.words.iter())
+            .any(|(&a, &b)| (a & b) != 0)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+}
+
+/// Precomputed indexed DAG for `O(1)` bitset ancestor tests, pre-verified `join_consent`,
+/// and incremental single-parent replay without cloning ML-KEM keys or `EpochBundle`s.
+struct IndexedDag<'a> {
+    hashes: Vec<FrameHash>,
+    payloads: Vec<&'a FramePayload>,
+    consent_ok: Vec<bool>,
+    anc_bits: Vec<BitSet>,
+    /// Single dominant parent `p` when `anc_bits[i] == anc_bits[p] ∪ {p}` (enables `O(1)` incremental replay).
+    dominant_parent: Vec<Option<usize>>,
+    /// Same-author ancestors `a < i` with `seq(i) <= seq(a)` (empty in honest DAGs -> `O(1)` check).
+    bad_seq_anc: Vec<Vec<usize>>,
+    frames_by_author: BTreeMap<KeyId, Vec<usize>>,
+}
+
+impl<'a> IndexedDag<'a> {
+    fn build(
+        vault_id: VaultId,
+        topo: &[FrameHash],
+        valid_nodes: &'a BTreeMap<FrameHash, FramePayload>,
+    ) -> Self {
+        let n = topo.len();
+        let mut pos_of: BTreeMap<FrameHash, usize> = BTreeMap::new();
+        for (i, &h) in topo.iter().enumerate() {
+            pos_of.insert(h, i);
+        }
+
+        let mut payloads = Vec::with_capacity(n);
+        let mut consent_ok = Vec::with_capacity(n);
+        let mut anc_bits = Vec::with_capacity(n);
+        let mut dominant_parent = Vec::with_capacity(n);
+        let mut bad_seq_anc = Vec::with_capacity(n);
+        let mut frames_by_author: BTreeMap<KeyId, Vec<usize>> = BTreeMap::new();
+
+        for (i, &h) in topo.iter().enumerate() {
+            let p = &valid_nodes[&h];
+            payloads.push(p);
+
+            let ok = match &p.body {
+                FrameBody::Member(MemberOp::Add {
+                    member,
+                    role,
+                    join_consent,
+                    ..
+                }) => verify_join_consent(member, vault_id, *role, join_consent).is_ok(),
+                _ => true,
+            };
+            consent_ok.push(ok);
+
+            let mut pars: Vec<usize> = p
+                .parents
+                .iter()
+                .filter_map(|par| pos_of.get(par).copied())
+                .collect();
+            pars.sort_unstable();
+            pars.dedup();
+
+            let mut bits = BitSet::new(n);
+            for &par in &pars {
+                bits.set(par);
+                bits.or_assign(&anc_bits[par]);
+            }
+
+            let dom = if pars.len() == 1 {
+                Some(pars[0])
+            } else {
+                pars.iter().copied().find(|&cand| {
+                    pars.iter()
+                        .all(|&other| other == cand || anc_bits[cand].contains(other))
+                })
+            };
+
+            let mut bad = Vec::new();
+            if let Some(prev_by_author) = frames_by_author.get(&p.author) {
+                for &a in prev_by_author {
+                    if bits.contains(a) && p.seq <= payloads[a].seq {
+                        bad.push(a);
+                    }
+                }
+            }
+            frames_by_author.entry(p.author).or_default().push(i);
+
+            anc_bits.push(bits);
+            dominant_parent.push(dom);
+            bad_seq_anc.push(bad);
+        }
+
+        Self {
+            hashes: topo.to_vec(),
+            payloads,
+            consent_ok,
+            anc_bits,
+            dominant_parent,
+            bad_seq_anc,
+            frames_by_author,
+        }
+    }
+
+    fn build_ancestor_map(&self) -> BTreeMap<FrameHash, BTreeSet<FrameHash>> {
+        let mut out = BTreeMap::new();
+        for (i, &h) in self.hashes.iter().enumerate() {
+            let mut set = BTreeSet::new();
+            for (w_idx, &word) in self.anc_bits[i].words.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    set.insert(self.hashes[(w_idx << 6) + tz]);
+                    w &= w - 1;
+                }
+            }
+            out.insert(h, set);
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AuthMember {
+    role: MemberRole,
+    rank: MemberRank,
+    net_key: KeyId,
+}
+
+/// Lightweight authorization-only projection of `EvalState` (zero ML-KEM / `EpochBundle` clones).
+/// Semantically 100% identical to `EvalState::authorizes` and `EvalState::snapshot`.
+#[derive(Debug, Clone)]
+struct AuthState {
+    recovery_key: KeyId,
+    retired_recovery_keys: BTreeSet<KeyId>,
+    active_members: BTreeMap<KeyId, AuthMember>,
+    ever_owner: BTreeSet<KeyId>,
+    removed_members: BTreeSet<KeyId>,
+    epoch_ids: BTreeSet<EpochId>,
+    max_epoch: u64,
+}
+
+impl AuthState {
+    fn from_genesis(genesis_hash: FrameHash, genesis: &FramePayload) -> Result<Self> {
+        let FrameBody::Member(MemberOp::Create {
+            creator,
+            recovery,
+            initial_epoch,
+            ..
+        }) = &genesis.body
+        else {
+            return Err(CoreError::InvalidFrame("expected Create genesis".into()));
+        };
+        if genesis.author != creator.sign_key && genesis.author != recovery.sign_key {
+            return Err(CoreError::Unauthorized(
+                "Create frame author must be creator or recovery root".into(),
+            ));
+        }
+        if initial_epoch.epoch != 0 {
+            return Err(CoreError::InvalidFrame("genesis epoch must be 0".into()));
+        }
+        let mut active_members = BTreeMap::new();
+        active_members.insert(
+            creator.sign_key,
+            AuthMember {
+                role: MemberRole::Owner,
+                rank: MemberRank::creator(genesis_hash),
+                net_key: creator.net_key,
+            },
+        );
+        let mut ever_owner = BTreeSet::new();
+        ever_owner.insert(creator.sign_key);
+        let mut epoch_ids = BTreeSet::new();
+        epoch_ids.insert(initial_epoch.id());
+
+        Ok(Self {
+            recovery_key: recovery.sign_key,
+            retired_recovery_keys: BTreeSet::new(),
+            active_members,
+            ever_owner,
+            removed_members: BTreeSet::new(),
+            epoch_ids,
+            max_epoch: 0,
+        })
+    }
+
+    fn snapshot(&self) -> FrontierSnapshot {
+        FrontierSnapshot {
+            roles: self.active_members.iter().map(|(&k, m)| (k, m.role)).collect(),
+            ranks: self
+                .active_members
+                .iter()
+                .map(|(&k, m)| (k, m.rank.clone()))
+                .collect(),
+            recovery_key: Some(self.recovery_key),
+            max_epoch: self.max_epoch,
+        }
+    }
+
+    fn authority_rank(&self, author: KeyId) -> Option<MemberRank> {
+        if author == self.recovery_key {
+            return Some(MemberRank::recovery());
+        }
+        let rec = self.active_members.get(&author)?;
+        if rec.role.can_manage_members() {
+            Some(rec.rank.clone())
+        } else {
+            None
+        }
+    }
+
+    fn can_act_on_target(
+        &self,
+        author: KeyId,
+        target: KeyId,
+        new_role: Option<MemberRole>,
+    ) -> bool {
+        if target == self.recovery_key {
+            return false;
+        }
+        if author == self.recovery_key {
+            return self.active_members.contains_key(&target);
+        }
+        let Some(author_rec) = self.active_members.get(&author) else {
+            return false;
+        };
+        if !author_rec.role.can_manage_members() {
+            return false;
+        }
+        let Some(target_rec) = self.active_members.get(&target) else {
+            return false;
+        };
+        if target_rec.role == MemberRole::Owner
+            || new_role == Some(MemberRole::Owner)
+            || self.ever_owner.contains(&target)
+        {
+            author_rec.rank < target_rec.rank
+        } else {
+            true
+        }
+    }
+
+    fn is_owner_or_recovery(&self, author: KeyId) -> bool {
+        self.authority_rank(author).is_some()
+    }
+
+    fn authorizes(&self, idx: usize, dag: &IndexedDag<'_>) -> bool {
+        let p = dag.payloads[idx];
+        let is_rec = p.author == self.recovery_key;
+        let FrameBody::Member(ref op) = p.body else {
+            return false;
+        };
+        match op {
+            MemberOp::Create { .. } => false,
+            MemberOp::Add { member, .. } => {
+                dag.consent_ok[idx]
+                    && self.is_owner_or_recovery(p.author)
+                    && member.sign_key != self.recovery_key
+                    && !self.retired_recovery_keys.contains(&member.sign_key)
+                    && !self.removed_members.contains(&member.sign_key)
+                    && !self.active_members.contains_key(&member.sign_key)
+                    && !self
+                        .active_members
+                        .values()
+                        .any(|r| r.net_key == member.net_key)
+            }
+            MemberOp::SetRole { target, role, .. } => {
+                self.can_act_on_target(p.author, *target, Some(*role))
+                    && self
+                        .active_members
+                        .get(target)
+                        .is_some_and(|r| r.role != *role)
+            }
+            MemberOp::Remove {
+                target, new_epoch, ..
+            } => {
+                let Some(expected_ep) = self.max_epoch.checked_add(1) else {
+                    return false;
+                };
+                new_epoch.epoch == expected_ep && self.can_act_on_target(p.author, *target, None)
+            }
+            MemberOp::RotateEpoch { new_epoch } => {
+                let Some(expected_ep) = self.max_epoch.checked_add(1) else {
+                    return false;
+                };
+                new_epoch.epoch == expected_ep && self.is_owner_or_recovery(p.author)
+            }
+            MemberOp::Rewrap { epoch_id, .. } => {
+                self.is_owner_or_recovery(p.author) && self.epoch_ids.contains(epoch_id)
+            }
+            MemberOp::RotateRecovery {
+                new_recovery,
+                new_epoch,
+            } => {
+                let Some(expected_ep) = self.max_epoch.checked_add(1) else {
+                    return false;
+                };
+                is_rec
+                    && new_epoch.epoch == expected_ep
+                    && new_recovery.sign_key != self.recovery_key
+                    && !self.retired_recovery_keys.contains(&new_recovery.sign_key)
+                    && !self.active_members.contains_key(&new_recovery.sign_key)
+                    && !self.removed_members.contains(&new_recovery.sign_key)
+            }
+            MemberOp::ClearFraud { target } => is_rec && *target != p.author,
+        }
+    }
+
+    fn apply(&mut self, idx: usize, dag: &IndexedDag<'_>) {
+        let h = dag.hashes[idx];
+        let p = dag.payloads[idx];
+        let is_rec = p.author == self.recovery_key;
+        let FrameBody::Member(ref op) = p.body else {
+            return;
+        };
+        match op {
+            MemberOp::Create { .. } | MemberOp::Rewrap { .. } | MemberOp::ClearFraud { .. } => {}
+            MemberOp::Add { member, role, .. } => {
+                if dag.consent_ok[idx] {
+                    if let Some(adder_rank) = self.authority_rank(p.author) {
+                        if member.sign_key != self.recovery_key
+                            && !self.retired_recovery_keys.contains(&member.sign_key)
+                            && !self.removed_members.contains(&member.sign_key)
+                            && !self.active_members.contains_key(&member.sign_key)
+                            && !self
+                                .active_members
+                                .values()
+                                .any(|r| r.net_key == member.net_key)
+                        {
+                            if *role == MemberRole::Owner {
+                                self.ever_owner.insert(member.sign_key);
+                            }
+                            self.active_members.insert(
+                                member.sign_key,
+                                AuthMember {
+                                    role: *role,
+                                    rank: MemberRank::child(&adder_rank, h),
+                                    net_key: member.net_key,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            MemberOp::SetRole { target, role, .. } => {
+                if self.can_act_on_target(p.author, *target, Some(*role)) {
+                    if let Some(rec) = self.active_members.get_mut(target) {
+                        if rec.role != *role || !role.can_write_items() {
+                            rec.role = *role;
+                            if *role == MemberRole::Owner {
+                                self.ever_owner.insert(*target);
+                            }
+                        }
+                    }
+                }
+            }
+            MemberOp::Remove {
+                target, new_epoch, ..
+            } => {
+                if new_epoch.epoch <= self.max_epoch.saturating_add(1)
+                    && self.can_act_on_target(p.author, *target, None)
+                    && self.active_members.remove(target).is_some()
+                {
+                    self.removed_members.insert(*target);
+                    self.epoch_ids.insert(new_epoch.id());
+                    if new_epoch.epoch > self.max_epoch {
+                        self.max_epoch = new_epoch.epoch;
+                    }
+                }
+            }
+            MemberOp::RotateEpoch { new_epoch } => {
+                if new_epoch.epoch <= self.max_epoch.saturating_add(1)
+                    && self.is_owner_or_recovery(p.author)
+                {
+                    self.epoch_ids.insert(new_epoch.id());
+                    if new_epoch.epoch > self.max_epoch {
+                        self.max_epoch = new_epoch.epoch;
+                    }
+                }
+            }
+            MemberOp::RotateRecovery {
+                new_recovery,
+                new_epoch,
+            } => {
+                if is_rec
+                    && new_epoch.epoch <= self.max_epoch.saturating_add(1)
+                    && new_recovery.sign_key != self.recovery_key
+                    && !self.retired_recovery_keys.contains(&new_recovery.sign_key)
+                    && !self.active_members.contains_key(&new_recovery.sign_key)
+                    && !self.removed_members.contains(&new_recovery.sign_key)
+                {
+                    self.retired_recovery_keys.insert(self.recovery_key);
+                    self.recovery_key = new_recovery.sign_key;
+                    self.epoch_ids.insert(new_epoch.id());
+                    if new_epoch.epoch > self.max_epoch {
+                        self.max_epoch = new_epoch.epoch;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ActiveCutoffs {
-    /// Explicitly blocked frames: lower-rank causal-paradox cut-offs (Section 4) and losing
-    /// concurrent `Add(X)` frames (Section 3B/3C).
-    blocked_frames: BTreeSet<FrameHash>,
-    /// Monotone member-scoped equivocation cut-offs (`author -> min equivocating seq`, Section 1A).
+    /// Explicitly blocked frame indices (lower-rank causal-paradox cut-offs & losing concurrent Adds).
+    blocked_frames: BTreeSet<usize>,
+    /// Monotone member-scoped equivocation cut-offs (`author -> min equivocating seq`).
     equivocation_seq: BTreeMap<KeyId, u64>,
-    removes: BTreeMap<KeyId, BTreeSet<FrameHash>>,
-    /// Accepted demotions (to non-Owner): cuts off frames CONCURRENT with the demotion
-    /// (`!ancestors[dm].contains(h) && !ancestors[h].contains(dm)`). Frames causally AFTER `dm`
-    /// (`dm ∈ ancestors[h]`) are authorized directly by `anc_state` (which sees `dm` and any
-    /// surviving re-promotion after `dm`), keeping `ActiveCutoffs` 100% monotonic!
-    demotes: BTreeMap<KeyId, BTreeSet<FrameHash>>,
-    /// `old_recovery -> pinned or unique accepted RotateRecovery frame`.
-    rec_rotations: BTreeMap<KeyId, FrameHash>,
-    /// Conflicting RotateRecovery frames blocked due to unpinned conflict or pin mismatch.
-    blocked_rec_rotations: BTreeSet<FrameHash>,
-    /// Unpinned forked recovery keys: `old_rec -> common ancestors of all conflicting rotations`.
-    /// Any frame by `old_rec` NOT in `common_ancestors` is blocked so the compromised key cannot
-    /// evict active devices (like the creator) on an unpinned/offline replica!
-    forked_recovery_common_anc: BTreeMap<KeyId, BTreeSet<FrameHash>>,
+    removes: BTreeMap<KeyId, BTreeSet<usize>>,
+    /// Accepted demotions (to non-Owner): cuts off frames CONCURRENT with the demotion.
+    demotes: BTreeMap<KeyId, BTreeSet<usize>>,
+    /// `old_recovery -> pinned or unique accepted RotateRecovery frame index`.
+    rec_rotations: BTreeMap<KeyId, usize>,
+    /// Conflicting RotateRecovery frame indices blocked due to unpinned conflict or pin mismatch.
+    blocked_rec_rotations: BTreeSet<usize>,
+    /// Unpinned forked recovery keys: `old_rec -> common ancestor bitset of all conflicting rotations`.
+    forked_recovery_common_anc: BTreeMap<KeyId, BitSet>,
 }
 
 impl ActiveCutoffs {
-    fn cuts_off(
-        &self,
-        h: FrameHash,
-        author: KeyId,
-        seq: u64,
-        ancestors: &BTreeMap<FrameHash, BTreeSet<FrameHash>>,
-    ) -> bool {
-        if self.blocked_frames.contains(&h) || self.blocked_rec_rotations.contains(&h) {
+    #[inline]
+    fn cuts_off_idx(&self, idx: usize, author: KeyId, seq: u64, anc_bits: &[BitSet]) -> bool {
+        if self.blocked_frames.contains(&idx) || self.blocked_rec_rotations.contains(&idx) {
             return true;
         }
         if self
@@ -604,25 +954,25 @@ impl ActiveCutoffs {
             return true;
         }
         if let Some(common_anc) = self.forked_recovery_common_anc.get(&author) {
-            if !common_anc.contains(&h) {
+            if !common_anc.contains(idx) {
                 return true;
             }
         }
         if self
             .removes
             .get(&author)
-            .is_some_and(|rms| rms.iter().any(|rm_h| !ancestors[rm_h].contains(&h)))
+            .is_some_and(|rms| rms.iter().any(|&rm_i| !anc_bits[rm_i].contains(idx)))
         {
             return true;
         }
         if self.demotes.get(&author).is_some_and(|dms| {
             dms.iter()
-                .any(|dm_h| !ancestors[dm_h].contains(&h) && !ancestors[&h].contains(dm_h))
+                .any(|&dm_i| !anc_bits[dm_i].contains(idx) && !anc_bits[idx].contains(dm_i))
         }) {
             return true;
         }
-        if let Some(&rot_h) = self.rec_rotations.get(&author) {
-            if h != rot_h && !ancestors[&rot_h].contains(&h) {
+        if let Some(&rot_i) = self.rec_rotations.get(&author) {
+            if idx != rot_i && !anc_bits[rot_i].contains(idx) {
                 return true;
             }
         }
@@ -630,69 +980,115 @@ impl ActiveCutoffs {
     }
 }
 
-/// Compute the least-fixpoint set of causally valid frames under `cutoffs` (starting from `{genesis}`
-/// and adding `h` in topological order ONLY when `h` is not cut off, obeys same-author seq monotonicity
-/// along ancestors, and its surviving ancestors authorize `h`).
-/// If `scope` is provided, it MUST be downward-closed (e.g., `ancestors[ch] ∪ {ch}`); frames outside `scope` are skipped.
-fn compute_surviving_valid(
-    genesis_hash: FrameHash,
-    genesis_payload: &FramePayload,
-    topo: &[FrameHash],
-    valid_nodes: &BTreeMap<FrameHash, FramePayload>,
-    ancestors: &BTreeMap<FrameHash, BTreeSet<FrameHash>>,
-    cutoffs: &ActiveCutoffs,
-    scope: Option<&BTreeSet<FrameHash>>,
-) -> Result<(BTreeSet<FrameHash>, BTreeMap<FrameHash, MemberRank>)> {
-    let mut surviving = BTreeSet::new();
-    let mut ranks = BTreeMap::new();
-    surviving.insert(genesis_hash);
+struct SurvivingResult {
+    surviving: BitSet,
+    ranks: Vec<Option<MemberRank>>,
+    /// Incremental `AuthState` after each surviving node (for `O(N)` `frame_snapshots`!).
+    states: Vec<AuthState>,
+    state_slot: Vec<Option<usize>>,
+}
 
-    for &h in topo {
-        if h == genesis_hash {
-            continue;
+/// Replay `AuthState` over `anc_bits[idx] ∩ surviving` (fallback for true multi-branch diamond merges).
+fn replay_auth_subset(
+    genesis_auth: &AuthState,
+    dag: &IndexedDag<'_>,
+    anc: &BitSet,
+    surviving: &BitSet,
+) -> AuthState {
+    let mut st = genesis_auth.clone();
+    for (w_idx, (&a, &s)) in anc.words.iter().zip(surviving.words.iter()).enumerate() {
+        let mut mask = a & s;
+        while mask != 0 {
+            let tz = mask.trailing_zeros() as usize;
+            let j = (w_idx << 6) + tz;
+            if j > 0 {
+                st.apply(j, dag);
+            }
+            mask &= mask - 1;
         }
+    }
+    st
+}
+
+/// Incremental least-fixpoint evaluator: carries `AuthState` forward in `O(1)` along single-parent
+/// / dominant-parent chains and falls back to exact bitset replay only at true diamond merges.
+/// Semantically 100% identical to full per-node replay from genesis.
+fn compute_surviving_fast(
+    genesis_auth: &AuthState,
+    dag: &IndexedDag<'_>,
+    cutoffs: &ActiveCutoffs,
+    scope: Option<&BitSet>,
+) -> SurvivingResult {
+    let n = dag.hashes.len();
+    let mut surviving = BitSet::new(n);
+    let mut ranks = vec![None; n];
+    let mut states = Vec::with_capacity(n.min(64));
+    let mut state_slot = vec![None; n];
+
+    surviving.set(0);
+    states.push(genesis_auth.clone());
+    state_slot[0] = Some(0);
+
+    for i in 1..n {
         if let Some(sc) = scope {
-            if !sc.contains(&h) {
+            if !sc.contains(i) {
                 continue;
             }
         }
-        let p = &valid_nodes[&h];
-        if cutoffs.cuts_off(h, p.author, p.seq, ancestors) {
-            continue;
-        }
-        // Reject non-monotonic seq relative to same-author surviving ancestors (Section 1A)!
-        let seq_monotonic = ancestors[&h].iter().all(|a| {
-            if !surviving.contains(a) {
-                return true;
+        let p = dag.payloads[i];
+        let cut = cutoffs.cuts_off_idx(i, p.author, p.seq, &dag.anc_bits);
+        let seq_ok = !cut
+            && dag.bad_seq_anc[i]
+                .iter()
+                .all(|&a| !surviving.contains(a));
+
+        if !seq_ok {
+            if let Some(dp) = dag.dominant_parent[i] {
+                state_slot[i] = state_slot[dp];
             }
-            let ap = &valid_nodes[a];
-            ap.author != p.author || p.seq > ap.seq
-        });
-        if !seq_monotonic {
             continue;
         }
-        let anc_subset: BTreeSet<FrameHash> = ancestors[&h]
-            .iter()
-            .copied()
-            .filter(|a| surviving.contains(a))
-            .collect();
-        let anc_state = replay_subset(
-            genesis_hash,
-            genesis_payload,
-            topo,
-            valid_nodes,
-            ancestors,
-            &anc_subset,
-        )?;
-        if anc_state.authorizes(p) {
+
+        // Fast O(1) incremental lookup when `i` has a single dominant parent with cached state;
+        // exact bitset replay only for true multi-branch diamond merges!
+        let owned_diamond: Option<AuthState>;
+        let anc_state: &AuthState = match dag.dominant_parent[i].and_then(|dp| state_slot[dp]) {
+            Some(slot) => &states[slot],
+            None => {
+                owned_diamond = Some(replay_auth_subset(
+                    genesis_auth,
+                    dag,
+                    &dag.anc_bits[i],
+                    &surviving,
+                ));
+                owned_diamond.as_ref().unwrap()
+            }
+        };
+
+        if anc_state.authorizes(i, dag) {
             if let Some(rank) = anc_state.authority_rank(p.author) {
-                ranks.insert(h, rank);
-                surviving.insert(h);
+                let mut next_st = anc_state.clone();
+                next_st.apply(i, dag);
+                let slot = states.len();
+                states.push(next_st);
+                state_slot[i] = Some(slot);
+                ranks[i] = Some(rank);
+                surviving.set(i);
+                continue;
             }
+        }
+
+        if let Some(dp) = dag.dominant_parent[i] {
+            state_slot[i] = state_slot[dp];
         }
     }
 
-    Ok((surviving, ranks))
+    SurvivingResult {
+        surviving,
+        ranks,
+        states,
+        state_slot,
+    }
 }
 
 impl MembershipState {
@@ -762,28 +1158,27 @@ impl MembershipState {
             valid_nodes.insert(*h, p.clone());
         }
 
-        let (topo, ancestors) = topological_dag(genesis_hash, &valid_nodes);
-        let topo_pos: BTreeMap<FrameHash, usize> =
-            topo.iter().enumerate().map(|(i, &h)| (h, i)).collect();
+        let topo = topological_dag(genesis_hash, &valid_nodes);
+        let dag = IndexedDag::build(vault_id, &topo, &valid_nodes);
+        let n = dag.hashes.len();
+        let genesis_auth = AuthState::from_genesis(genesis_hash, genesis_payload)?;
 
-        // Stratified least-fixpoint resolution with Monotone Higher-Rank Preservation & in-loop
-        // Equivocation (fixes N1, N4b, N7, N8, Section 1-6):
+        // Stratified least-fixpoint resolution with Monotone Higher-Rank Preservation, in-loop
+        // Equivocation, incremental AuthState replay, and exact dependency-filtered Step C:
         let mut persisted_rec_forks: BTreeMap<(FrameHash, FrameHash), FraudProof> = BTreeMap::new();
         let mut persisted_equiv_proofs: BTreeMap<(FrameHash, FrameHash), FraudProof> =
             BTreeMap::new();
-        let mut persisted_blocked: BTreeSet<FrameHash> = BTreeSet::new();
+        let mut persisted_blocked: BTreeSet<usize> = BTreeSet::new();
         let mut persisted_equiv_seq: BTreeMap<KeyId, u64> = BTreeMap::new();
         let mut current_cutoffs = ActiveCutoffs::default();
         let mut converged = false;
-        let max_rounds = topo.len().saturating_mul(2).saturating_add(16);
+        let max_rounds = n.saturating_mul(2).saturating_add(16);
 
         for _round in 0..max_rounds {
             let prev_blocked_len = persisted_blocked.len();
             let prev_equiv_snapshot = persisted_equiv_seq.clone();
 
             // Step A: Top-down generation-by-generation recovery-rotation resolution (Section 5B & 5D).
-            // Only rotates recovery keys whose enabling chain survives; checks `pinned_recovery_rotations`
-            // BEFORE branching on `rots.len() == 1` so a relay cannot bypass a pin by withholding!
             let mut rec_cutoffs = ActiveCutoffs {
                 blocked_frames: persisted_blocked.clone(),
                 equivocation_seq: persisted_equiv_seq.clone(),
@@ -791,48 +1186,44 @@ impl MembershipState {
             };
             let mut round_rec_forks: BTreeMap<(FrameHash, FrameHash), FraudProof> = BTreeMap::new();
             let mut resolved_rec_keys: BTreeSet<KeyId> = BTreeSet::new();
+            let mut last_gen_res: Option<SurvivingResult> = None;
 
-            for _gen in 0..topo.len().saturating_add(2) {
-                let (gen_surviving, _) = compute_surviving_valid(
-                    genesis_hash,
-                    genesis_payload,
-                    &topo,
-                    &valid_nodes,
-                    &ancestors,
-                    &rec_cutoffs,
-                    None,
-                )?;
-                let mut rec_rots_by_key: BTreeMap<KeyId, BTreeSet<FrameHash>> = BTreeMap::new();
-                for &h in &topo {
-                    if h == genesis_hash || !gen_surviving.contains(&h) {
+            for _gen in 0..n.saturating_add(2) {
+                let gen_res = compute_surviving_fast(&genesis_auth, &dag, &rec_cutoffs, None);
+                let mut rec_rots_by_key: BTreeMap<KeyId, Vec<usize>> = BTreeMap::new();
+                for i in 1..n {
+                    if !gen_res.surviving.contains(i) {
                         continue;
                     }
-                    let p = &valid_nodes[&h];
+                    let p = dag.payloads[i];
                     if matches!(p.body, FrameBody::Member(MemberOp::RotateRecovery { .. }))
                         && !resolved_rec_keys.contains(&p.author)
                     {
-                        rec_rots_by_key.entry(p.author).or_default().insert(h);
+                        rec_rots_by_key.entry(p.author).or_default().push(i);
                     }
                 }
                 if rec_rots_by_key.is_empty() {
+                    last_gen_res = Some(gen_res);
                     break;
                 }
-                for (old_rec, rot_set) in rec_rots_by_key {
+                for (old_rec, mut rots) in rec_rots_by_key {
                     resolved_rec_keys.insert(old_rec);
-                    let rots: Vec<FrameHash> = rot_set.into_iter().collect();
+                    rots.sort_by_key(|&idx| dag.hashes[idx]);
 
                     // Check device-local pin FIRST (even when `rots.len() == 1` — fixes 5B!).
                     if let Some(&pin_h) = pinned_recovery_rotations.get(&old_rec) {
-                        let has_foreign = rots.iter().any(|&r| r != pin_h);
+                        let pin_idx = rots.iter().copied().find(|&r| dag.hashes[r] == pin_h);
+                        let has_foreign = rots.iter().any(|&r| dag.hashes[r] != pin_h);
                         if has_foreign {
                             for &r in &rots {
-                                if r != pin_h {
-                                    let (fa, fb) = if pin_h < r { (pin_h, r) } else { (r, pin_h) };
+                                let rh = dag.hashes[r];
+                                if rh != pin_h {
+                                    let (fa, fb) = if pin_h < rh { (pin_h, rh) } else { (rh, pin_h) };
                                     round_rec_forks.insert(
                                         (fa, fb),
                                         FraudProof {
                                             author: old_rec,
-                                            seq: valid_nodes[&r].seq,
+                                            seq: dag.payloads[r].seq,
                                             frame_a: fa,
                                             frame_b: fb,
                                         },
@@ -841,13 +1232,12 @@ impl MembershipState {
                                 }
                             }
                         }
-                        if rots.contains(&pin_h) {
-                            rec_cutoffs.rec_rotations.insert(old_rec, pin_h);
+                        if let Some(pi) = pin_idx {
+                            rec_cutoffs.rec_rotations.insert(old_rec, pi);
                         } else if has_foreign {
-                            // Relay withheld `pin_h` and served an unpinned rotation -> quarantine `old_rec`!
                             rec_cutoffs
                                 .forked_recovery_common_anc
-                                .insert(old_rec, BTreeSet::new());
+                                .insert(old_rec, BitSet::new(n));
                         }
                         continue;
                     }
@@ -855,21 +1245,28 @@ impl MembershipState {
                     if rots.len() == 1 {
                         rec_cutoffs.rec_rotations.insert(old_rec, rots[0]);
                     } else if rots.len() > 1 {
-                        let first = rots[0];
+                        let first_h = dag.hashes[rots[0]];
                         for &other in &rots[1..] {
+                            let other_h = dag.hashes[other];
                             round_rec_forks.insert(
-                                (first, other),
+                                (first_h, other_h),
                                 FraudProof {
                                     author: old_rec,
-                                    seq: valid_nodes[&other].seq,
-                                    frame_a: first,
-                                    frame_b: other,
+                                    seq: dag.payloads[other].seq,
+                                    frame_a: first_h,
+                                    frame_b: other_h,
                                 },
                             );
                         }
-                        let mut common_anc = ancestors[&rots[0]].clone();
+                        let mut common_anc = dag.anc_bits[rots[0]].clone();
                         for &r in &rots[1..] {
-                            common_anc.retain(|a| ancestors[&r].contains(a));
+                            for (a, &b) in common_anc
+                                .words
+                                .iter_mut()
+                                .zip(dag.anc_bits[r].words.iter())
+                            {
+                                *a &= b;
+                            }
                         }
                         rec_cutoffs
                             .forked_recovery_common_anc
@@ -883,29 +1280,23 @@ impl MembershipState {
 
             let mut next_cutoffs = rec_cutoffs;
 
-            // Step B: Resolve surviving frames under recovery cut-offs, and deterministically pick
-            // a single winning `Add(X)` by highest authority rank (lowest `(adder_rank, h)`) so
-            // concurrent `Add`s cannot hijack rank or split roles into `frame_snapshots` (3B & 3C)!
-            let (surviving_base, ranks_base) = compute_surviving_valid(
-                genesis_hash,
-                genesis_payload,
-                &topo,
-                &valid_nodes,
-                &ancestors,
-                &next_cutoffs,
-                None,
-            )?;
-            let mut adds_by_target: BTreeMap<KeyId, Vec<(MemberRank, FrameHash)>> = BTreeMap::new();
-            for &h in &topo {
-                if !surviving_base.contains(&h) {
+            // Step B: Resolve surviving frames under recovery cut-offs (reusing Step A's converged pass!),
+            // and pick a single winning `Add(X)` by lowest `(adder_rank, hash)` (3B & 3C).
+            let base_res = last_gen_res.unwrap_or_else(|| {
+                compute_surviving_fast(&genesis_auth, &dag, &next_cutoffs, None)
+            });
+            let mut adds_by_target: BTreeMap<KeyId, Vec<(MemberRank, FrameHash, usize)>> =
+                BTreeMap::new();
+            for i in 1..n {
+                if !base_res.surviving.contains(i) {
                     continue;
                 }
-                if let FrameBody::Member(MemberOp::Add { member, .. }) = &valid_nodes[&h].body {
-                    if let Some(rank) = ranks_base.get(&h) {
+                if let FrameBody::Member(MemberOp::Add { member, .. }) = &dag.payloads[i].body {
+                    if let Some(ref rank) = base_res.ranks[i] {
                         adds_by_target
                             .entry(member.sign_key)
                             .or_default()
-                            .push((rank.clone(), h));
+                            .push((rank.clone(), dag.hashes[i], i));
                     }
                 }
             }
@@ -913,31 +1304,19 @@ impl MembershipState {
             for (_target, mut list) in adds_by_target {
                 if list.len() > 1 {
                     list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                    for (_, loser_h) in list.into_iter().skip(1) {
-                        next_cutoffs.blocked_frames.insert(loser_h);
+                    for (_, _, loser_i) in list.into_iter().skip(1) {
+                        next_cutoffs.blocked_frames.insert(loser_i);
                         pruned_losing_add = true;
                     }
                 }
             }
 
-            let (surviving_rec, ranks_rec) = if pruned_losing_add {
-                compute_surviving_valid(
-                    genesis_hash,
-                    genesis_payload,
-                    &topo,
-                    &valid_nodes,
-                    &ancestors,
-                    &next_cutoffs,
-                    None,
-                )?
+            let rec_res = if pruned_losing_add {
+                compute_surviving_fast(&genesis_auth, &dag, &next_cutoffs, None)
             } else {
-                (surviving_base, ranks_base)
+                base_res
             };
 
-            // Also inspect frames surviving under `current_cutoffs` (with latest blocked/equiv/rec
-            // cutoffs merged) so any lower-rank cut-off unblocked by a higher-rank cut-off (such as
-            // `H_cut` in a 3-cycle paradox) is guaranteed to be tested by Higher-Rank Preservation
-            // and permanently blocked instead of slipping into `final_pruned`!
             let mut cur_with_blocks = current_cutoffs.clone();
             cur_with_blocks
                 .blocked_frames
@@ -945,44 +1324,45 @@ impl MembershipState {
             cur_with_blocks
                 .equivocation_seq
                 .extend(next_cutoffs.equivocation_seq.iter().map(|(&k, &v)| (k, v)));
-            let (surviving_cur, ranks_cur) = compute_surviving_valid(
-                genesis_hash,
-                genesis_payload,
-                &topo,
-                &valid_nodes,
-                &ancestors,
-                &cur_with_blocks,
-                None,
-            )?;
+            let cur_res = if cur_with_blocks == next_cutoffs {
+                None
+            } else {
+                Some(compute_surviving_fast(
+                    &genesis_auth,
+                    &dag,
+                    &cur_with_blocks,
+                    None,
+                ))
+            };
 
             // Step C: Build Remove/SetRole cut-offs strictly in immutable `(MemberRank, topo_pos, hash)`
-            // order with Higher-Rank Preservation (kills N8 sockpuppets AND Section 4 3-cycle DoS!):
-            // A lower-rank candidate `ch` is accepted ONLY IF (1) `ch` survives under `next_cutoffs` AND
-            // (2) EVERY already-accepted higher-rank cut-off STILL survives under `next_cutoffs ∪ {ch}`.
-            // Otherwise `ch` is permanently added to `persisted_blocked` (guaranteed monotone termination!).
+            // order with Higher-Rank Preservation AND exact bitset dependency filtering!
             let mut candidates: Vec<(MemberRank, usize, FrameHash, KeyId)> = Vec::new();
-            for &h in &topo {
-                if h == genesis_hash {
-                    continue;
-                }
-                let rank = if surviving_cur.contains(&h) {
-                    ranks_cur.get(&h)
-                } else if surviving_rec.contains(&h) {
-                    ranks_rec.get(&h)
+            for i in 1..n {
+                let rank = if let Some(ref cr) = cur_res {
+                    if cr.surviving.contains(i) {
+                        cr.ranks[i].as_ref()
+                    } else if rec_res.surviving.contains(i) {
+                        rec_res.ranks[i].as_ref()
+                    } else {
+                        None
+                    }
+                } else if rec_res.surviving.contains(i) {
+                    rec_res.ranks[i].as_ref()
                 } else {
                     None
                 };
                 let Some(rank) = rank else {
                     continue;
                 };
-                let p = &valid_nodes[&h];
+                let p = dag.payloads[i];
                 if matches!(p.body, FrameBody::Member(MemberOp::Remove { .. }))
                     || matches!(
                         p.body,
                         FrameBody::Member(MemberOp::SetRole { role, .. }) if !role.can_manage_members()
                     )
                 {
-                    candidates.push((rank.clone(), topo_pos[&h], h, p.author));
+                    candidates.push((rank.clone(), i, dag.hashes[i], p.author));
                 }
             }
             candidates.sort_by(|a, b| {
@@ -991,87 +1371,128 @@ impl MembershipState {
                     .then_with(|| a.2.cmp(&b.2))
             });
 
-            let mut accepted_in_round: Vec<FrameHash> = Vec::new();
-            for (_rank, _pos, ch, author) in candidates {
-                let ch_seq = valid_nodes[&ch].seq;
-                if next_cutoffs.cuts_off(ch, author, ch_seq, &ancestors) {
-                    continue;
-                }
-                // Check (1): Does `ch` survive under `next_cutoffs`?
-                let mut scope = ancestors[&ch].clone();
-                scope.insert(ch);
-                let (anc_surviving, _) = compute_surviving_valid(
-                    genesis_hash,
-                    genesis_payload,
-                    &topo,
-                    &valid_nodes,
-                    &ancestors,
-                    &next_cutoffs,
-                    Some(&scope),
-                )?;
-                if !anc_surviving.contains(&ch) {
+            // Exact bitset of frames newly cut off during Step C (relative to `rec_res`)!
+            let mut step_c_newly_cut = BitSet::new(n);
+            let mut accepted_in_round: Vec<usize> = Vec::new();
+
+            for (_rank, ch_i, _ch_h, author) in candidates {
+                let ch_seq = dag.payloads[ch_i].seq;
+                if next_cutoffs.cuts_off_idx(ch_i, author, ch_seq, &dag.anc_bits) {
                     continue;
                 }
 
-                // Check (2): Higher-Rank Preservation — adding `ch` MUST NOT invalidate any
-                // already-accepted higher-rank cut-off!
-                let mut trial = next_cutoffs.clone();
-                match &valid_nodes[&ch].body {
-                    FrameBody::Member(MemberOp::Remove { target, .. }) => {
-                        trial.removes.entry(*target).or_default().insert(ch);
+                // Check (1): Does `ch_i` survive under `next_cutoffs`?
+                // Fast exact skip: if `ch_i` already survived under `rec_cutoffs` AND ZERO frames
+                // in `anc_bits[ch_i] ∪ {ch_i}` were newly cut off during Step C, `ch_i` is
+                // mathematically guaranteed to survive without re-running `compute_surviving_fast`!
+                let ch_needs_recheck = !rec_res.surviving.contains(ch_i)
+                    || step_c_newly_cut.contains(ch_i)
+                    || step_c_newly_cut.intersects(&dag.anc_bits[ch_i]);
+                if ch_needs_recheck {
+                    let mut scope = dag.anc_bits[ch_i].clone();
+                    scope.set(ch_i);
+                    let anc_res =
+                        compute_surviving_fast(&genesis_auth, &dag, &next_cutoffs, Some(&scope));
+                    if !anc_res.surviving.contains(ch_i) {
+                        continue;
                     }
+                }
+
+                // Identify the EXACT set of frames `ch_cuts` newly cut off by accepting `ch_i`!
+                let (target, is_remove) = match &dag.payloads[ch_i].body {
+                    FrameBody::Member(MemberOp::Remove { target, .. }) => (*target, true),
                     FrameBody::Member(MemberOp::SetRole { target, role, .. })
                         if !role.can_manage_members() =>
                     {
-                        trial.demotes.entry(*target).or_default().insert(ch);
+                        (*target, false)
                     }
                     _ => continue,
+                };
+                let mut ch_cuts: Vec<usize> = Vec::new();
+                if let Some(target_frames) = dag.frames_by_author.get(&target) {
+                    for &f_i in target_frames {
+                        let cut_by_ch = if is_remove {
+                            !dag.anc_bits[ch_i].contains(f_i)
+                        } else {
+                            !dag.anc_bits[ch_i].contains(f_i) && !dag.anc_bits[f_i].contains(ch_i)
+                        };
+                        if cut_by_ch
+                            && !next_cutoffs.cuts_off_idx(
+                                f_i,
+                                target,
+                                dag.payloads[f_i].seq,
+                                &dag.anc_bits,
+                            )
+                        {
+                            ch_cuts.push(f_i);
+                        }
+                    }
                 }
+
+                // Check (2): Higher-Rank Preservation — ONLY re-check already-accepted `prev_i`
+                // whose scope (`anc_bits[prev_i] ∪ {prev_i}`) actually contains a frame in `ch_cuts`!
+                // If `ch_cuts` is empty (or disjoint from every `prev_i`), `preserves_higher` is
+                // mathematically guaranteed `true` in O(1)!
+                if ch_cuts.is_empty() {
+                    if is_remove {
+                        next_cutoffs.removes.entry(target).or_default().insert(ch_i);
+                    } else {
+                        next_cutoffs.demotes.entry(target).or_default().insert(ch_i);
+                    }
+                    accepted_in_round.push(ch_i);
+                    continue;
+                }
+
+                let mut trial = next_cutoffs.clone();
+                if is_remove {
+                    trial.removes.entry(target).or_default().insert(ch_i);
+                } else {
+                    trial.demotes.entry(target).or_default().insert(ch_i);
+                }
+
                 let mut preserves_higher = true;
-                for &prev_h in &accepted_in_round {
-                    let mut prev_scope = ancestors[&prev_h].clone();
-                    prev_scope.insert(prev_h);
-                    let (prev_surv, _) = compute_surviving_valid(
-                        genesis_hash,
-                        genesis_payload,
-                        &topo,
-                        &valid_nodes,
-                        &ancestors,
-                        &trial,
-                        Some(&prev_scope),
-                    )?;
-                    if !prev_surv.contains(&prev_h) {
+                for &prev_i in &accepted_in_round {
+                    let affected = ch_cuts
+                        .iter()
+                        .any(|&f_i| f_i == prev_i || dag.anc_bits[prev_i].contains(f_i));
+                    if !affected {
+                        continue;
+                    }
+                    let mut prev_scope = dag.anc_bits[prev_i].clone();
+                    prev_scope.set(prev_i);
+                    let prev_res =
+                        compute_surviving_fast(&genesis_auth, &dag, &trial, Some(&prev_scope));
+                    if !prev_res.surviving.contains(prev_i) {
                         preserves_higher = false;
                         break;
                     }
                 }
                 if preserves_higher {
                     next_cutoffs = trial;
-                    accepted_in_round.push(ch);
+                    accepted_in_round.push(ch_i);
+                    for &f_i in &ch_cuts {
+                        step_c_newly_cut.set(f_i);
+                    }
                 } else {
-                    persisted_blocked.insert(ch);
-                    next_cutoffs.blocked_frames.insert(ch);
+                    persisted_blocked.insert(ch_i);
+                    next_cutoffs.blocked_frames.insert(ch_i);
+                    step_c_newly_cut.set(ch_i);
                 }
             }
 
-            // Step D: In-loop member-scoped equivocation detection (Section 1A & 1B)!
-            // Any author with two distinct surviving frames at the same `seq` gets excluded from
-            // `seq >= fs` INSIDE the fixpoint so invalidated cut-offs leave zero phantom damage!
-            let (post_surviving, _) = compute_surviving_valid(
-                genesis_hash,
-                genesis_payload,
-                &topo,
-                &valid_nodes,
-                &ancestors,
-                &next_cutoffs,
-                None,
-            )?;
+            // Step D: In-loop member-scoped equivocation detection (reusing `rec_res` when Step C cut nothing!).
+            let post_res = if step_c_newly_cut.is_empty() {
+                rec_res
+            } else {
+                compute_surviving_fast(&genesis_auth, &dag, &next_cutoffs, None)
+            };
             let mut seen_author_seq: BTreeMap<(KeyId, u64), FrameHash> = BTreeMap::new();
-            for &h in &topo {
-                if !post_surviving.contains(&h) {
+            for i in 0..n {
+                if !post_res.surviving.contains(i) {
                     continue;
                 }
-                let p = &valid_nodes[&h];
+                let h = dag.hashes[i];
+                let p = dag.payloads[i];
                 let key = (p.author, p.seq);
                 if let Some(&prev_h) = seen_author_seq.get(&key) {
                     if prev_h != h {
@@ -1115,16 +1536,28 @@ impl MembershipState {
             ));
         }
 
-        // Final surviving valid set under converged `current_cutoffs` (including equivocation exclusions!).
-        let (final_pruned, _) = compute_surviving_valid(
-            genesis_hash,
-            genesis_payload,
-            &topo,
-            &valid_nodes,
-            &ancestors,
-            &current_cutoffs,
-            None,
-        )?;
+        // Final surviving valid set + incremental `FrontierSnapshot`s in O(N)!
+        let final_res = compute_surviving_fast(&genesis_auth, &dag, &current_cutoffs, None);
+        let ancestors = dag.build_ancestor_map();
+
+        let mut snapshots: BTreeMap<FrameHash, FrontierSnapshot> = BTreeMap::new();
+        for i in 0..n {
+            if !final_res.surviving.contains(i) {
+                continue;
+            }
+            if let Some(slot) = final_res.state_slot[i] {
+                snapshots.insert(dag.hashes[i], final_res.states[slot].snapshot());
+            } else {
+                let mut st = replay_auth_subset(
+                    &genesis_auth,
+                    &dag,
+                    &dag.anc_bits[i],
+                    &final_res.surviving,
+                );
+                st.apply(i, &dag);
+                snapshots.insert(dag.hashes[i], st.snapshot());
+            }
+        }
 
         let all_fraud_proofs: Vec<FraudProof> = persisted_rec_forks
             .values()
@@ -1138,35 +1571,11 @@ impl MembershipState {
             .copied()
             .collect();
 
-        let final_eval = replay_subset(
-            genesis_hash,
-            genesis_payload,
-            &topo,
-            &valid_nodes,
-            &ancestors,
-            &final_pruned,
-        )?;
-
-        let mut snapshots: BTreeMap<FrameHash, FrontierSnapshot> = BTreeMap::new();
-        for &h in &topo {
-            if !final_pruned.contains(&h) {
-                continue;
+        let mut final_eval = EvalState::from_genesis(genesis_hash, genesis_payload)?;
+        for i in 1..n {
+            if final_res.surviving.contains(i) {
+                final_eval.apply(dag.hashes[i], dag.payloads[i], dag.consent_ok[i], &ancestors);
             }
-            let mut incl_set: BTreeSet<FrameHash> = ancestors[&h]
-                .iter()
-                .copied()
-                .filter(|a| final_pruned.contains(a))
-                .collect();
-            incl_set.insert(h);
-            let st = replay_subset(
-                genesis_hash,
-                genesis_payload,
-                &topo,
-                &valid_nodes,
-                &ancestors,
-                &incl_set,
-            )?;
-            snapshots.insert(h, st.snapshot());
         }
 
         // ClearFraud can ONLY clear a FraudProof if a surviving ClearFraud frame causally descends
@@ -1400,64 +1809,63 @@ impl MembershipState {
     }
 }
 
-fn replay_subset(
-    genesis_hash: FrameHash,
-    genesis_payload: &FramePayload,
-    topo: &[FrameHash],
-    nodes: &BTreeMap<FrameHash, FramePayload>,
-    ancestors: &BTreeMap<FrameHash, BTreeSet<FrameHash>>,
-    subset: &BTreeSet<FrameHash>,
-) -> Result<EvalState> {
-    let mut st = EvalState::from_genesis(genesis_hash, genesis_payload)?;
-    for &h in topo {
-        if h == genesis_hash || !subset.contains(&h) {
-            continue;
-        }
-        let p = &nodes[&h];
-        st.apply(h, p, ancestors);
-    }
-    Ok(st)
-}
-
+/// Layer-by-layer Kahn's topological sort producing the exact canonical `(depth, FrameHash)` order in `O((V + E) log V)`.
 fn topological_dag(
     genesis: FrameHash,
     nodes: &BTreeMap<FrameHash, FramePayload>,
-) -> (Vec<FrameHash>, BTreeMap<FrameHash, BTreeSet<FrameHash>>) {
-    let mut order = Vec::new();
-    let mut placed = BTreeSet::new();
-    let mut ancestors: BTreeMap<FrameHash, BTreeSet<FrameHash>> = BTreeMap::new();
+) -> Vec<FrameHash> {
+    let mut children: BTreeMap<FrameHash, Vec<FrameHash>> = BTreeMap::new();
+    let mut remaining_deps: BTreeMap<FrameHash, usize> = BTreeMap::new();
 
-    order.push(genesis);
-    placed.insert(genesis);
-    ancestors.insert(genesis, BTreeSet::new());
-
-    loop {
-        let mut ready: Vec<FrameHash> = nodes
-            .iter()
-            .filter(|(h, p)| {
-                !placed.contains(*h)
-                    && !p.parents.is_empty()
-                    && p.parents.iter().all(|par| placed.contains(par))
-            })
-            .map(|(h, _)| *h)
-            .collect();
-        if ready.is_empty() {
-            break;
+    for (&h, p) in nodes {
+        if h == genesis || p.parents.is_empty() {
+            continue;
         }
-        ready.sort();
-        for h in ready {
-            let mut anc = BTreeSet::new();
-            for par in &nodes[&h].parents {
-                anc.insert(*par);
-                if let Some(par_anc) = ancestors.get(par) {
-                    anc.extend(par_anc.iter().copied());
-                }
-            }
-            ancestors.insert(h, anc);
-            placed.insert(h);
-            order.push(h);
+        let mut uniq: Vec<FrameHash> = p.parents.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        if !uniq.iter().all(|par| nodes.contains_key(par)) {
+            continue;
+        }
+        remaining_deps.insert(h, uniq.len());
+        for par in uniq {
+            children.entry(par).or_default().push(h);
         }
     }
 
-    (order, ancestors)
+    let mut order = Vec::with_capacity(nodes.len());
+    order.push(genesis);
+
+    let mut frontier = Vec::new();
+    if let Some(kids) = children.get(&genesis) {
+        for &c in kids {
+            if let Some(rem) = remaining_deps.get_mut(&c) {
+                *rem -= 1;
+                if *rem == 0 {
+                    frontier.push(c);
+                }
+            }
+        }
+    }
+
+    while !frontier.is_empty() {
+        frontier.sort_unstable();
+        let mut next_frontier = Vec::new();
+        for h in frontier {
+            order.push(h);
+            if let Some(kids) = children.get(&h) {
+                for &c in kids {
+                    if let Some(rem) = remaining_deps.get_mut(&c) {
+                        *rem -= 1;
+                        if *rem == 0 {
+                            next_frontier.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    order
 }

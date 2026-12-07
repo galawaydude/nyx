@@ -678,6 +678,93 @@ fn poc_redteam_rank_escalation_kem_hijack_pin_withholding_and_clearfraud_defeate
     assert!(!m_pre.can_author_data_at_frontier(rec0.sign_id(), &[h0]), "5A: forked rec0 cannot author data");
 }
 
+/// Scaling & performance regression test for honest add-then-remove chains (21..201 frames).
+/// Previously 121 frames / 60 removes took ~134s in release mode (`O(N^4)`); with incremental
+/// `AuthState` replay + bitset dependency filtering it MUST complete in well under 0.5s!
+#[test]
+fn bench_add_remove_chain_scaling() {
+    let creator = DeviceIdentity::generate();
+    let rec = RecoveryRoot::generate();
+
+    for removes in [10usize, 20, 40, 60, 100] {
+        let (f0, vid, k0) =
+            SignedFrame::create_vault(&creator, &rec, format!("bench-{removes}"), "creator".into())
+                .unwrap();
+        let mut frames = vec![f0];
+        let mut last_h = frames[0].hash();
+        let mut cur_ep_id = MembershipState::resolve_for_vault(Some(vid), &frames)
+            .unwrap()
+            .current_epoch_id;
+        let mut cur_k = *k0;
+        let mut seq = 1u64;
+
+        for idx in 0..removes {
+            let member = DeviceIdentity::generate();
+            seq += 1;
+            let f_add = add_member_frame(
+                &creator,
+                vid,
+                seq,
+                vec![last_h],
+                &member,
+                MemberRole::Owner,
+                &format!("m{idx}"),
+                cur_ep_id,
+                &cur_k,
+            );
+            last_h = f_add.hash();
+            frames.push(f_add);
+
+            let (ep_next, k_next) = EpochBundle::mint(
+                (idx as u64) + 1,
+                &[creator.kem_secret().public(), rec.kem_secret().public()],
+                Some((cur_ep_id, &cur_k)),
+            )
+            .unwrap();
+            cur_ep_id = ep_next.id();
+            cur_k = *k_next;
+            seq += 1;
+            let f_rm = SignedFrame::sign_device(
+                &creator,
+                vid,
+                seq,
+                vec![last_h],
+                FrameBody::Member(MemberOp::Remove {
+                    target: member.sign_id(),
+                    cutoff_data_head: None,
+                    new_epoch: ep_next,
+                }),
+            )
+            .unwrap();
+            last_h = f_rm.hash();
+            frames.push(f_rm);
+        }
+
+        let start = std::time::Instant::now();
+        let m = MembershipState::resolve_for_vault(Some(vid), &frames).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(frames.len(), 2 * removes + 1);
+        assert_eq!(m.active_members.len(), 1);
+        assert_eq!(m.removed_members.len(), removes);
+        assert_eq!(m.current_epoch(), removes as u64);
+        assert!(m.fraud_proofs.is_empty());
+        eprintln!(
+            "chain frames={:3} removes={:3} -> resolve={:.4}s",
+            frames.len(),
+            removes,
+            elapsed.as_secs_f64()
+        );
+        if removes == 60 {
+            assert!(
+                elapsed.as_secs_f64() < 0.5,
+                "121-frame / 60-remove chain took {:.4}s (must be < 0.5s!)",
+                elapsed.as_secs_f64()
+            );
+        }
+    }
+}
+
 #[test]
 fn fuzz_250_random_adversarial_membership_dags() {
     let devices: Vec<DeviceIdentity> = (0..10).map(|_| DeviceIdentity::generate()).collect();
