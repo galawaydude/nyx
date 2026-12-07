@@ -986,7 +986,7 @@ async fn dispatch_request(
                 .get(&anchor_key)
                 .cloned()
                 .unwrap_or_default();
-            match sync_with_remote(&store, &mut remote, &mut anchor) {
+            match sync_with_remote(&store, &mut remote, &mut anchor, Some(&s.identity)) {
                 Ok(rep) => {
                     s.state.remote_anchors.insert(anchor_key, anchor);
                     if let Ok(new_gen) = device_store.save_state(

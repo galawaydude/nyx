@@ -316,13 +316,26 @@ mod tests {
         assert_eq!(recs_rw.len(), 2);
         assert_eq!(log.byte_len().unwrap(), before_len);
 
-        // Corrupt a byte inside record 1 -> MUST fail closed (never silently drop last record!)
+        // Corrupt a byte in the FINAL record: readonly fails closed, writer repair truncates torn final record!
         let mut bytes = std::fs::read(log.path()).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0x01;
         std::fs::write(log.path(), &bytes).unwrap();
         assert!(matches!(
             log.read_all_readonly(),
+            Err(StoreError::CorruptLog { .. })
+        ));
+        let repaired = log.repair_and_read_all().unwrap();
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0], b"first-record");
+
+        // Re-append record 2, then corrupt record 0 (MID-LOG) -> MUST fail closed even on writer repair!
+        log.append(b"second-record").unwrap();
+        let mut bytes2 = std::fs::read(log.path()).unwrap();
+        bytes2[13] ^= 0xFF;
+        std::fs::write(log.path(), &bytes2).unwrap();
+        assert!(matches!(
+            log.repair_and_read_all(),
             Err(StoreError::CorruptLog { .. })
         ));
     }

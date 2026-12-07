@@ -129,8 +129,12 @@ impl RecordLog {
             f.read_exact(&mut payload)?;
             let actual_crc = crc32fast::hash(&payload);
             if actual_crc != expected_crc {
-                // Mid-log corruption ALWAYS fails closed; only allow exact-EOF partial flush truncation
-                // if caller explicitly holds writer lock and chooses repair (still fails closed on readonly).
+                // Under writer lock (`allow_truncate`), a full-length but partially-flushed FINAL
+                // record at exact EOF is truncated cleanly; mid-log corruption ALWAYS fails closed!
+                if allow_truncate && record_end == total_len {
+                    self.truncate_tail(offset)?;
+                    break;
+                }
                 return Err(StoreError::CorruptLog {
                     offset,
                     reason: "CRC32 checksum mismatch".into(),

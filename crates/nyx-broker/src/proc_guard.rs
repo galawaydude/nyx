@@ -25,6 +25,37 @@ pub fn harden_current_process() {
     }
 }
 
+/// Become a Linux child subreaper (`PR_SET_CHILD_SUBREAPER`) so double-forked / orphaned
+/// grandchildren inside `nyx run` reparent back to `nyx run` instead of escaping to PID 1 (C5(b)).
+pub fn enable_child_subreaper() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+}
+
+/// Check whether `root` still has any surviving descendant processes (reaped via subreaper).
+#[cfg(target_os = "linux")]
+pub fn has_live_descendants(root: ProcId) -> bool {
+    let Ok(proc_dir) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in proc_dir.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid != root.pid && is_descendant_of(pid, root) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn has_live_descendants(_root: ProcId) -> bool {
+    false
+}
+
 #[cfg(target_os = "linux")]
 pub fn read_proc_stat(pid: u32) -> Option<(u32, u64)> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;

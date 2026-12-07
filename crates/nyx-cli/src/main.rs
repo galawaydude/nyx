@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nyx_broker::http_broker::{BrokerRoute, RouteAuth, generate_placeholder, start_broker};
 use nyx_broker::policy::{RoutePolicy, build_secret_patterns, redact_with_patterns};
-use nyx_broker::proc_guard::current_proc_id;
+use nyx_broker::proc_guard::{current_proc_id, enable_child_subreaper, has_live_descendants};
 use nyx_core::fold::SecretRef;
 use nyx_core::frame::SignedFrame;
 use nyx_core::health::generate_password;
@@ -1066,6 +1066,8 @@ async fn run_sandboxed_command(
     command: Vec<String>,
 ) -> Result<()> {
     nyx_broker::proc_guard::harden_current_process();
+    // C5(b): Reparent double-forked/orphaned descendants back to `nyx run` instead of init!
+    enable_child_subreaper();
 
     let mut env_pairs: BTreeMap<String, String> = BTreeMap::new();
     if let Some(path) = env_file {
@@ -1280,6 +1282,16 @@ async fn run_sandboxed_command(
         status.code().unwrap_or(1)
     };
 
+    // Wait briefly for any subreaped orphaned grandchildren so they stay inside the taint boundary
+    // rather than getting untainted the instant the immediate child exits (C5(b))!
+    if let Some(me) = current_proc_id() {
+        for _ in 0..40 {
+            if !has_live_descendants(me) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
     if let Some(rb) = running_broker {
         rb.shutdown();
     }

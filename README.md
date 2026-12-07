@@ -145,7 +145,7 @@ nyx mcp
 
 - **At rest:** Vault data is Padmé-padded and XChaCha20-Poly1305 encrypted under hybrid PQ-wrapped epoch keys; local device roots are sealed under clamped Argon2id parameters and held in `mmap`ed `MADV_DONTDUMP`/`mlock` pages wiped on drop or auto-lock.
 - **Unlocked daemon boundary:** `daemon.sock` is `0600` user-only. While unlocked, ambient same-UID processes can talk to the daemon unless inside a `nyx run` taint tree. Lock explicitly (`nyx lock`) or rely on the background auto-lock timer when unattended.
-- **Taint boundary limitation:** `SO_PEERCRED` + `/proc` process-tree tainting blocks direct child/descendant escapes and forged untaint/audit calls, but a hostile same-UID child that double-forks to init or invokes `systemd-run --user` can escape a pure process-tree walk. Full same-UID containment requires Linux cgroup/mount-namespace isolation (planned).
+- **Taint boundary & authority model:** `SO_PEERCRED` + `/proc` process-tree tainting with Linux `PR_SET_CHILD_SUBREAPER` blocks direct descendants, double-forked orphans (`(nyx read ... &)`), and forged untaint/audit calls. A hostile same-UID process invoking `systemd-run --user` still crosses out of a non-containerized user process tree unless wrapped in a dedicated Linux mount namespace / cgroup slice (planned). For multi-owner vaults, authority follows a strict partial order: the `tier = 0` 24-word recovery root can remove/demote any device (including a stolen creator laptop), while a junior `Owner` cannot remove or demote a strictly more senior `Owner`.
 - **Secrets in argv:** Prefer `field=-` (stdin), `--passphrase-stdin`, or `NYX_PASSPHRASE` over passing raw secrets in command-line arguments visible to `ps` or shell history.
 
 ---

@@ -206,7 +206,7 @@ mod tests {
             m_before.heads.iter().copied().collect(),
             FrameBody::Member(MemberOp::Remove {
                 target: bob.id.sign_id(),
-                cutoff_data_seq: 1,
+                cutoff_data_head: Some(db1.hash()),
                 new_epoch: ep1,
             }),
         )
@@ -278,10 +278,12 @@ mod tests {
             Some("POST_REVOKE_ULTRA_SECRET_999")
         );
 
-        // 7. H9: Blind remote sync — corrupt remote object is quarantined (NOT DoS), AND data withholding is detected!
+        // 7. H9: Blind remote sync with signed DeviceHead statements — detects corrupt objects,
+        //    known-frame deletion, AND withholding of unseen frames declared by a peer's signed head!
         let mut remote = MemoryObjectStore::default();
-        let mut anchor = RemoteAnchor::default();
-        let rep = sync_with_remote(&alice.store, &mut remote, &mut anchor).unwrap();
+        let mut alice_anchor = RemoteAnchor::default();
+        let rep = sync_with_remote(&alice.store, &mut remote, &mut alice_anchor, Some(&alice.id))
+            .unwrap();
         assert!(rep.pushed_members >= 3 && rep.pushed_data >= 3);
 
         // Inject a corrupt poison object on remote -> sync MUST succeed and quarantine it!
@@ -290,16 +292,36 @@ mod tests {
         remote
             .put_if_absent(&format!("{}/d/{poison_hash}.nyx", vid.to_hex()), poison_bytes)
             .unwrap();
-        let rep2 = sync_with_remote(&alice.store, &mut remote, &mut anchor).unwrap();
+        let rep2 = sync_with_remote(&alice.store, &mut remote, &mut alice_anchor, Some(&alice.id))
+            .unwrap();
         assert_eq!(rep2.quarantined_objects, 1);
 
-        // Remote deletes ONE data frame -> H9 MUST detect data withholding!
+        // Remote deletes ONE data frame -> Alice detects rollback against her anchor,
+        // AND even a fresh Charlie (empty anchor, never saw the frame!) detects withholding via Alice's signed DeviceHead!
         let d_keys = remote.list(&format!("{}/d/", vid.to_hex())).unwrap();
-        let real_d_key = d_keys.iter().find(|k| !k.contains(&poison_hash)).unwrap().clone();
+        let real_d_key = d_keys
+            .iter()
+            .find(|k| !k.contains(&poison_hash))
+            .unwrap()
+            .clone();
         remote.delete(&real_d_key).unwrap();
-        let err = sync_with_remote(&alice.store, &mut remote, &mut anchor);
+        let err_a = sync_with_remote(&alice.store, &mut remote, &mut alice_anchor, Some(&alice.id));
         assert!(matches!(
-            err,
+            err_a,
+            Err(crate::SyncError::RemoteRollbackDetected(_))
+        ));
+
+        let mut fresh_charlie_anchor = RemoteAnchor::default();
+        let charlie_fresh = SimNode::new(vid);
+        charlie_fresh.store.append_member_frame(&create).unwrap();
+        let err_c = sync_with_remote(
+            &charlie_fresh.store,
+            &mut remote,
+            &mut fresh_charlie_anchor,
+            None,
+        );
+        assert!(matches!(
+            err_c,
             Err(crate::SyncError::RemoteRollbackDetected(_))
         ));
     }

@@ -320,7 +320,7 @@ mod tests {
             vec![h1],
             FrameBody::Member(MemberOp::Remove {
                 target: bob.sign_id(),
-                cutoff_data_seq: 0,
+                cutoff_data_head: None,
                 new_epoch: ep1,
             }),
         )
@@ -534,7 +534,7 @@ mod tests {
             vec![h_broker],
             FrameBody::Member(MemberOp::Remove {
                 target: bob.sign_id(),
-                cutoff_data_seq: 0,
+                cutoff_data_head: None,
                 new_epoch: ep1_clean,
             }),
         )
@@ -548,7 +548,7 @@ mod tests {
             vec![h_bob],
             FrameBody::Member(MemberOp::Remove {
                 target: alice.sign_id(),
-                cutoff_data_seq: 0,
+                cutoff_data_head: None,
                 new_epoch: ep_dos,
             }),
         )
@@ -561,7 +561,7 @@ mod tests {
             vec![h_bob],
             FrameBody::Member(MemberOp::Remove {
                 target: alice.sign_id(),
-                cutoff_data_seq: 0,
+                cutoff_data_head: None,
                 new_epoch: ep_bob_ok,
             }),
         )
@@ -602,7 +602,7 @@ mod tests {
             vec![h_broker],
             FrameBody::Member(MemberOp::Remove {
                 target: carol.sign_id(),
-                cutoff_data_seq: 0,
+                cutoff_data_head: None,
                 new_epoch: ep_a,
             }),
         )
@@ -668,7 +668,7 @@ mod tests {
             vec![h_dave],
             FrameBody::Member(MemberOp::Remove {
                 target: bob.sign_id(),
-                cutoff_data_seq: 0,
+                cutoff_data_head: None,
                 new_epoch: ep_rm_bob,
             }),
         )
@@ -680,7 +680,7 @@ mod tests {
             vec![h_dave],
             FrameBody::Member(MemberOp::Remove {
                 target: carol.sign_id(),
-                cutoff_data_seq: 0,
+                cutoff_data_head: None,
                 new_epoch: ep_rm_carol,
             }),
         )
@@ -846,5 +846,370 @@ mod tests {
         let gp = generate_password(24, true);
         assert_eq!(gp.len(), 24);
         assert_eq!(u8::from(zxcvbn::zxcvbn(&gp, &[]).score()), 4);
+    }
+
+    #[test]
+    fn poc_r1_r2_r3_r4_r5_r6_all_defeated() {
+        let alice = DeviceIdentity::generate();
+        let bob = DeviceIdentity::generate();
+        let carol = DeviceIdentity::generate();
+        let stranger = DeviceIdentity::generate();
+        let recovery = RecoveryRoot::generate();
+
+        let (f0, vid, k0) =
+            SignedFrame::create_vault(&alice, &recovery, "fortress".into(), "alice".into())
+                .unwrap();
+        let h0 = f0.hash();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+        let ep0_id = m0.current_epoch_id;
+
+        let f_add_bob = SignedFrame::sign_device(
+            &alice,
+            vid,
+            2,
+            vec![h0],
+            FrameBody::Member(MemberOp::Add {
+                member: bob.public_bundle(),
+                role: MemberRole::Owner,
+                device_name: "bob".into(),
+                join_consent: sign_join_consent(&bob, vid, MemberRole::Owner),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(bob.kem_secret().public(), &wrap_aad(ep0_id), &*k0)
+                        .unwrap(),
+                )),
+            }),
+        )
+        .unwrap();
+        let h_bob = f_add_bob.hash();
+
+        // R1 PoC: Stranger signs bogus Remove{target: alice (creator)}!
+        // MUST be completely ignored and MUST NOT evict Bob (who Alice added)!
+        let (ep_fake, _) = EpochBundle::mint(1, &[stranger.kem_secret().public()], None).unwrap();
+        let f_stranger_rm = SignedFrame::sign_device(
+            &stranger,
+            vid,
+            1,
+            vec![h0],
+            FrameBody::Member(MemberOp::Remove {
+                target: alice.sign_id(),
+                cutoff_data_head: None,
+                new_epoch: ep_fake,
+            }),
+        )
+        .unwrap();
+        let m_r1 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[f0.clone(), f_stranger_rm, f_add_bob.clone()],
+        )
+        .unwrap();
+        assert!(m_r1.is_active_member(alice.sign_id()));
+        assert!(m_r1.is_active_member(bob.sign_id())); // R1 defeated!
+
+        // R2 PoC: Junior Owner Bob tries to remove Senior Creator Alice -> REJECTED!
+        // Meanwhile tier=0 RecoveryRoot CAN remove Senior Creator Alice!
+        let (ep_b_rm_a, _) = EpochBundle::mint(
+            1,
+            &[bob.kem_secret().public(), recovery.kem_secret().public()],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let f_bob_rm_alice = SignedFrame::sign_device(
+            &bob,
+            vid,
+            1,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::Remove {
+                target: alice.sign_id(),
+                cutoff_data_head: None,
+                new_epoch: ep_b_rm_a,
+            }),
+        )
+        .unwrap();
+        let m_r2_junior = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[f0.clone(), f_add_bob.clone(), f_bob_rm_alice],
+        )
+        .unwrap();
+        assert!(m_r2_junior.is_active_member(alice.sign_id())); // Junior cannot remove senior!
+
+        let (ep_rec_rm_a, _) = EpochBundle::mint(
+            1,
+            &[bob.kem_secret().public(), recovery.kem_secret().public()],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let f_rec_rm_alice = SignedFrame::sign_recovery(
+            &recovery,
+            vid,
+            1,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::Remove {
+                target: alice.sign_id(),
+                cutoff_data_head: None,
+                new_epoch: ep_rec_rm_a,
+            }),
+        )
+        .unwrap();
+        let m_r2_rec = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[f0.clone(), f_add_bob.clone(), f_rec_rm_alice],
+        )
+        .unwrap();
+        assert!(!m_r2_rec.is_active_member(alice.sign_id())); // RecoveryRoot CAN remove stolen creator!
+
+        // R3 PoC: Alice demotes Owner Bob -> Reader; Bob backdates Add(Carol) / Remove(Carol) at [h_bob]!
+        let f_demote_bob = SignedFrame::sign_device(
+            &alice,
+            vid,
+            3,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::SetRole {
+                target: bob.sign_id(),
+                role: MemberRole::Reader,
+                cutoff_data_head: None,
+            }),
+        )
+        .unwrap();
+        let f_bob_backdated_add = SignedFrame::sign_device(
+            &bob,
+            vid,
+            1,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::Add {
+                member: carol.public_bundle(),
+                role: MemberRole::Owner,
+                device_name: "evil-carol".into(),
+                join_consent: sign_join_consent(&carol, vid, MemberRole::Owner),
+                rewrap: None,
+            }),
+        )
+        .unwrap();
+        let m_r3 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[f0.clone(), f_add_bob.clone(), f_bob_backdated_add, f_demote_bob],
+        )
+        .unwrap();
+        assert_eq!(m_r3.role_of(bob.sign_id()), Some(MemberRole::Reader));
+        assert!(!m_r3.is_active_member(carol.sign_id())); // R3 defeated!
+
+        // R4 PoC: Bob legitimately adds Carol at seq=1, then Alice removes Bob (descending from Bob's seq=1).
+        // Revoked Bob then signs a SECOND frame at seq=1 to trigger equivocation -> MUST NOT void Bob's Remove!
+        let f_bob_add_carol = SignedFrame::sign_device(
+            &bob,
+            vid,
+            1,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::Add {
+                member: carol.public_bundle(),
+                role: MemberRole::Editor,
+                device_name: "carol".into(),
+                join_consent: sign_join_consent(&carol, vid, MemberRole::Editor),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(
+                        carol.kem_secret().public(),
+                        &wrap_aad(ep0_id),
+                        &*k0,
+                    )
+                    .unwrap(),
+                )),
+            }),
+        )
+        .unwrap();
+        let h_carol = f_bob_add_carol.hash();
+        let (ep1, k1) = EpochBundle::mint(
+            1,
+            &[
+                alice.kem_secret().public(),
+                carol.kem_secret().public(),
+                recovery.kem_secret().public(),
+            ],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let ep1_id = ep1.id();
+        let f_rm_bob = SignedFrame::sign_device(
+            &alice,
+            vid,
+            3,
+            vec![h_carol],
+            FrameBody::Member(MemberOp::Remove {
+                target: bob.sign_id(),
+                cutoff_data_head: None,
+                new_epoch: ep1,
+            }),
+        )
+        .unwrap();
+        let f_bob_equivocate = SignedFrame::sign_device(
+            &bob,
+            vid,
+            1,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::SetRole {
+                target: bob.sign_id(),
+                role: MemberRole::Owner,
+                cutoff_data_head: None,
+            }),
+        )
+        .unwrap();
+        let m_r4 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[
+                f0.clone(),
+                f_add_bob.clone(),
+                f_bob_add_carol.clone(),
+                f_rm_bob.clone(),
+                f_bob_equivocate,
+            ],
+        )
+        .unwrap();
+        assert!(!m_r4.is_active_member(bob.sign_id())); // R4 defeated: Bob stays removed!
+        assert_eq!(m_r4.current_epoch(), 1);
+        assert!(m_r4.fraud_proofs.is_empty());
+
+        // R5 PoC: Carol writes d_carol_1 (seq=1), Alice removes Carol pinning cutoff_data_head=Some(d_carol_1.hash()),
+        // then revoked Carol forges a brand-new frame at seq=1 under k0 to overwrite post-revocation data!
+        let item_id = ItemId::random();
+        let mut init_f = BTreeMap::new();
+        init_f.insert("password".into(), FieldValue::secret("carol-legit-v1"));
+        let d_carol_1 = SignedFrame::sign_data_ops(
+            &carol,
+            vid,
+            1,
+            vec![],
+            vec![h_carol],
+            ep0_id,
+            &k0,
+            &[DataOp::CreateItem {
+                id: item_id,
+                kind: ItemKind::Login,
+                title: "Bank".into(),
+                fields: init_f,
+                tags: vec![],
+                favorite: false,
+                created_day: None,
+                expires_day: None,
+                rotation_days: None,
+            }],
+        )
+        .unwrap();
+
+        let (ep2, k2) = EpochBundle::mint(
+            2,
+            &[alice.kem_secret().public(), recovery.kem_secret().public()],
+            Some((ep1_id, &k1)),
+        )
+        .unwrap();
+        let ep2_id = ep2.id();
+        let f_rm_carol = SignedFrame::sign_device(
+            &alice,
+            vid,
+            4,
+            vec![f_rm_bob.hash()],
+            FrameBody::Member(MemberOp::Remove {
+                target: carol.sign_id(),
+                cutoff_data_head: Some(d_carol_1.hash()),
+                new_epoch: ep2,
+            }),
+        )
+        .unwrap();
+        let h_rm_carol = f_rm_carol.hash();
+
+        let d_alice_post = SignedFrame::sign_data_ops(
+            &alice,
+            vid,
+            1,
+            vec![d_carol_1.hash()],
+            vec![h_rm_carol],
+            ep2_id,
+            &k2,
+            &[DataOp::SetField {
+                id: item_id,
+                name: "password".into(),
+                value: FieldValue::secret("alice-post-revoke-v2"),
+                changed_day: None,
+            }],
+        )
+        .unwrap();
+
+        // Carol reuses seq=1 with a forged frame trying to overwrite!
+        let d_carol_forged_seq1 = SignedFrame::sign_data_ops(
+            &carol,
+            vid,
+            1,
+            vec![d_carol_1.hash()],
+            vec![h_carol],
+            ep0_id,
+            &k0,
+            &[DataOp::SetField {
+                id: item_id,
+                name: "password".into(),
+                value: FieldValue::secret("CAROL_R5_OVERWRITE"),
+                changed_day: None,
+            }],
+        )
+        .unwrap();
+
+        let m_r5 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[f0.clone(), f_add_bob.clone(), f_bob_add_carol.clone(), f_rm_bob.clone(), f_rm_carol],
+        )
+        .unwrap();
+        let a_keys_r5 = m_r5.derive_epoch_keys(alice.kem_secret());
+        let v_r5 = VaultView::fold(
+            &m_r5,
+            &[d_carol_1.clone(), d_alice_post, d_carol_forged_seq1],
+            &a_keys_r5,
+        )
+        .unwrap();
+        assert_eq!(v_r5.rejected_frames, 1);
+        assert_eq!(
+            v_r5.items[&item_id].fields["password"].as_str(),
+            Some("alice-post-revoke-v2")
+        ); // R5 defeated!
+
+        // R6 PoC: Alice demotes Editor Carol -> Reader pinning cutoff_data_head=Some(d_carol_1.hash()).
+        // Carol tries to keep writing by citing old member_heads=[h_carol] -> MUST be rejected while d_carol_1 survives!
+        let f_demote_carol = SignedFrame::sign_device(
+            &alice,
+            vid,
+            4,
+            vec![f_rm_bob.hash()],
+            FrameBody::Member(MemberOp::SetRole {
+                target: carol.sign_id(),
+                role: MemberRole::Reader,
+                cutoff_data_head: Some(d_carol_1.hash()),
+            }),
+        )
+        .unwrap();
+        let d_carol_post_demote = SignedFrame::sign_data_ops(
+            &carol,
+            vid,
+            2,
+            vec![d_carol_1.hash()],
+            vec![h_carol], // citing old frontier!
+            ep0_id,
+            &k0,
+            &[DataOp::SetField {
+                id: item_id,
+                name: "password".into(),
+                value: FieldValue::secret("CAROL_R6_DEMOTED_WRITE"),
+                changed_day: None,
+            }],
+        )
+        .unwrap();
+        let m_r6 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[f0, f_add_bob, f_bob_add_carol, f_rm_bob, f_demote_carol],
+        )
+        .unwrap();
+        let a_keys_r6 = m_r6.derive_epoch_keys(alice.kem_secret());
+        let v_r6 = VaultView::fold(&m_r6, &[d_carol_1, d_carol_post_demote], &a_keys_r6).unwrap();
+        assert_eq!(v_r6.rejected_frames, 1);
+        assert_eq!(
+            v_r6.items[&item_id].fields["password"].as_str(),
+            Some("carol-legit-v1")
+        ); // R6 defeated & pre-demotion edit preserved!
     }
 }

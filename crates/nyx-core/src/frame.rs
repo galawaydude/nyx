@@ -287,11 +287,13 @@ pub enum MemberOp {
     SetRole {
         target: KeyId,
         role: MemberRole,
+        /// When demoting a writer to non-writer (`Reader`/`BrokerOnly`), pins their last accepted data frame hash (R6).
+        cutoff_data_head: Option<FrameHash>,
     },
-    /// Clean-tip revocation: removes `target`, pins their last accepted data `seq`, and rotates to `epoch + 1`.
+    /// Clean-tip revocation: removes `target`, pins their last accepted data frame hash (R5), and rotates to `epoch + 1`.
     Remove {
         target: KeyId,
-        cutoff_data_seq: u64,
+        cutoff_data_head: Option<FrameHash>,
         new_epoch: EpochBundle,
     },
     RotateEpoch {

@@ -1,21 +1,32 @@
 #![forbid(unsafe_code)]
 
 //! Blind object-store remote sync planner (fixes H9):
-//! - Objects are addressed strictly by `BLAKE3(exact_wire_bytes)` and verified on `GET`
-//! - Detects BOTH member AND data rollback/withholding against per-remote `RemoteAnchor`
+//! - Objects addressed strictly by `BLAKE3(exact_wire_bytes)` and verified on `GET`
+//! - Signed per-device head statements (`{vid}/h/{author}.head`) detect rollback AND withholding
+//!   even of frames this device never previously saw
 //! - Skips & counts corrupt/undecodable objects instead of bricking sync for all devices
 
 use crate::{Result, SyncError};
 use nyx_core::frame::{FrameHash, SignedFrame, VaultId};
+use nyx_core::membership::MembershipState;
 use nyx_crypto::kdf::hash_32;
+use nyx_crypto::keys::{DeviceIdentity, KeyId};
 use nyx_store::device::RemoteAnchor;
 use nyx_store::vault_store::VaultStore;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+const HEAD_SIGN_DOMAIN: &str = "nyx/v2/remote-device-head";
 
 /// Minimal four-verb blind object store contract.
 pub trait BlindObjectStore {
     fn put_if_absent(&mut self, key: &str, data: &[u8]) -> Result<bool>;
+    fn put_overwrite(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        let _ = self.delete(key);
+        let _ = self.put_if_absent(key, data)?;
+        Ok(())
+    }
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
     fn delete(&mut self, key: &str) -> Result<()>;
@@ -33,6 +44,11 @@ impl BlindObjectStore for MemoryObjectStore {
         }
         self.objects.insert(key.to_string(), data.to_vec());
         Ok(true)
+    }
+
+    fn put_overwrite(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        self.objects.insert(key.to_string(), data.to_vec());
+        Ok(())
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -87,6 +103,15 @@ impl BlindObjectStore for DirObjectStore {
         Ok(true)
     }
 
+    fn put_overwrite(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        let p = self.resolve_key(key)?;
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&p, data)?;
+        Ok(())
+    }
+
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let p = self.resolve_key(key)?;
         if !p.exists() {
@@ -121,6 +146,49 @@ impl BlindObjectStore for DirObjectStore {
     }
 }
 
+/// Signed per-device head statement published at `{vid}/h/{author}.head` (H9).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceHeadPayload {
+    pub vault_id: VaultId,
+    pub author: KeyId,
+    pub head_seq: u64,
+    pub member_wire_hashes: Vec<FrameHash>,
+    pub data_wire_hashes: Vec<FrameHash>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedDeviceHead {
+    pub raw_payload: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl SignedDeviceHead {
+    pub fn sign(device: &DeviceIdentity, payload: &DeviceHeadPayload) -> Result<Self> {
+        let mut raw_payload = Vec::new();
+        ciborium::into_writer(payload, &mut raw_payload)
+            .map_err(|e| SyncError::Codec(e.to_string()))?;
+        let sig = device.sign(HEAD_SIGN_DOMAIN, &raw_payload);
+        Ok(Self {
+            raw_payload,
+            signature: sig.to_vec(),
+        })
+    }
+
+    pub fn verify_and_decode(&self) -> Result<DeviceHeadPayload> {
+        let payload: DeviceHeadPayload = ciborium::from_reader(self.raw_payload.as_slice())
+            .map_err(|e| SyncError::Codec(e.to_string()))?;
+        let sig: [u8; 64] = self
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| SyncError::Codec("invalid head sig length".into()))?;
+        payload
+            .author
+            .verify(HEAD_SIGN_DOMAIN, &self.raw_payload, &sig)?;
+        Ok(payload)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RemoteSyncReport {
     pub pushed_members: usize,
@@ -130,21 +198,21 @@ pub struct RemoteSyncReport {
     pub quarantined_objects: usize,
 }
 
-/// Synchronize a `VaultStore` with a blind remote object store.
-/// - Keys every object by `BLAKE3(exact_wire_bytes)` and verifies bytes on `GET`.
-/// - Checks BOTH member AND data rollback/withholding against `anchor` (per-remote!).
-/// - Skips corrupt/undecodable objects (incrementing `quarantined_objects`) instead of DoS-ing sync.
+/// Synchronize a `VaultStore` with a blind remote object store, checking both local anchors AND
+/// signed peer `DeviceHead` statements for rollback or withholding of unseen frames (H9).
 pub fn sync_with_remote<R: BlindObjectStore>(
     store: &VaultStore,
     remote: &mut R,
     anchor: &mut RemoteAnchor,
+    identity: Option<&DeviceIdentity>,
 ) -> Result<RemoteSyncReport> {
     let vid: VaultId = store.vault_id();
     let m_prefix = format!("{}/m/", vid.to_hex());
     let d_prefix = format!("{}/d/", vid.to_hex());
+    let h_prefix = format!("{}/h/", vid.to_hex());
     let mut report = RemoteSyncReport::default();
 
-    // 1. Check remote membership AND data listings against anchored exact byte hashes!
+    // 1. Check remote listings against local rollback anchors.
     let remote_m_keys: BTreeSet<String> = remote.list(&m_prefix)?.into_iter().collect();
     for anchored in &anchor.member_hashes {
         let expected = format!("{m_prefix}{}.nyx", anchored.to_hex());
@@ -152,7 +220,6 @@ pub fn sync_with_remote<R: BlindObjectStore>(
             return Err(SyncError::RemoteRollbackDetected(expected));
         }
     }
-
     let remote_d_keys: BTreeSet<String> = remote.list(&d_prefix)?.into_iter().collect();
     for anchored in &anchor.data_hashes {
         let expected = format!("{d_prefix}{}.nyx", anchored.to_hex());
@@ -208,10 +275,8 @@ pub fn sync_with_remote<R: BlindObjectStore>(
         let wire = f.to_bytes()?;
         let wire_hash = FrameHash(hash_32(&wire));
         let key = format!("{m_prefix}{}.nyx", wire_hash.to_hex());
-        if !remote_m_keys.contains(&key) {
-            if remote.put_if_absent(&key, &wire)? {
-                report.pushed_members += 1;
-            }
+        if !remote_m_keys.contains(&key) && remote.put_if_absent(&key, &wire)? {
+            report.pushed_members += 1;
         }
         known_m_wire.insert(wire_hash);
     }
@@ -258,12 +323,83 @@ pub fn sync_with_remote<R: BlindObjectStore>(
         let wire = f.to_bytes()?;
         let wire_hash = FrameHash(hash_32(&wire));
         let key = format!("{d_prefix}{}.nyx", wire_hash.to_hex());
-        if !remote_d_keys.contains(&key) {
-            if remote.put_if_absent(&key, &wire)? {
-                report.pushed_data += 1;
-            }
+        if !remote_d_keys.contains(&key) && remote.put_if_absent(&key, &wire)? {
+            report.pushed_data += 1;
         }
         known_d_wire.insert(wire_hash);
+    }
+
+    // 4. H9: Verify all active members' signed DeviceHead statements on remote!
+    //    Detects withholding even of frames this device NEVER previously observed!
+    let all_members = store.read_member_frames()?;
+    if let Ok(membership) = MembershipState::resolve_for_vault(Some(vid), &all_members) {
+        let remote_heads = remote.list(&h_prefix)?;
+        for hkey in remote_heads {
+            let Some(raw) = remote.get(&hkey)? else {
+                continue;
+            };
+            let Ok(signed_head) = ciborium::from_reader::<SignedDeviceHead, _>(raw.as_slice()) else {
+                report.quarantined_objects += 1;
+                continue;
+            };
+            let Ok(hp) = signed_head.verify_and_decode() else {
+                report.quarantined_objects += 1;
+                continue;
+            };
+            if hp.vault_id != vid || !membership.is_active_member(hp.author) {
+                continue;
+            }
+            if let Some(&prev_seq) = anchor.device_max_seq.get(&hp.author) {
+                if hp.head_seq < prev_seq {
+                    return Err(SyncError::RemoteRollbackDetected(format!(
+                        "device head rollback for {}",
+                        hp.author.short_hex()
+                    )));
+                }
+            }
+            for mh in &hp.member_wire_hashes {
+                if !known_m_wire.contains(mh) {
+                    return Err(SyncError::RemoteRollbackDetected(format!(
+                        "remote withheld member frame {} declared by {}",
+                        mh.short_hex(),
+                        hp.author.short_hex()
+                    )));
+                }
+            }
+            for dh in &hp.data_wire_hashes {
+                if !known_d_wire.contains(dh) {
+                    return Err(SyncError::RemoteRollbackDetected(format!(
+                        "remote withheld data frame {} declared by {}",
+                        dh.short_hex(),
+                        hp.author.short_hex()
+                    )));
+                }
+            }
+            anchor.device_max_seq.insert(hp.author, hp.head_seq);
+        }
+    }
+
+    // 5. Publish our own signed DeviceHead statement so other devices detect remote withholding of our writes!
+    if let Some(dev) = identity {
+        let next_head_seq = anchor
+            .device_max_seq
+            .get(&dev.sign_id())
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        let payload = DeviceHeadPayload {
+            vault_id: vid,
+            author: dev.sign_id(),
+            head_seq: next_head_seq,
+            member_wire_hashes: known_m_wire.iter().copied().collect(),
+            data_wire_hashes: known_d_wire.iter().copied().collect(),
+        };
+        let signed = SignedDeviceHead::sign(dev, &payload)?;
+        let mut raw = Vec::new();
+        ciborium::into_writer(&signed, &mut raw).map_err(|e| SyncError::Codec(e.to_string()))?;
+        let key = format!("{h_prefix}{}.head", dev.sign_id().to_hex());
+        remote.put_overwrite(&key, &raw)?;
+        anchor.device_max_seq.insert(dev.sign_id(), next_head_seq);
     }
 
     anchor.member_hashes = known_m_wire.into_iter().collect();

@@ -111,10 +111,9 @@ impl VaultView {
         data_frames: &[SignedFrame],
         epoch_keys: &BTreeMap<EpochId, Zeroizing<[u8; 32]>>,
     ) -> Result<Self> {
-        let mut verified: BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)> = BTreeMap::new();
-        let mut heads = BTreeSet::new();
-        let mut all_parents = BTreeSet::new();
-        let mut max_author_seq: BTreeMap<KeyId, u64> = BTreeMap::new();
+        // Pass 0: Verify signatures, decrypt, and build raw DAG ancestor graph FIRST so we can
+        // enforce cryptographic `cutoff_data_head` hash pinning (R5, R6) and `(author, seq)` uniqueness!
+        let mut raw_verified: BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)> = BTreeMap::new();
         let mut undecrypted = 0usize;
         let mut rejected = 0usize;
 
@@ -130,17 +129,13 @@ impl VaultView {
             let FrameBody::Data(ref d) = payload.body else {
                 continue;
             };
-            if verified.contains_key(&h) {
+            if raw_verified.contains_key(&h) {
                 continue;
             }
-
-            // C1: Enforce as-of membership write authorization & removal cutoff!
-            if !membership.can_author_data_at(payload.author, payload.seq, &d.member_heads) {
+            if !membership.can_author_data_at_frontier(payload.author, &d.member_heads) {
                 rejected += 1;
                 continue;
             }
-
-            // Void data frames at/after an equivocating author's fork seq.
             if membership
                 .equivocation_seq
                 .get(&payload.author)
@@ -149,7 +144,6 @@ impl VaultView {
                 rejected += 1;
                 continue;
             }
-
             let Some(ek) = epoch_keys.get(&d.epoch_id) else {
                 undecrypted += 1;
                 continue;
@@ -161,7 +155,59 @@ impl VaultView {
                     continue;
                 }
             };
+            raw_verified.insert(h, (payload, ops));
+        }
 
+        // Compute raw data DAG ancestors so we can verify hash-pinned cutoffs (R5, R6)!
+        let (_, raw_ancestors, _) = compute_data_dag(&raw_verified);
+
+        // Enforce R5 & R6:
+        // 1. For any author in `membership.writer_data_cutoffs` (removed OR demoted to Reader/BrokerOnly):
+        //    ONLY accept frames that are EQUAL TO or a STRICT CRYPTOGRAPHIC ANCESTOR of `cutoff_data_head`!
+        //    Any forged post-removal or post-demotion frame (even reusing an old seq or old member_heads!)
+        //    is cryptographically impossible to insert as an ancestor of `cutoff_data_head` -> REJECTED!
+        // 2. Enforce `(author, seq)` uniqueness on surviving data frames (rejects duplicate seq equivocation, R5).
+        let mut cutoff_filtered: BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)> = BTreeMap::new();
+        let mut author_seq_counts: BTreeMap<(KeyId, u64), usize> = BTreeMap::new();
+
+        for (h, (payload, ops)) in raw_verified {
+            if let Some(cutoff_opt) = membership.writer_data_cutoffs.get(&payload.author) {
+                let allowed = match cutoff_opt {
+                    None => false,
+                    Some(pin_h) => {
+                        h == *pin_h
+                            || raw_ancestors
+                                .get(pin_h)
+                                .is_some_and(|anc| anc.contains(&h))
+                    }
+                };
+                if !allowed {
+                    rejected += 1;
+                    continue;
+                }
+            }
+            *author_seq_counts
+                .entry((payload.author, payload.seq))
+                .or_insert(0) += 1;
+            cutoff_filtered.insert(h, (payload, ops));
+        }
+
+        // Reject any equivocating duplicate `(author, seq)` data frames (R5)!
+        let mut verified: BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)> = BTreeMap::new();
+        let mut heads = BTreeSet::new();
+        let mut all_parents = BTreeSet::new();
+        let mut max_author_seq: BTreeMap<KeyId, u64> = BTreeMap::new();
+
+        for (h, (payload, ops)) in cutoff_filtered {
+            if author_seq_counts
+                .get(&(payload.author, payload.seq))
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                rejected += 1;
+                continue;
+            }
             heads.insert(h);
             for p in &payload.parents {
                 all_parents.insert(*p);
@@ -177,7 +223,7 @@ impl VaultView {
             heads.remove(&p);
         }
 
-        // H4: Compute transitive causal ancestor sets strictly from verified `parents: Vec<FrameHash>`!
+        // H4: Compute final transitive causal ancestor sets strictly from verified `parents: Vec<FrameHash>`!
         let (topo_order, ancestors, depth) = compute_data_dag(&verified);
 
         let mut accs: BTreeMap<ItemId, ItemAccumulator> = BTreeMap::new();
