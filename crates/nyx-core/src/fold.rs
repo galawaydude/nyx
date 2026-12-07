@@ -111,8 +111,10 @@ impl VaultView {
         data_frames: &[SignedFrame],
         epoch_keys: &BTreeMap<EpochId, Zeroizing<[u8; 32]>>,
     ) -> Result<Self> {
-        // Pass 0: Verify signatures, decrypt, and build raw DAG ancestor graph FIRST so we can
-        // enforce cryptographic `cutoff_data_head` hash pinning (R5, R6) and `(author, seq)` uniqueness!
+        // Pass 0: Verify signatures on ALL data frames FIRST and record their signed plaintext
+        // parent edges BEFORE decryption filtering so undecrypted `cutoff_data_head` pins still
+        // preserve pre-demotion ancestors in unlocked epochs (fixes 6C!).
+        let mut all_data_parents: BTreeMap<FrameHash, Vec<FrameHash>> = BTreeMap::new();
         let mut raw_verified: BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)> = BTreeMap::new();
         let mut undecrypted = 0usize;
         let mut rejected = 0usize;
@@ -129,18 +131,23 @@ impl VaultView {
             let FrameBody::Data(ref d) = payload.body else {
                 continue;
             };
-            if raw_verified.contains_key(&h) {
+            if all_data_parents.contains_key(&h) {
                 continue;
             }
+            all_data_parents.insert(h, payload.parents.clone());
+
             if !membership.can_author_data_at_frontier(payload.author, &d.member_heads) {
                 rejected += 1;
                 continue;
             }
-            if membership
-                .equivocation_seq
-                .get(&payload.author)
-                .is_some_and(|&fs| payload.seq >= fs)
-            {
+            // Enforce FrontierSnapshot.max_epoch: `member_heads` cannot lag behind `epoch_id.epoch` (6D)!
+            let max_frontier_epoch = d
+                .member_heads
+                .iter()
+                .filter_map(|mh| membership.frame_snapshots.get(mh).map(|s| s.max_epoch))
+                .max()
+                .unwrap_or(0);
+            if d.epoch_id.epoch > max_frontier_epoch {
                 rejected += 1;
                 continue;
             }
@@ -158,18 +165,20 @@ impl VaultView {
             raw_verified.insert(h, (payload, ops));
         }
 
-        // Compute raw data DAG ancestors so we can verify hash-pinned cutoffs (R5, R6)!
-        let (_, raw_ancestors, _) = compute_data_dag(&raw_verified);
+        // Compute raw data DAG ancestors across ALL signature-verified Data frames (even undecrypted ones!).
+        let raw_ancestors = compute_parent_ancestors(&all_data_parents);
 
-        // Enforce R5, R6 & N6:
+        // Enforce R5, R6, N6 & 6A:
         // 1. For EVERY historical `DemotionGap` recorded for `payload.author`, the data frame MUST
         //    satisfy EITHER:
         //      (a) pre-demotion: `h == pin_h || h ∈ raw_ancestors[pin_h]` (for `cutoff_data_head = Some(pin_h)`), OR
         //      (b) post-repromotion: `repromote_frame = Some(prom_h)` AND `member_heads >= prom_h`!
         //    This keeps demotion gaps permanently sealed even after re-promotion (fixes N6)!
-        // 2. Enforce `(author, seq)` uniqueness on surviving data frames (R5).
+        // 2. Enforce data-plane `(author, seq)` uniqueness without cross-namespace comparison against
+        //    membership `equivocation_seq` (6A): drop ALL frames with `seq >= min_dup_data_seq`!
         let mut cutoff_filtered: BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)> = BTreeMap::new();
-        let mut author_seq_counts: BTreeMap<(KeyId, u64), usize> = BTreeMap::new();
+        let mut seen_data_seq: BTreeMap<(KeyId, u64), FrameHash> = BTreeMap::new();
+        let mut min_dup_data_seq: BTreeMap<KeyId, u64> = BTreeMap::new();
 
         for (h, (payload, ops)) in raw_verified {
             let FrameBody::Data(ref d) = payload.body else {
@@ -200,24 +209,31 @@ impl VaultView {
                     continue;
                 }
             }
-            *author_seq_counts
-                .entry((payload.author, payload.seq))
-                .or_insert(0) += 1;
+            if let Some(&prev_h) = seen_data_seq.get(&(payload.author, payload.seq)) {
+                if prev_h != h {
+                    let e = min_dup_data_seq
+                        .entry(payload.author)
+                        .or_insert(payload.seq);
+                    if payload.seq < *e {
+                        *e = payload.seq;
+                    }
+                }
+            } else {
+                seen_data_seq.insert((payload.author, payload.seq), h);
+            }
             cutoff_filtered.insert(h, (payload, ops));
         }
 
-        // Reject any equivocating duplicate `(author, seq)` data frames (R5)!
+        // Reject any data frame from a data-equivocating author at or after `min_dup_data_seq` (R5 & 6A)!
         let mut verified: BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)> = BTreeMap::new();
         let mut heads = BTreeSet::new();
         let mut all_parents = BTreeSet::new();
         let mut max_author_seq: BTreeMap<KeyId, u64> = BTreeMap::new();
 
         for (h, (payload, ops)) in cutoff_filtered {
-            if author_seq_counts
-                .get(&(payload.author, payload.seq))
-                .copied()
-                .unwrap_or(0)
-                > 1
+            if min_dup_data_seq
+                .get(&payload.author)
+                .is_some_and(|&min_s| payload.seq >= min_s)
             {
                 rejected += 1;
                 continue;
@@ -567,6 +583,44 @@ impl VaultView {
             }
         }
     }
+}
+
+/// Compute full ancestor closure over signed plaintext `parents` edges (works even for undecrypted frames).
+fn compute_parent_ancestors(
+    parents_map: &BTreeMap<FrameHash, Vec<FrameHash>>,
+) -> BTreeMap<FrameHash, BTreeSet<FrameHash>> {
+    let mut placed = BTreeSet::new();
+    let mut ancestors: BTreeMap<FrameHash, BTreeSet<FrameHash>> = BTreeMap::new();
+    loop {
+        let mut ready: Vec<FrameHash> = parents_map
+            .iter()
+            .filter(|(h, pars)| {
+                !placed.contains(*h)
+                    && pars
+                        .iter()
+                        .all(|p| !parents_map.contains_key(p) || placed.contains(p))
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        ready.sort();
+        for h in ready {
+            let mut anc = BTreeSet::new();
+            for p in &parents_map[&h] {
+                if parents_map.contains_key(p) {
+                    anc.insert(*p);
+                    if let Some(pa) = ancestors.get(p) {
+                        anc.extend(pa.iter().copied());
+                    }
+                }
+            }
+            ancestors.insert(h, anc);
+            placed.insert(h);
+        }
+    }
+    ancestors
 }
 
 /// Topological sort, transitive ancestor sets, and DAG depths strictly from verified `parents`.

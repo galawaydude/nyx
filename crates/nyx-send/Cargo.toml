@@ -13,6 +13,7 @@ ciborium.workspace = true
 data-encoding.workspace = true
 hex.workspace = true
 nyx-crypto = { path = "../nyx-crypto" }
+nyx-store = { path = "../nyx-store" }
 rand_core.workspace = true
 serde.workspace = true
 thiserror.workspace = true

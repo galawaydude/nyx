@@ -59,9 +59,8 @@ pub fn restrict_file_mode(path: &Path) -> Result<()> {
 pub fn fsync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        if let Ok(f) = std::fs::File::open(dir) {
-            let _ = f.sync_all();
-        }
+        let f = std::fs::File::open(dir)?;
+        f.sync_all()?;
     }
     #[cfg(not(unix))]
     {

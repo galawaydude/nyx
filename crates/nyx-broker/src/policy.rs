@@ -66,14 +66,47 @@ impl RoutePolicy {
             if q.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 return Err(BrokerError::PolicyDenied("control char in query".into()));
             }
-            // H7: Inspect URL `?query=` on GET/GraphQL endpoints!
-            if self.has_graphql_policy() {
+        }
+        // H7: Inspect URL `?query=` on GET/GraphQL endpoints and reject APQ/persisted-query bypasses!
+        if self.has_graphql_policy() && method.eq_ignore_ascii_case("GET") {
+            let mut query_docs: Vec<String> = Vec::new();
+            let mut op_name: Option<String> = None;
+            if let Some(q) = query {
                 for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
                     if k == "query" {
-                        self.validate_graphql_document(&v, None)?;
+                        query_docs.push(v.into_owned());
+                    } else if k == "operationName" {
+                        op_name = Some(v.into_owned());
+                    } else if matches!(k.as_ref(), "extensions" | "id" | "documentId") {
+                        return Err(BrokerError::PolicyDenied(format!(
+                            "GraphQL persisted/extension param '{k}' denied by policy"
+                        )));
                     }
                 }
             }
+            if query_docs.len() != 1 {
+                return Err(BrokerError::PolicyDenied(
+                    "GraphQL GET request requires exactly one ?query= parameter".into(),
+                ));
+            }
+            self.validate_graphql_document(&query_docs[0], op_name.as_deref())?;
+        } else if self.has_graphql_policy() {
+            if let Some(q) = query {
+                for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                    if k == "query" {
+                        self.validate_graphql_document(&v, None)?;
+                    } else if matches!(k.as_ref(), "extensions" | "id" | "documentId") {
+                        return Err(BrokerError::PolicyDenied(format!(
+                            "GraphQL persisted/extension param '{k}' denied by policy"
+                        )));
+                    }
+                }
+            }
+        }
+        if !self.jsonrpc_methods.is_empty() && method.eq_ignore_ascii_case("GET") {
+            return Err(BrokerError::PolicyDenied(
+                "JSON-RPC over GET denied when jsonrpc_methods policy is active".into(),
+            ));
         }
         if !self
             .allowed_methods
@@ -112,9 +145,7 @@ impl RoutePolicy {
             return Ok(());
         }
 
-        let val: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
-            BrokerError::PolicyDenied("semantic policy requires valid JSON body".into())
-        })?;
+        let val = parse_json_no_duplicate_keys(body)?;
 
         if !self.jsonrpc_methods.is_empty() {
             let objs: Vec<&serde_json::Value> = if let Some(arr) = val.as_array() {
@@ -145,7 +176,12 @@ impl RoutePolicy {
             } else {
                 vec![&val]
             };
-            for item in items {
+        for item in items {
+                if item.get("extensions").is_some() || item.get("id").is_some() || item.get("documentId").is_some() {
+                    return Err(BrokerError::PolicyDenied(
+                        "GraphQL persisted/extension fields denied by policy".into(),
+                    ));
+                }
                 let query = item
                     .get("query")
                     .and_then(|v| v.as_str())
@@ -539,13 +575,31 @@ pub fn build_secret_patterns(secrets: &[Zeroizing<String>]) -> Vec<Vec<u8>> {
             continue;
         }
         patterns.push(s.as_bytes().to_vec());
-        let pct = percent_encode_bytes(s.as_bytes());
-        if pct.as_bytes() != s.as_bytes() {
-            patterns.push(pct.into_bytes());
+        let pct_upper = percent_encode_bytes(s.as_bytes(), true);
+        if pct_upper.as_bytes() != s.as_bytes() {
+            patterns.push(pct_upper.into_bytes());
+        }
+        let pct_lower = percent_encode_bytes(s.as_bytes(), false);
+        if pct_lower.as_bytes() != s.as_bytes() {
+            patterns.push(pct_lower.into_bytes());
+        }
+        // JSON-escaped variants (e.g. `\/`, `\"`, `\\` inside JSON error responses)
+        if let Ok(json_str) = serde_json::to_string(s.as_str()) {
+            let inner = json_str.trim_matches('"');
+            if inner.as_bytes() != s.as_bytes() {
+                patterns.push(inner.as_bytes().to_vec());
+            }
+            let slash_esc = inner.replace('/', "\\/");
+            if slash_esc.as_bytes() != s.as_bytes() {
+                patterns.push(slash_esc.into_bytes());
+            }
         }
         patterns.push(BASE64.encode(s.as_bytes()).into_bytes());
         patterns.push(BASE64_NOPAD.encode(s.as_bytes()).into_bytes());
         patterns.push(BASE64URL_NOPAD.encode(s.as_bytes()).into_bytes());
+        let bearer = format!("Bearer {}", s.as_str());
+        patterns.push(BASE64.encode(bearer.as_bytes()).into_bytes());
+        patterns.push(BASE64_NOPAD.encode(bearer.as_bytes()).into_bytes());
     }
     patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));
     patterns.dedup();
@@ -598,16 +652,93 @@ pub fn redact_with_patterns(
     (buf, count)
 }
 
-fn percent_encode_bytes(bytes: &[u8]) -> String {
+fn percent_encode_bytes(bytes: &[u8], uppercase: bool) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
-        } else {
+        } else if uppercase {
             out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push_str(&format!("%{b:02x}"));
         }
     }
     out
+}
+
+/// Parse JSON while strictly rejecting any duplicate object key at any nesting depth
+/// to prevent first-key-wins vs last-key-wins parser differentials!
+fn parse_json_no_duplicate_keys(body: &[u8]) -> Result<serde_json::Value> {
+    use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct UniqueJson;
+    impl<'de> DeserializeSeed<'de> for UniqueJson {
+        type Value = serde_json::Value;
+        fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = serde_json::Value;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a valid JSON value with unique object keys")
+                }
+                fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(serde_json::Value::Bool(v))
+                }
+                fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(serde_json::Value::Number(v.into()))
+                }
+                fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(serde_json::Value::Number(v.into()))
+                }
+                fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(serde_json::Value::Number)
+                        .ok_or_else(|| E::custom("non-finite JSON number"))
+                }
+                fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(serde_json::Value::String(v.to_owned()))
+                }
+                fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                    Ok(serde_json::Value::String(v))
+                }
+                fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(serde_json::Value::Null)
+                }
+                fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(serde_json::Value::Null)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(el) = seq.next_element_seed(UniqueJson)? {
+                        out.push(el);
+                    }
+                    Ok(serde_json::Value::Array(out))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut out = serde_json::Map::new();
+                    while let Some(k) = map.next_key::<String>()? {
+                        if out.contains_key(&k) {
+                            return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
+                        }
+                        let v = map.next_value_seed(UniqueJson)?;
+                        out.insert(k, v);
+                    }
+                    Ok(serde_json::Value::Object(out))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let val = UniqueJson.deserialize(&mut de).map_err(|_| {
+        BrokerError::PolicyDenied("semantic policy requires valid JSON body with unique keys".into())
+    })?;
+    de.end().map_err(|_| {
+        BrokerError::PolicyDenied("trailing data after JSON body".into())
+    })?;
+    Ok(val)
 }
 
 #[cfg(test)]
@@ -642,6 +773,23 @@ mod tests {
         assert!(
             p.check_request_head("GET", "/graphql", Some("query=mutation%7Bx%7D"))
                 .is_err()
+        );
+        // PoC 5: GraphQL GET APQ / persisted query without `?query=` MUST BE BLOCKED!
+        assert!(
+            p.check_request_head(
+                "GET",
+                "/graphql",
+                Some("extensions=%7B%22persistedQuery%22%3A%7B%7D%7D")
+            )
+            .is_err()
+        );
+        // PoC 6: Duplicate JSON keys parser differential MUST BE BLOCKED!
+        assert!(
+            p.check_semantic_body(
+                "POST",
+                br#"{"query":"mutation{deleteAll}","query":"query{viewer{id}}"}"#
+            )
+            .is_err()
         );
     }
 }

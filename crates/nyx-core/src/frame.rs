@@ -558,14 +558,16 @@ impl SignedFrame {
     }
 }
 
-/// Produce a joiner's cryptographic consent signature proving they intentionally joined this vault.
+/// Produce a joiner's cryptographic consent signature proving they intentionally joined this vault
+/// with their exact `(sign_key, kem_key, net_key)` bundle and `role` (prevents KEM/Net key substitution!).
 pub fn sign_join_consent(device: &DeviceIdentity, vault_id: VaultId, role: MemberRole) -> Vec<u8> {
-    let msg = join_consent_message(vault_id, device.sign_id(), role);
+    let bundle = device.public_bundle();
+    let msg = join_consent_message(vault_id, &bundle, role);
     device.sign(JOIN_CONSENT_DOMAIN, &msg).to_vec()
 }
 
 pub fn verify_join_consent(
-    joiner: KeyId,
+    member: &MemberPublicBundle,
     vault_id: VaultId,
     role: MemberRole,
     sig_bytes: &[u8],
@@ -573,15 +575,18 @@ pub fn verify_join_consent(
     let sig: [u8; 64] = sig_bytes
         .try_into()
         .map_err(|_| CoreError::InvalidFrame("invalid join consent signature length".into()))?;
-    let msg = join_consent_message(vault_id, joiner, role);
-    joiner.verify(JOIN_CONSENT_DOMAIN, &msg, &sig)?;
+    let msg = join_consent_message(vault_id, member, role);
+    member.sign_key.verify(JOIN_CONSENT_DOMAIN, &msg, &sig)?;
     Ok(())
 }
 
-fn join_consent_message(vault_id: VaultId, joiner: KeyId, role: MemberRole) -> Vec<u8> {
-    let mut m = Vec::with_capacity(16 + 32 + 1);
+fn join_consent_message(vault_id: VaultId, member: &MemberPublicBundle, role: MemberRole) -> Vec<u8> {
+    let kem_fp = member.kem_key.fingerprint();
+    let mut m = Vec::with_capacity(16 + 32 + 32 + 32 + 1);
     m.extend_from_slice(&vault_id.0);
-    m.extend_from_slice(&joiner.0);
+    m.extend_from_slice(&member.sign_key.0);
+    m.extend_from_slice(&kem_fp);
+    m.extend_from_slice(&member.net_key.0);
     m.push(match role {
         MemberRole::Owner => 0,
         MemberRole::Editor => 1,

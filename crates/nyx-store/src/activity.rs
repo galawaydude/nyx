@@ -65,7 +65,7 @@ impl ActivityLog {
     /// Append a hash-chained encrypted activity row.
     pub fn append(&self, row: &ActivityRow) -> Result<()> {
         let _guard = FileLock::acquire_exclusive(&self.lock_path)?;
-        let prev_records = self.log.repair_and_read_all().unwrap_or_default();
+        let prev_records = self.log.repair_and_read_all()?;
         let prev_hash = prev_records
             .last()
             .map(|r| hash_32(r))

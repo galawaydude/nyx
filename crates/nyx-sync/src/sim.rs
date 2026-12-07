@@ -14,10 +14,12 @@ mod tests {
     use crate::protocol::run_sync_session;
     use crate::remote::{BlindObjectStore, MemoryObjectStore, sync_with_remote};
     use nyx_core::fold::VaultView;
-    use nyx_core::frame::{EpochBundle, FrameBody, MemberOp, MemberRole, SignedFrame, VaultId};
+    use nyx_core::frame::{
+        EpochBundle, FrameBody, FrameHash, MemberOp, MemberRole, SignedFrame, VaultId,
+    };
     use nyx_core::item::{DataOp, FieldValue, ItemId, ItemKind};
     use nyx_core::membership::MembershipState;
-    use nyx_crypto::keys::{DeviceIdentity, RecoveryRoot};
+    use nyx_crypto::keys::{DeviceIdentity, KeyId, RecoveryRoot};
     use nyx_store::device::RemoteAnchor;
     use nyx_store::vault_store::VaultStore;
     use std::collections::BTreeMap;
@@ -26,6 +28,7 @@ mod tests {
         _dir: tempfile::TempDir,
         id: DeviceIdentity,
         store: VaultStore,
+        pins: BTreeMap<KeyId, FrameHash>,
     }
 
     impl SimNode {
@@ -37,13 +40,15 @@ mod tests {
                 _dir: dir,
                 id,
                 store,
+                pins: BTreeMap::new(),
             }
         }
 
         fn membership(&self) -> MembershipState {
-            MembershipState::resolve_for_vault(
+            MembershipState::resolve_with_pins(
                 Some(self.store.vault_id()),
                 &self.store.read_member_frames().unwrap(),
+                &self.pins,
             )
             .unwrap()
         }
@@ -65,27 +70,42 @@ mod tests {
         let alice_dir = tempfile::tempdir().unwrap();
         let alice_store = VaultStore::open(alice_dir.path(), vid).unwrap();
         alice_store.append_member_frame(&create).unwrap();
-        let alice = SimNode {
+        let mut alice = SimNode {
             _dir: alice_dir,
             id: alice_id,
             store: alice_store,
+            pins: BTreeMap::new(),
         };
-        let bob = SimNode::new(vid);
-        let charlie = SimNode::new(vid);
-        let stranger = SimNode::new(vid);
+        let mut bob = SimNode::new(vid);
+        let mut charlie = SimNode::new(vid);
+        let mut stranger = SimNode::new(vid);
 
         // 1. Pair Bob (Editor) & Charlie (Owner) over duplex streams using 5-word SPAKE2!
         for (node, name, role) in [
-            (&bob, "bob", MemberRole::Editor),
-            (&charlie, "charlie", MemberRole::Owner),
+            (&mut bob, "bob", MemberRole::Editor),
+            (&mut charlie, "charlie", MemberRole::Owner),
         ] {
             let mut offer = PairingOffer::new();
             let code = offer.code.clone();
             let (mut s_join, mut s_app) = tokio::io::duplex(64 * 1024);
             let binding = b"sim-tls-exporter";
             let (welcome, _) = tokio::try_join!(
-                offer.run_joiner(&mut s_join, &node.id, name.into(), binding),
-                run_approver(&mut s_app, &code, &alice.id, &alice.store, role, binding)
+                offer.run_joiner(
+                    &mut s_join,
+                    &node.id,
+                    name.into(),
+                    &mut node.pins,
+                    binding
+                ),
+                run_approver(
+                    &mut s_app,
+                    &code,
+                    &alice.id,
+                    &alice.store,
+                    &mut alice.pins,
+                    role,
+                    binding
+                )
             )
             .unwrap();
             for mf in &welcome.member_frames {
@@ -101,8 +121,20 @@ mod tests {
             let (mut s1, mut s2) = tokio::io::duplex(64 * 1024);
             // Alice sees authenticated transport identity = stranger.id.net_id()
             let (r_a, _r_s) = tokio::join!(
-                run_sync_session(&mut s1, stranger.id.net_id(), &alice.store, false),
-                run_sync_session(&mut s2, alice.id.net_id(), &stranger.store, true),
+                run_sync_session(
+                    &mut s1,
+                    stranger.id.net_id(),
+                    &alice.store,
+                    &mut alice.pins,
+                    false
+                ),
+                run_sync_session(
+                    &mut s2,
+                    alice.id.net_id(),
+                    &stranger.store,
+                    &mut stranger.pins,
+                    true
+                ),
             );
             assert!(r_a.is_err());
             assert!(stranger.store.read_member_frames().unwrap().is_empty());
@@ -167,11 +199,23 @@ mod tests {
         bob.store.append_data_frame(&db1).unwrap();
 
         // 4. Heal partition: authenticated pairwise sync!
-        for (left, right) in [(&alice, &bob), (&alice, &charlie), (&bob, &charlie)] {
+        {
             let (mut s1, mut s2) = tokio::io::duplex(64 * 1024);
             tokio::try_join!(
-                run_sync_session(&mut s1, right.id.net_id(), &left.store, true),
-                run_sync_session(&mut s2, left.id.net_id(), &right.store, false),
+                run_sync_session(&mut s1, bob.id.net_id(), &alice.store, &mut alice.pins, true),
+                run_sync_session(&mut s2, alice.id.net_id(), &bob.store, &mut bob.pins, false),
+            )
+            .unwrap();
+            let (mut s1, mut s2) = tokio::io::duplex(64 * 1024);
+            tokio::try_join!(
+                run_sync_session(&mut s1, charlie.id.net_id(), &alice.store, &mut alice.pins, true),
+                run_sync_session(&mut s2, alice.id.net_id(), &charlie.store, &mut charlie.pins, false),
+            )
+            .unwrap();
+            let (mut s1, mut s2) = tokio::io::duplex(64 * 1024);
+            tokio::try_join!(
+                run_sync_session(&mut s1, charlie.id.net_id(), &bob.store, &mut bob.pins, true),
+                run_sync_session(&mut s2, bob.id.net_id(), &charlie.store, &mut charlie.pins, false),
             )
             .unwrap();
         }
@@ -247,8 +291,8 @@ mod tests {
         {
             let (mut s1, mut s2) = tokio::io::duplex(64 * 1024);
             let (r1, _r2) = tokio::join!(
-                run_sync_session(&mut s1, bob.id.net_id(), &alice.store, true),
-                run_sync_session(&mut s2, alice.id.net_id(), &bob.store, false),
+                run_sync_session(&mut s1, bob.id.net_id(), &alice.store, &mut alice.pins, true),
+                run_sync_session(&mut s2, alice.id.net_id(), &bob.store, &mut bob.pins, false),
             );
             assert!(r1.is_err());
         }
@@ -268,8 +312,8 @@ mod tests {
         {
             let (mut s3, mut s4) = tokio::io::duplex(64 * 1024);
             tokio::try_join!(
-                run_sync_session(&mut s3, charlie.id.net_id(), &alice.store, true),
-                run_sync_session(&mut s4, alice.id.net_id(), &charlie.store, false),
+                run_sync_session(&mut s3, charlie.id.net_id(), &alice.store, &mut alice.pins, true),
+                run_sync_session(&mut s4, alice.id.net_id(), &charlie.store, &mut charlie.pins, false),
             )
             .unwrap();
         }
@@ -282,8 +326,14 @@ mod tests {
         //    known-frame deletion, AND withholding of unseen frames declared by a peer's signed head!
         let mut remote = MemoryObjectStore::default();
         let mut alice_anchor = RemoteAnchor::default();
-        let rep = sync_with_remote(&alice.store, &mut remote, &mut alice_anchor, Some(&alice.id))
-            .unwrap();
+        let rep = sync_with_remote(
+            &alice.store,
+            &mut remote,
+            &mut alice_anchor,
+            &mut alice.pins,
+            Some(&alice.id),
+        )
+        .unwrap();
         assert!(rep.pushed_members >= 3 && rep.pushed_data >= 3);
 
         // Inject a corrupt poison object on remote -> sync MUST succeed and quarantine it!
@@ -292,8 +342,14 @@ mod tests {
         remote
             .put_if_absent(&format!("{}/d/{poison_hash}.nyx", vid.to_hex()), poison_bytes)
             .unwrap();
-        let rep2 = sync_with_remote(&alice.store, &mut remote, &mut alice_anchor, Some(&alice.id))
-            .unwrap();
+        let rep2 = sync_with_remote(
+            &alice.store,
+            &mut remote,
+            &mut alice_anchor,
+            &mut alice.pins,
+            Some(&alice.id),
+        )
+        .unwrap();
         assert_eq!(rep2.quarantined_objects, 1);
 
         // Remote deletes ONE data frame -> Alice detects rollback against her anchor,
@@ -306,19 +362,26 @@ mod tests {
             .unwrap()
             .clone();
         remote.delete(&real_d_key).unwrap();
-        let err_a = sync_with_remote(&alice.store, &mut remote, &mut alice_anchor, Some(&alice.id));
+        let err_a = sync_with_remote(
+            &alice.store,
+            &mut remote,
+            &mut alice_anchor,
+            &mut alice.pins,
+            Some(&alice.id),
+        );
         assert!(matches!(
             err_a,
             Err(crate::SyncError::RemoteRollbackDetected(_))
         ));
 
         let mut fresh_charlie_anchor = RemoteAnchor::default();
-        let charlie_fresh = SimNode::new(vid);
+        let mut charlie_fresh = SimNode::new(vid);
         charlie_fresh.store.append_member_frame(&create).unwrap();
         let rep_c = sync_with_remote(
             &charlie_fresh.store,
             &mut remote,
             &mut fresh_charlie_anchor,
+            &mut charlie_fresh.pins,
             None,
         )
         .unwrap();
@@ -331,6 +394,7 @@ mod tests {
             &charlie_fresh.store,
             &mut remote,
             &mut fresh_charlie_anchor,
+            &mut charlie_fresh.pins,
             None,
         );
         assert!(matches!(

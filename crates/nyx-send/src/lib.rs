@@ -11,13 +11,16 @@ use nyx_crypto::aead::{open, seal, seal_with_nonce};
 use nyx_crypto::kdf::{Argon2Config, PassphraseSealed, derive_key_parts, open_with_passphrase, seal_with_passphrase};
 use nyx_crypto::kem::{HybridKemPublic, HybridKemSecret, HybridWrapped, hybrid_open, hybrid_seal};
 use nyx_crypto::mem::ct_eq;
+use nyx_store::lock::FileLock;
+use nyx_store::{ensure_private_dir, fsync_dir};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const MAX_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -49,13 +52,13 @@ pub enum SendError {
 
 pub type Result<T> = std::result::Result<T, SendError>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub enum SendEntry {
     Text { name: String, value: String },
     File { filename: String, bytes: Vec<u8> },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct SendBundle {
     pub title: Option<String>,
     pub note: Option<String>,
@@ -87,7 +90,7 @@ pub struct PersistedShare {
 }
 
 /// Self-contained share ticket encoded after `#` in links (`nyx-send-1:<base64url>`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SendTicket {
     pub share_id: String,
     pub access_secret: [u8; 32],
@@ -97,9 +100,9 @@ pub struct SendTicket {
 
 impl SendTicket {
     pub fn encode(&self) -> Result<String> {
-        let mut raw = Vec::new();
-        ciborium::into_writer(self, &mut raw).map_err(|e| SendError::Codec(e.to_string()))?;
-        Ok(format!("nyx-send-1:{}", BASE64URL_NOPAD.encode(&raw)))
+        let mut raw = Zeroizing::new(Vec::new());
+        ciborium::into_writer(self, &mut *raw).map_err(|e| SendError::Codec(e.to_string()))?;
+        Ok(format!("nyx-send-1:{}", BASE64URL_NOPAD.encode(&*raw)))
     }
 
     pub fn decode(raw: &str) -> Result<Self> {
@@ -107,9 +110,11 @@ impl SendTicket {
         let body = token
             .strip_prefix("nyx-send-1:")
             .ok_or_else(|| SendError::Codec("expected nyx-send-1: ticket".into()))?;
-        let bytes = BASE64URL_NOPAD
-            .decode(body.as_bytes())
-            .map_err(|e| SendError::Codec(e.to_string()))?;
+        let bytes = Zeroizing::new(
+            BASE64URL_NOPAD
+                .decode(body.as_bytes())
+                .map_err(|e| SendError::Codec(e.to_string()))?,
+        );
         ciborium::from_reader(bytes.as_slice()).map_err(|e| SendError::Codec(e.to_string()))
     }
 }
@@ -121,8 +126,8 @@ pub fn seal_bundle(
     passphrase: Option<&[u8]>,
     argon2: Argon2Config,
 ) -> Result<(SealedBundle, Zeroizing<[u8; 32]>)> {
-    let mut raw = Vec::new();
-    ciborium::into_writer(bundle, &mut raw).map_err(|e| SendError::Codec(e.to_string()))?;
+    let mut raw = Zeroizing::new(Vec::new());
+    ciborium::into_writer(bundle, &mut *raw).map_err(|e| SendError::Codec(e.to_string()))?;
     if raw.len() > MAX_BUNDLE_BYTES {
         return Err(SendError::TooLarge);
     }
@@ -143,7 +148,7 @@ pub fn seal_bundle(
         (content_key.clone(), None)
     };
 
-    let stream_key = derive_key_parts("nyx/v1/send-stream-key", &[&*stream_seed]);
+    let stream_key = Zeroizing::new(derive_key_parts("nyx/v1/send-stream-key", &[&*stream_seed]));
     let mut nonce_prefix = [0u8; 16];
     OsRng.fill_bytes(&mut nonce_prefix);
 
@@ -179,6 +184,15 @@ pub fn open_bundle(
     content_key: &[u8; 32],
     passphrase: Option<&[u8]>,
 ) -> Result<SendBundle> {
+    if sealed.version != 1 {
+        return Err(SendError::Codec(format!(
+            "unsupported sealed bundle version {}",
+            sealed.version
+        )));
+    }
+    if sealed.chunks.is_empty() {
+        return Err(SendError::Codec("empty sealed bundle".into()));
+    }
     let stream_seed = if let Some(ref wrapped) = sealed.passphrase_wrapped_key {
         let pw = passphrase.ok_or(SendError::PassphraseRequired)?;
         let inner = open_with_passphrase(pw, PASSPHRASE_AAD, wrapped)?;
@@ -190,13 +204,20 @@ pub fn open_bundle(
         Zeroizing::new(*content_key)
     };
 
-    let stream_key = derive_key_parts("nyx/v1/send-stream-key", &[&*stream_seed]);
+    let stream_key = Zeroizing::new(derive_key_parts("nyx/v1/send-stream-key", &[&*stream_seed]));
     let mut plain = Zeroizing::new(Vec::new());
     let total = sealed.chunks.len();
     for (idx, ct) in sealed.chunks.iter().enumerate() {
         let is_final = idx + 1 == total;
+        let expected_nonce = chunk_nonce(&sealed.nonce_prefix, idx as u64, is_final);
+        if ct.len() < 24 || !ct_eq(&ct[..24], &expected_nonce) {
+            return Err(SendError::Crypto(nyx_crypto::CryptoError::AuthFailed));
+        }
         let aad = chunk_aad(sealed.expires_unix, idx as u64, is_final);
         let pt = open(&stream_key, &aad, ct)?;
+        if plain.len().saturating_add(pt.len()) > MAX_BUNDLE_BYTES {
+            return Err(SendError::TooLarge);
+        }
         plain.extend_from_slice(&pt);
     }
 
@@ -231,7 +252,7 @@ pub struct SendStore {
 impl SendStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
+        ensure_private_dir(&dir).map_err(|e| SendError::Codec(e.to_string()))?;
         Ok(Self { dir })
     }
 
@@ -244,13 +265,14 @@ impl SendStore {
         passphrase: Option<&[u8]>,
         argon2: Argon2Config,
     ) -> Result<(PersistedShare, SendTicket)> {
+        let _lock = self.acquire_lock()?;
         let mut id_bytes = [0u8; 8];
         OsRng.fill_bytes(&mut id_bytes);
         let id = hex::encode(id_bytes);
 
-        let mut access_secret = [0u8; 32];
-        OsRng.fill_bytes(&mut access_secret);
-        let access_secret_hash = derive_key_parts("nyx/v1/send-access-hash", &[&access_secret]);
+        let mut access_secret = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *access_secret);
+        let access_secret_hash = derive_key_parts("nyx/v1/send-access-hash", &[&*access_secret]);
 
         let expires_unix = now_unix.saturating_add(ttl_secs);
         let (sealed, content_key) = seal_bundle(bundle, expires_unix, passphrase, argon2)?;
@@ -270,14 +292,14 @@ impl SendStore {
 
         let ticket = SendTicket {
             share_id: id,
-            access_secret,
+            access_secret: *access_secret,
             content_key: *content_key,
             endpoint: None,
         };
         Ok((share, ticket))
     }
 
-    /// Authenticate and atomically consume one open on a persisted share (locked + atomic rename + delete on exhaustion).
+    /// Authenticate and atomically consume one open on a persisted share (real `flock` + atomic rename + verified delete on exhaustion).
     pub fn pickup(&self, share_id: &str, access_secret: &[u8; 32], now_unix: u64) -> Result<SealedBundle> {
         let _lock = self.acquire_lock()?;
         let mut share = self.read_share(share_id)?;
@@ -285,23 +307,28 @@ impl SendStore {
         if !ct_eq(&check, &share.access_secret_hash) {
             return Err(SendError::NotFound);
         }
+        let path = self.share_path(share_id)?;
         if share.revoked {
-            let _ = std::fs::remove_file(self.share_path(share_id)?);
+            let _ = std::fs::remove_file(&path);
+            let _ = fsync_dir(&self.dir);
             return Err(SendError::Revoked);
         }
         if now_unix > share.expires_unix {
-            let _ = std::fs::remove_file(self.share_path(share_id)?);
+            let _ = std::fs::remove_file(&path);
+            let _ = fsync_dir(&self.dir);
             return Err(SendError::Expired);
         }
         if share.opens_used >= share.max_opens {
-            let _ = std::fs::remove_file(self.share_path(share_id)?);
+            let _ = std::fs::remove_file(&path);
+            let _ = fsync_dir(&self.dir);
             return Err(SendError::Exhausted);
         }
         share.opens_used += 1;
         let sealed = share.sealed.clone();
         if share.opens_used >= share.max_opens {
-            // Delete ciphertext immediately once exhausted!
-            let _ = std::fs::remove_file(self.share_path(share_id)?);
+            // Propagate deletion errors so exhausted shares can NEVER be replayed!
+            std::fs::remove_file(&path)?;
+            fsync_dir(&self.dir).map_err(|e| SendError::Codec(e.to_string()))?;
         } else {
             self.write_share_atomic(&share)?;
         }
@@ -316,6 +343,7 @@ impl SendStore {
         }
         // Delete ciphertext immediately on revoke!
         std::fs::remove_file(path)?;
+        fsync_dir(&self.dir).map_err(|e| SendError::Codec(e.to_string()))?;
         Ok(())
     }
 
@@ -343,13 +371,9 @@ impl SendStore {
         Ok(self.dir.join(format!("{id}.share")))
     }
 
-    fn acquire_lock(&self) -> Result<std::fs::File> {
-        let f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(self.dir.join("LOCK"))?;
-        Ok(f)
+    fn acquire_lock(&self) -> Result<FileLock> {
+        FileLock::acquire_exclusive(&self.dir.join("LOCK"))
+            .map_err(|e| SendError::Codec(e.to_string()))
     }
 
     fn write_share(&self, share: &PersistedShare) -> Result<()> {
@@ -358,16 +382,24 @@ impl SendStore {
 
     fn write_share_atomic(&self, share: &PersistedShare) -> Result<()> {
         let path = self.share_path(&share.id)?;
-        let tmp = self.dir.join(format!("{}.tmp", share.id));
+        let mut nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        let tmp = self.dir.join(format!("{}.{}.tmp", share.id, hex::encode(nonce)));
         let mut raw = Vec::new();
         ciborium::into_writer(share, &mut raw).map_err(|e| SendError::Codec(e.to_string()))?;
-        std::fs::write(&tmp, &raw)?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&raw)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, &path)?;
+        fsync_dir(&self.dir).map_err(|e| SendError::Codec(e.to_string()))?;
         Ok(())
     }
 
@@ -468,8 +500,11 @@ pub fn fulfill_reverse_request(
     if now_unix > token.expires_unix {
         return Err(SendError::Expired);
     }
-    let mut pt = Vec::new();
-    ciborium::into_writer(bundle, &mut pt).map_err(|e| SendError::Codec(e.to_string()))?;
+    let mut pt = Zeroizing::new(Vec::new());
+    ciborium::into_writer(bundle, &mut *pt).map_err(|e| SendError::Codec(e.to_string()))?;
+    if pt.len() > MAX_BUNDLE_BYTES {
+        return Err(SendError::TooLarge);
+    }
     let mut sym_key = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *sym_key);
     let wrapped_key = hybrid_seal(&token.recipient_kem, REVERSE_AAD, &*sym_key)?;
@@ -488,10 +523,10 @@ pub fn open_reverse_submission(
 ) -> Result<SendBundle> {
     let sk = HybridKemSecret::from_seed(*kem_seed);
     let sym = hybrid_open(&sk, REVERSE_AAD, &submission.wrapped_key)?;
-    let sym_arr: [u8; 32] = sym
-        .as_slice()
-        .try_into()
-        .map_err(|_| SendError::Codec("invalid sym key".into()))?;
+    let sym_arr = Zeroizing::new(
+        <[u8; 32]>::try_from(sym.as_slice())
+            .map_err(|_| SendError::Codec("invalid sym key".into()))?,
+    );
     let pt = open(&sym_arr, submission.request_id.as_bytes(), &submission.ciphertext)?;
     ciborium::from_reader(pt.as_slice()).map_err(|e| SendError::Codec(e.to_string()))
 }
@@ -500,6 +535,14 @@ pub fn open_reverse_submission(
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ReverseRequestIndex {
     pub requests: BTreeMap<String, (String, u64, [u8; 32])>, // id -> (title, expires, kem_seed)
+}
+
+impl Drop for ReverseRequestIndex {
+    fn drop(&mut self) {
+        for (_, (_, _, seed)) in self.requests.iter_mut() {
+            seed.zeroize();
+        }
+    }
 }
 
 #[cfg(test)]

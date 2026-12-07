@@ -148,20 +148,29 @@ pub fn proc_exe_name(pid: u32) -> Option<String> {
 }
 
 pub fn is_descendant_of(pid: u32, ancestor: ProcId) -> bool {
+    is_descendant_checked(pid, ancestor).unwrap_or(false)
+}
+
+/// Returns `Some(true)` if `pid` is `ancestor` or a descendant of `ancestor`, `Some(false)` if
+/// the chain cleanly reaches PID 1 / PID 0 without hitting `ancestor`, and `None` if `/proc`
+/// cannot be read or the safety bound (4096 hops) is exceeded (allowing callers to fail CLOSED!).
+pub fn is_descendant_checked(pid: u32, ancestor: ProcId) -> Option<bool> {
     let mut cur = pid;
-    for _ in 0..128 {
-        let Some((ppid, st)) = read_proc_stat(cur) else {
-            return false;
-        };
+    let mut visited = std::collections::BTreeSet::new();
+    for _ in 0..4096 {
+        if !visited.insert(cur) {
+            return Some(false);
+        }
+        let (ppid, st) = read_proc_stat(cur)?;
         if cur == ancestor.pid && st == ancestor.start_time {
-            return true;
+            return Some(true);
         }
         if ppid == 0 || ppid == cur {
-            return false;
+            return Some(false);
         }
         cur = ppid;
     }
-    false
+    None
 }
 
 /// On Linux, verify whether a loopback TCP connection from `peer` to `local` belongs to `root`
@@ -214,7 +223,11 @@ fn find_tcp_socket_inode(client_port: u16, server_port: u16) -> Option<u64> {
     for line in raw.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 10 && cols[1] == want_local && cols[2] == want_remote {
-            return cols[9].parse::<u64>().ok();
+            if let Ok(inode) = cols[9].parse::<u64>() {
+                if inode != 0 {
+                    return Some(inode);
+                }
+            }
         }
     }
     None
@@ -233,9 +246,22 @@ struct TaintEntry {
 #[derive(Default)]
 pub struct TaintTable {
     runs: BTreeMap<String, TaintEntry>,
+    /// Set to `true` if a registered `nyx run` root disappeared WITHOUT calling `unregister`
+    /// cleanly (e.g., SIGKILL / OOM by a hostile child trying to orphan descendants — C5(b)).
+    /// Forces fail-closed tainting until explicit `reset_on_unlock()`.
+    abandoned_run: bool,
 }
 
 impl TaintTable {
+    pub fn reset_on_unlock(&mut self) {
+        self.abandoned_run = false;
+    }
+
+    pub fn has_active_taints(&mut self) -> bool {
+        self.prune_dead();
+        self.abandoned_run || !self.runs.is_empty()
+    }
+
     pub fn register(&mut self, run_id: String, root: ProcId, audit_token: String) {
         self.prune_dead();
         self.runs.insert(
@@ -248,12 +274,24 @@ impl TaintTable {
         );
     }
 
-    /// Record any currently live descendants of `root` before checking/unregistering.
+    /// Record any currently live descendants of `root` AND of any already-tracked descendants
+    /// so chained orphans (D1 spawns D2, then D1 exits after root exited) stay tainted (C5(b)).
     fn snapshot_descendants(entry: &mut TaintEntry) {
-        for pid in list_live_descendants(entry.root) {
-            if let Some(id) = proc_id_for_pid(pid) {
-                if !entry.tracked_descendants.contains(&id) {
-                    entry.tracked_descendants.push(id);
+        let mut roots = Vec::with_capacity(1 + entry.tracked_descendants.len());
+        if is_proc_alive(entry.root) {
+            roots.push(entry.root);
+        }
+        for &d in &entry.tracked_descendants {
+            if is_proc_alive(d) {
+                roots.push(d);
+            }
+        }
+        for r in roots {
+            for pid in list_live_descendants(r) {
+                if let Some(id) = proc_id_for_pid(pid) {
+                    if id != entry.root && !entry.tracked_descendants.contains(&id) {
+                        entry.tracked_descendants.push(id);
+                    }
                 }
             }
         }
@@ -290,23 +328,33 @@ impl TaintTable {
     }
 
     /// Check whether `caller_pid` belongs to any tainted run's root OR any surviving tracked descendant.
-    /// Automatically records newly observed descendants so they stay tainted even if `root` exits!
+    /// Fails CLOSED if:
+    /// - A prior `nyx run` root disappeared abnormally without clean `unregister` (`abandoned_run`)
+    /// - Any taint is active and `/proc/<caller_pid>/stat` is missing or unreadable (dead-PID FD-passing bypass)
+    /// - Any ancestry walk is indeterminate (`None`).
     pub fn is_tainted(&mut self, caller_pid: u32) -> bool {
         self.prune_dead();
-        let caller_id = proc_id_for_pid(caller_pid);
+        if self.abandoned_run {
+            return true;
+        }
+        if self.runs.is_empty() {
+            return false;
+        }
+        let Some(caller_id) = proc_id_for_pid(caller_pid) else {
+            // Fail closed: caller PID already exited/reaped while a sandboxed run is active!
+            return true;
+        };
         let mut hit = false;
         for entry in self.runs.values_mut() {
             Self::snapshot_descendants(entry);
-            let under_root = is_proc_alive(entry.root) && is_descendant_of(caller_pid, entry.root);
-            let under_tracked = entry
-                .tracked_descendants
-                .iter()
-                .any(|&d| is_proc_alive(d) && is_descendant_of(caller_pid, d));
+            let under_root = is_proc_alive(entry.root)
+                && is_descendant_checked(caller_pid, entry.root).unwrap_or(true);
+            let under_tracked = entry.tracked_descendants.iter().any(|&d| {
+                is_proc_alive(d) && is_descendant_checked(caller_pid, d).unwrap_or(true)
+            });
             if under_root || under_tracked {
-                if let Some(cid) = caller_id {
-                    if cid != entry.root && !entry.tracked_descendants.contains(&cid) {
-                        entry.tracked_descendants.push(cid);
-                    }
+                if caller_id != entry.root && !entry.tracked_descendants.contains(&caller_id) {
+                    entry.tracked_descendants.push(caller_id);
                 }
                 hit = true;
             }
@@ -315,14 +363,74 @@ impl TaintTable {
     }
 
     fn prune_dead(&mut self) {
+        let mut died_uncleanly = false;
         self.runs.retain(|_, e| {
             Self::snapshot_descendants(e);
             e.tracked_descendants.retain(|d| is_proc_alive(*d));
-            is_proc_alive(e.root) || !e.tracked_descendants.is_empty()
+            let keep = is_proc_alive(e.root) || !e.tracked_descendants.is_empty();
+            if !keep {
+                // Root vanished without clean `unregister()`! Could have been SIGKILLed by a child
+                // to orphan descendants to PID 1 — latch `abandoned_run` (fail closed!).
+                died_uncleanly = true;
+            }
+            keep
         });
+        if died_uncleanly {
+            self.abandoned_run = true;
+        }
     }
 }
 
 fn is_proc_alive(p: ProcId) -> bool {
     read_proc_stat(p.pid).is_some_and(|(_, st)| st == p.start_time)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c5b_taint_survives_unregister_when_descendant_is_still_alive() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("spawn sleep child");
+        let child_pid = child.id();
+        let root = current_proc_id().expect("current_proc_id");
+
+        let mut table = TaintTable::default();
+        table.register("run-c5b".into(), root, "tok".into());
+        assert!(table.is_tainted(child_pid));
+
+        // Unregister while child is alive MUST return false AND keep child tracked & tainted!
+        assert!(!table.unregister("run-c5b", root));
+        assert!(table.is_tainted(child_pid));
+
+        // Even if root were already dead (simulated with a fake dead root ProcId), tracked child stays tainted!
+        let mut table2 = TaintTable::default();
+        let fake_dead_root = ProcId {
+            pid: u32::MAX - 1,
+            start_time: 1,
+        };
+        let child_id = proc_id_for_pid(child_pid).unwrap();
+        table2.runs.insert(
+            "run-orphan".into(),
+            TaintEntry {
+                root: fake_dead_root,
+                tracked_descendants: vec![child_id],
+                audit_token: "tok2".into(),
+            },
+        );
+        assert!(table2.is_tainted(child_pid));
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Once child exits, clean unregister succeeds; abandoned table2 fails closed until reset_on_unlock!
+        assert!(table.unregister("run-c5b", root));
+        assert!(!table.is_tainted(std::process::id()));
+        assert!(table2.is_tainted(std::process::id()));
+        table2.reset_on_unlock();
+        assert!(!table2.is_tainted(std::process::id()));
+    }
 }

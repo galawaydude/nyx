@@ -118,14 +118,19 @@ impl DaemonInner {
     }
 
     fn load_vault(
-        &self,
+        &mut self,
         vid: VaultId,
     ) -> std::result::Result<(VaultStore, MembershipState, VaultView), DaemonResponse> {
-        let Some(ref s) = self.session else {
+        let DaemonInner {
+            data_dir,
+            device_store,
+            session,
+            ..
+        } = self;
+        let Some(s) = session.as_mut() else {
             return Err(err_resp("locked", "vault is locked"));
         };
-        let store =
-            VaultStore::open(&self.data_dir, vid).map_err(|e| err_resp("store", &e.to_string()))?;
+        let store = VaultStore::open(data_dir, vid).map_err(|e| err_resp("store", &e.to_string()))?;
         let mf = store
             .read_member_frames()
             .map_err(|e| err_resp("store", &e.to_string()))?;
@@ -137,6 +142,35 @@ impl DaemonInner {
             .unwrap_or(&empty_pins);
         let membership = MembershipState::resolve_with_pins(Some(vid), &mf, pins)
             .map_err(|e| err_resp("core", &e.to_string()))?;
+        // Durably pin any newly accepted conflict-free recovery rotation immediately on first resolve!
+        // Guard per recovery key (not globally) so an unrelated member's equivocation cannot block pinning.
+        if !membership.accepted_recovery_rotations.is_empty() {
+            let mut staged_state = s.state.clone();
+            let entry = staged_state
+                .pinned_recovery_rotations
+                .entry(vid)
+                .or_default();
+            let mut changed = false;
+            for (&old_rec, &rot_h) in &membership.accepted_recovery_rotations {
+                let rec_has_fraud = membership.fraud_proofs.iter().any(|fp| fp.author == old_rec);
+                if !rec_has_fraud && !entry.contains_key(&old_rec) {
+                    entry.insert(old_rec, rot_h);
+                    changed = true;
+                }
+            }
+            if changed {
+                let new_gen = device_store
+                    .save_state(
+                        s.state_gen,
+                        s.passphrase_slot.clone(),
+                        &s.device_root,
+                        &staged_state,
+                    )
+                    .map_err(|e| err_resp("store", &format!("failed persisting recovery pin: {e}")))?;
+                s.state = staged_state;
+                s.state_gen = new_gen;
+            }
+        }
         let keys = membership.derive_epoch_keys(s.identity.kem_secret());
         let df = store
             .read_data_frames()
@@ -147,14 +181,14 @@ impl DaemonInner {
     }
 
     fn write_data_ops(
-        &self,
+        &mut self,
         vid: VaultId,
         ops: &[DataOp],
     ) -> std::result::Result<(), DaemonResponse> {
+        let (store, membership, view) = self.load_vault(vid)?;
         let Some(ref s) = self.session else {
             return Err(err_resp("locked", "vault is locked"));
         };
-        let (store, membership, view) = self.load_vault(vid)?;
         let keys = membership.derive_epoch_keys(s.identity.kem_secret());
         if let Some(reason) = membership.check_parking(s.identity.sign_id(), &keys) {
             return Err(err_resp("parked", &format!("writes parked: {reason:?}")));
@@ -258,14 +292,36 @@ async fn handle_client(
     state: Arc<Mutex<DaemonInner>>,
     shutdown: Arc<Notify>,
 ) -> Result<()> {
-    // Fail CLOSED if SO_PEERCRED cannot identify the peer PID!
-    let Some(caller_pid) = stream
-        .peer_cred()
-        .ok()
-        .and_then(|c| c.pid())
-        .and_then(|p| u32::try_from(p).ok())
-    else {
+    // Fail CLOSED if SO_PEERCRED cannot identify the peer UID/PID or UID mismatches!
+    let Ok(cred) = stream.peer_cred() else {
         return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        let my_uid = std::fs::metadata("/proc/self")
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.uid()
+            })
+            .ok();
+        if let Some(uid) = my_uid {
+            if cred.uid() != uid {
+                return Ok(());
+            }
+        }
+    }
+    let Some(caller_pid) = cred.pid().and_then(|p| u32::try_from(p).ok()) else {
+        return Ok(());
+    };
+    // Capture peer `(pid, start_time)` AND latch sticky taint immediately at accept() so a tainted
+    // child cannot connect via a short-lived helper that exits before sending a request (C5(b))!
+    let peer_proc = proc_id_for_pid(caller_pid);
+    let mut sticky_tainted = {
+        let mut inner = state.lock().await;
+        if peer_proc.is_none() && inner.taint.has_active_taints() {
+            return Ok(());
+        }
+        inner.taint.is_tainted(caller_pid)
     };
 
     let (read_half, mut write_half) = stream.into_split();
@@ -308,10 +364,11 @@ async fn handle_client(
         };
 
         let should_stop = matches!(req, DaemonRequest::Stop);
-        let resp = dispatch_request(&state, req, caller_pid).await;
+        let resp = dispatch_request(&state, req, caller_pid, peer_proc, &mut sticky_tainted).await;
         send_resp(&mut write_half, &resp).await?;
 
-        if should_stop {
+        // Only stop the daemon if `Stop` actually succeeded (never on `forbidden` from tainted child!).
+        if should_stop && matches!(resp, DaemonResponse::Ok { .. }) {
             shutdown.notify_waiters();
             break;
         }
@@ -331,19 +388,29 @@ async fn dispatch_request(
     state: &Arc<Mutex<DaemonInner>>,
     req: DaemonRequest,
     caller_pid: u32,
+    peer_proc: Option<nyx_broker::proc_guard::ProcId>,
+    sticky_tainted: &mut bool,
 ) -> DaemonResponse {
     let mut inner = state.lock().await;
     inner.check_idle_lock();
 
     // Enforce process-tree taint: descendants of `nyx run` may ONLY call `Status`,
     // `RunUntaint` (which strictly checks `SO_PEERCRED == root`), or authenticated `RecordBrokerAudit`!
+    // Re-verify peer liveness & `(pid, start_time)` to prevent FD-passing / PID-reuse bypasses (C5(b)).
+    let peer_changed_or_dead = match peer_proc {
+        Some(expected) => proc_id_for_pid(caller_pid) != Some(expected),
+        None => true,
+    };
+    if inner.taint.is_tainted(caller_pid) || (peer_changed_or_dead && inner.taint.has_active_taints()) {
+        *sticky_tainted = true;
+    }
     let allowed_while_tainted = matches!(
         req,
         DaemonRequest::Status
             | DaemonRequest::RunUntaint { .. }
             | DaemonRequest::RecordBrokerAudit { .. }
     );
-    if !allowed_while_tainted && inner.taint.is_tainted(caller_pid) {
+    if !allowed_while_tainted && *sticky_tainted {
         return err_resp(
             "forbidden",
             "process is running inside `nyx run` taint boundary and cannot access daemon secrets",
@@ -380,6 +447,7 @@ async fn dispatch_request(
         DaemonRequest::Unlock { passphrase } => {
             match inner.device_store.unlock(passphrase.as_bytes()) {
                 Ok((device_root, identity, dev_state, state_gen, passphrase_slot)) => {
+                    inner.taint.reset_on_unlock();
                     inner.session = Some(UnlockedSession {
                         device_root,
                         identity,
@@ -771,10 +839,21 @@ async fn dispatch_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let (_, _, view) = match inner.load_vault(vid) {
+            let (_, membership, view) = match inner.load_vault(vid) {
                 Ok(v) => v,
                 Err(r) => return r,
             };
+            let my_id = inner.session.as_ref().map(|s| s.identity.sign_id());
+            if !my_id.is_some_and(|id| {
+                membership
+                    .role_of(id)
+                    .is_some_and(|r| r.can_read_raw_secrets())
+            }) {
+                return err_resp(
+                    "forbidden",
+                    "device role cannot read raw secrets or generate TOTP codes",
+                );
+            }
             let item = match view.find_item(&query) {
                 Ok(i) => i,
                 Err(e) => return err_resp("not-found", &e.to_string()),
@@ -787,6 +866,17 @@ async fn dispatch_request(
             let Some(otp_str) = otp_raw else {
                 return err_resp("no-otp", "item has no otp/totp field");
             };
+            if let Some(ref mut s) = inner.session {
+                s.last_active = Instant::now();
+            }
+            inner.log_activity(
+                ActivityKind::ResolveRead,
+                Some(caller_pid),
+                vault.clone(),
+                &item.title,
+                "totp code generated",
+                "ok",
+            );
             match TotpConfig::parse(otp_str) {
                 Ok(cfg) => {
                     let c = cfg.generate_at(now_unix());
@@ -984,49 +1074,50 @@ async fn dispatch_request(
             let Some(s) = session.as_mut() else {
                 return err_resp("locked", "vault is locked");
             };
-            // H9: Per-remote, per-vault rollback anchor!
-            let anchor_key = (remote_dir.clone(), vid);
+            let canonical_remote = std::fs::canonicalize(&remote_dir)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| remote_dir.clone());
+            let anchor_key = (canonical_remote, vid);
             let mut anchor = s
                 .state
                 .remote_anchors
                 .get(&anchor_key)
                 .cloned()
                 .unwrap_or_default();
-            match sync_with_remote(&store, &mut remote, &mut anchor, Some(&s.identity)) {
+            let orig_pins = s
+                .state
+                .pinned_recovery_rotations
+                .get(&vid)
+                .cloned()
+                .unwrap_or_default();
+            let mut pins = orig_pins.clone();
+            match sync_with_remote(
+                &store,
+                &mut remote,
+                &mut anchor,
+                &mut pins,
+                Some(&s.identity),
+            ) {
                 Ok(rep) => {
-                    // N4b: Durably pin any newly accepted conflict-free recovery rotations!
-                    if let Ok(mf) = store.read_member_frames() {
-                        let empty_pins = BTreeMap::new();
-                        let existing_pins = s
-                            .state
-                            .pinned_recovery_rotations
-                            .get(&vid)
-                            .unwrap_or(&empty_pins);
-                        if let Ok(m) =
-                            MembershipState::resolve_with_pins(Some(vid), &mf, existing_pins)
-                        {
-                            if m.fraud_proofs.is_empty() && !m.accepted_recovery_rotations.is_empty()
-                            {
-                                let entry = s
-                                    .state
-                                    .pinned_recovery_rotations
-                                    .entry(vid)
-                                    .or_default();
-                                for (old_rec, rot_h) in m.accepted_recovery_rotations {
-                                    entry.entry(old_rec).or_insert(rot_h);
-                                }
-                            }
-                        }
-                    }
-                    s.state.remote_anchors.insert(anchor_key, anchor);
-                    if let Ok(new_gen) = device_store.save_state(
+                    let mut staged = s.state.clone();
+                    staged.pinned_recovery_rotations.insert(vid, pins);
+                    staged.remote_anchors.insert(anchor_key, anchor);
+                    let new_gen = match device_store.save_state(
                         s.state_gen,
                         s.passphrase_slot.clone(),
                         &s.device_root,
-                        &s.state,
+                        &staged,
                     ) {
-                        s.state_gen = new_gen;
-                    }
+                        Ok(g) => g,
+                        Err(e) => {
+                            return err_resp(
+                                "store",
+                                &format!("failed persisting remote anchor/pins: {e}"),
+                            );
+                        }
+                    };
+                    s.state = staged;
+                    s.state_gen = new_gen;
                     DaemonResponse::SyncReport {
                         pushed_members: rep.pushed_members,
                         pulled_members: rep.pulled_members,
@@ -1035,7 +1126,24 @@ async fn dispatch_request(
                         quarantined_objects: rep.quarantined_objects,
                     }
                 }
-                Err(e) => err_resp("sync-error", &e.to_string()),
+                Err(e) => {
+                    // Even on a partial sync error (e.g. rollback/withholding on step 4), persist any
+                    // newly accepted recovery pins discovered during pulled member resolution!
+                    if pins != orig_pins {
+                        let mut staged = s.state.clone();
+                        staged.pinned_recovery_rotations.insert(vid, pins);
+                        if let Ok(new_gen) = device_store.save_state(
+                            s.state_gen,
+                            s.passphrase_slot.clone(),
+                            &s.device_root,
+                            &staged,
+                        ) {
+                            s.state = staged;
+                            s.state_gen = new_gen;
+                        }
+                    }
+                    err_resp("sync-error", &e.to_string())
+                }
             }
         }
     }

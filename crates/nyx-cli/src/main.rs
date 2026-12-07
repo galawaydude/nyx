@@ -794,8 +794,7 @@ async fn main() -> Result<()> {
                     if out_path.exists() && !force {
                         bail!("output file exists (use --force to overwrite)");
                     }
-                    std::fs::write(&out_path, rendered.as_bytes())?;
-                    nyx_store::restrict_file_mode(&out_path)?;
+                    write_private_file_atomic(&out_path, rendered.as_bytes())?;
                     eprintln!("Injected secrets into {} (mode 0600)", out_path.display());
                 }
                 None => print!("{rendered}"),
@@ -872,9 +871,12 @@ async fn main() -> Result<()> {
                     println!("Ticket:\n  {}", ticket.encode()?);
                 }
                 SendCmd::Ls => {
+                    let now = daemon::now_unix();
                     for s in store.list()? {
                         let st = if s.revoked {
                             "REVOKED"
+                        } else if now > s.expires_unix {
+                            "EXPIRED"
                         } else if s.opens_used >= s.max_opens {
                             "USED"
                         } else {
@@ -904,7 +906,7 @@ async fn main() -> Result<()> {
                 &t.content_key,
                 passphrase.as_deref().map(str::as_bytes),
             )?;
-            for entry in bundle.entries {
+            for entry in &bundle.entries {
                 match entry {
                     SendEntry::Text { name, value } => println!("{name}\t{value}"),
                     SendEntry::File { filename, bytes } => {
@@ -921,12 +923,11 @@ async fn main() -> Result<()> {
                     let expires = daemon::now_unix().saturating_add(ttl);
                     let (tok, seed) = create_reverse_request(title, expires);
                     let seed_path = req_dir.join(format!("{}.seed", tok.request_id));
-                    // Store `expires(u64 LE) || seed(32)` at mode 0600
-                    let mut rec = Vec::with_capacity(40);
+                    // Store `expires(u64 LE) || seed(32)` atomically at mode 0600 with zeroization!
+                    let mut rec = Zeroizing::new(Vec::with_capacity(40));
                     rec.extend_from_slice(&expires.to_le_bytes());
                     rec.extend_from_slice(seed.as_slice());
-                    std::fs::write(&seed_path, &rec)?;
-                    nyx_store::restrict_file_mode(&seed_path)?;
+                    write_private_file_atomic(&seed_path, &rec)?;
                     println!("Reverse PQ secret request created (id={}):", tok.request_id);
                     println!("  {}", tok.encode()?);
                 }
@@ -949,9 +950,13 @@ async fn main() -> Result<()> {
                     {
                         bail!("invalid request_id in submission");
                     }
+                    let _lock =
+                        nyx_store::lock::FileLock::acquire_exclusive(&req_dir.join("LOCK"))?;
                     let seed_path = req_dir.join(format!("{}.seed", sub.request_id));
-                    let raw = std::fs::read(&seed_path)
-                        .context("matching request private key not found locally")?;
+                    let raw = Zeroizing::new(
+                        std::fs::read(&seed_path)
+                            .context("matching request private key not found locally")?,
+                    );
                     if raw.len() != 40 {
                         bail!("corrupt request key file");
                     }
@@ -960,11 +965,12 @@ async fn main() -> Result<()> {
                         let _ = std::fs::remove_file(&seed_path);
                         bail!("reverse secret request has expired");
                     }
-                    let seed: [u8; 32] = raw[8..40].try_into().unwrap();
+                    let seed = Zeroizing::new(<[u8; 32]>::try_from(&raw[8..40]).unwrap());
                     let bundle = open_reverse_submission(&sub, &seed)?;
-                    // Delete ephemeral request key immediately on open!
-                    let _ = std::fs::remove_file(&seed_path);
-                    for entry in bundle.entries {
+                    // Delete ephemeral request key immediately on open (propagate errors)!
+                    std::fs::remove_file(&seed_path)?;
+                    let _ = nyx_store::fsync_dir(&req_dir);
+                    for entry in &bundle.entries {
                         if let SendEntry::Text { name, value } = entry {
                             println!("{name}\t{value}");
                         }
@@ -1259,8 +1265,8 @@ async fn run_sandboxed_command(
     }
 
     let exit_code = if no_mask || mask_secrets.is_empty() {
-        let status = cmd.status().await.context("spawn command")?;
-        status.code().unwrap_or(1)
+        let mut child = cmd.spawn().context("spawn command")?;
+        wait_child_or_signal(&mut child).await
     } else {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().context("spawn command")?;
@@ -1277,26 +1283,26 @@ async fn run_sandboxed_command(
         let t_err = tokio::spawn(async move {
             let _ = stream_redact(err, tokio::io::stderr(), &p2).await;
         });
-        let status = child.wait().await?;
-        let _ = tokio::join!(t_out, t_err);
-        status.code().unwrap_or(1)
+        let code = wait_child_or_signal(&mut child).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let _ = tokio::join!(t_out, t_err);
+        })
+        .await;
+        code
     };
 
-    // C5(b): Actively terminate & reap ALL surviving subreaped orphans (e.g. `(sleep 3; nyx read ...) &`)
-    // BEFORE untainting! If any descendant cannot be killed, do NOT untaint.
-    let safe_to_untaint = match current_proc_id() {
-        Some(me) => terminate_all_descendants(me),
-        None => true,
-    };
+    // C5(b): Terminate & reap subreaped descendants, AND ALWAYS call `RunUntaint` before exiting
+    // so the daemon snapshots and records any stubborn survivors BEFORE our root process exits!
+    if let Some(me) = current_proc_id() {
+        let _ = terminate_all_descendants(me);
+    }
     if let Some(rb) = running_broker {
         rb.shutdown();
     }
     if let Some(p) = ca_temp_path {
         let _ = std::fs::remove_file(p);
     }
-    if safe_to_untaint {
-        let _ = send_daemon_request(data_dir, &DaemonRequest::RunUntaint { run_id }, false).await;
-    }
+    let _ = send_daemon_request(data_dir, &DaemonRequest::RunUntaint { run_id }, false).await;
 
     if exit_code != 0 {
         std::process::exit(exit_code);
@@ -1461,5 +1467,69 @@ fn print_ok_or_err(resp: DaemonResponse) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&other)?);
             Ok(())
         }
+    }
+}
+
+/// Write sensitive file atomically via a `0600` temp file + `sync_all` + `rename` + dir `fsync`
+/// (eliminates world-readable TOCTOU window and symlink-follow issues).
+fn write_private_file_atomic(dest: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let mut nonce = [0u8; 8];
+    OsRng.fill_bytes(&mut nonce);
+    let tmp = parent.join(format!(".nyx-tmp-{}.tmp", hex::encode(nonce)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, dest)?;
+    let _ = nyx_store::fsync_dir(parent);
+    Ok(())
+}
+
+/// Wait for `child` while catching `SIGINT`/`SIGTERM` so `nyx run` ALWAYS runs
+/// `terminate_all_descendants` + `RunUntaint` cleanly instead of dying mid-flight (C5(b)).
+async fn wait_child_or_signal(child: &mut tokio::process::Child) -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            res = child.wait() => res.ok().and_then(|s| s.code()).unwrap_or(1),
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                143
+            }
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                130
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1)
     }
 }

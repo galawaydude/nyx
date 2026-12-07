@@ -21,14 +21,30 @@ impl RecordLog {
     pub fn open_or_create(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         if !path.exists() {
-            let f = OpenOptions::new().create_new(true).write(true).open(&path)?;
-            f.sync_all()?;
-            restrict_file_mode(&path)?;
-            if let Some(parent) = path.parent() {
-                fsync_dir(parent)?;
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(f) => {
+                    f.sync_all()?;
+                    restrict_file_mode(&path)?;
+                    if let Some(parent) = path.parent() {
+                        fsync_dir(parent)?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(Self { path })
+    }
+
+    pub fn open_readonly(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
     }
 
     pub fn path(&self) -> &Path {
@@ -90,10 +106,22 @@ impl RecordLog {
             let mut header = [0u8; HEADER_LEN];
             f.read_exact(&mut header)?;
             if header[0..4] != RECORD_MAGIC {
-                // Zero-filled power-loss tail (all remaining bytes are 0x00) -> torn tail, NOT mid-log corruption!
-                let mut rest = vec![0u8; (remaining as usize) - HEADER_LEN];
-                f.read_exact(&mut rest)?;
-                let all_zero = header.iter().all(|&b| b == 0) && rest.iter().all(|&b| b == 0);
+                // Zero-filled power-loss tail (all remaining bytes are 0x00) -> torn tail!
+                // Check header first and scan remaining bytes in a fixed 4 KiB buffer (no unbounded alloc).
+                let mut all_zero = header.iter().all(|&b| b == 0);
+                if all_zero {
+                    let mut rem = (remaining as usize) - HEADER_LEN;
+                    let mut buf = [0u8; 4096];
+                    while rem > 0 {
+                        let to_read = rem.min(buf.len());
+                        f.read_exact(&mut buf[..to_read])?;
+                        if !buf[..to_read].iter().all(|&b| b == 0) {
+                            all_zero = false;
+                            break;
+                        }
+                        rem -= to_read;
+                    }
+                }
                 if all_zero {
                     if allow_truncate {
                         self.truncate_tail(offset)?;

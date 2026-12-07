@@ -8,6 +8,8 @@
 
 pub mod fold;
 pub mod frame;
+#[cfg(test)]
+mod fuzz_tests;
 pub mod health;
 pub mod item;
 pub mod membership;

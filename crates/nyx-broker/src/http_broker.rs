@@ -275,19 +275,25 @@ pub async fn start_broker(
                     let st = state.clone();
                     let acceptor = tls_acceptor.clone();
                     tokio::spawn(async move {
-                        // H10: Verify loopback peer socket belongs to the authorized process tree!
+                        // H10: Verify loopback peer socket belongs to the authorized process tree
+                        // inside spawn_blocking, and drop rejected TCP streams BEFORE TLS handshake!
                         let peer_ok = match st.allowed_root {
-                            Some(root) => verify_loopback_peer_in_tree(peer_addr, st.local_addr, root),
+                            Some(root) => {
+                                let local = st.local_addr;
+                                tokio::task::spawn_blocking(move || {
+                                    verify_loopback_peer_in_tree(peer_addr, local, root)
+                                })
+                                .await
+                                .unwrap_or(false)
+                            }
                             None => true,
                         };
+                        if !peer_ok {
+                            return;
+                        }
                         let svc = service_fn(move |req| {
                             let st = st.clone();
                             async move {
-                                if !peer_ok {
-                                    return Ok::<_, std::convert::Infallible>(
-                                        text_response(StatusCode::FORBIDDEN, "caller process outside broker process tree")
-                                    );
-                                }
                                 Ok::<_, std::convert::Infallible>(handle_request(st, req).await)
                             }
                         });
@@ -367,21 +373,23 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
         return text_response(StatusCode::FORBIDDEN, &e.to_string());
     }
 
-    // Reject aws-chunked / streaming payloads on SigV4 routes.
+    // Reject aws-chunked / streaming payloads across ALL header occurrences on SigV4 routes.
     if matches!(route.spec.auth, RouteAuth::AwsSigV4 { .. }) {
-        if let Some(sha) = req_headers
-            .get("x-amz-content-sha256")
-            .and_then(|v| v.to_str().ok())
-        {
-            if sha.starts_with("STREAMING-") {
+        for sha_v in req_headers.get_all("x-amz-content-sha256") {
+            let Ok(sha) = sha_v.to_str() else {
+                emit_audit(&state, &alias, &method, &rest, 400, started, 0, "streaming-sigv4-denied");
+                return text_response(StatusCode::BAD_REQUEST, "invalid x-amz-content-sha256 header");
+            };
+            if sha.to_ascii_uppercase().starts_with("STREAMING-") {
                 emit_audit(&state, &alias, &method, &rest, 400, started, 0, "streaming-sigv4-denied");
                 return text_response(StatusCode::BAD_REQUEST, "streaming aws-chunked payloads not permitted");
             }
         }
-        if let Some(ce) = req_headers
-            .get("content-encoding")
-            .and_then(|v| v.to_str().ok())
-        {
+        for ce_v in req_headers.get_all("content-encoding") {
+            let Ok(ce) = ce_v.to_str() else {
+                emit_audit(&state, &alias, &method, &rest, 400, started, 0, "streaming-sigv4-denied");
+                return text_response(StatusCode::BAD_REQUEST, "invalid content-encoding header");
+            };
             if ce.to_ascii_lowercase().contains("aws-chunked") {
                 emit_audit(&state, &alias, &method, &rest, 400, started, 0, "streaming-sigv4-denied");
                 return text_response(StatusCode::BAD_REQUEST, "aws-chunked encoding not permitted");
@@ -446,8 +454,13 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
             }
         }
         if lower.starts_with("x-amz-") {
-            if let Ok(s) = v.to_str() {
-                extra_amz_headers.insert(lower, s.trim().to_string());
+            let Ok(s) = v.to_str() else {
+                emit_audit(&state, &alias, &method, &rest, 400, started, 0, "invalid-amz-header");
+                return text_response(StatusCode::BAD_REQUEST, "non-UTF-8 x-amz header rejected");
+            };
+            if extra_amz_headers.insert(lower, s.trim().to_string()).is_some() {
+                emit_audit(&state, &alias, &method, &rest, 400, started, 0, "duplicate-amz-header");
+                return text_response(StatusCode::BAD_REQUEST, "duplicate x-amz header rejected");
             }
         }
         out_req = out_req.header(k.as_str(), v.as_bytes());
@@ -488,11 +501,11 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
         }
     }
 
-    let upstream_resp = match out_req.body(body_bytes.to_vec()).send().await {
+    let mut upstream_resp = match out_req.body(body_bytes.to_vec()).send().await {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             emit_audit(&state, &alias, &method, &rest, 502, started, 0, "upstream-error");
-            return text_response(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}"));
+            return text_response(StatusCode::BAD_GATEWAY, "upstream connection error");
         }
     };
 
@@ -503,20 +516,48 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
     }
 
     let up_headers = upstream_resp.headers().clone();
-    // Cap upstream response buffering to 32 MiB.
+    // Fail CLOSED if upstream sent compressed response despite `Accept-Encoding: identity`
+    // so compressed secrets can never bypass `redact_bytes`!
+    for ce in up_headers.get_all("content-encoding") {
+        let ok = ce
+            .to_str()
+            .is_ok_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("identity"));
+        if !ok {
+            emit_audit(&state, &alias, &method, &rest, 502, started, 0, "compressed-response-blocked");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "compressed upstream response blocked (cannot inspect for secret redaction)",
+            );
+        }
+    }
+
+    // Stream upstream response with strict 32 MiB byte cap (even for chunked responses!).
+    const MAX_UPSTREAM_RESP: usize = 32 * 1024 * 1024;
     if up_headers
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok())
-        .is_some_and(|cl| cl > 32 * 1024 * 1024)
+        .is_some_and(|cl| cl > MAX_UPSTREAM_RESP)
     {
         return text_response(StatusCode::BAD_GATEWAY, "upstream response exceeds 32 MiB broker cap");
     }
 
-    let up_body = match upstream_resp.bytes().await {
-        Ok(b) => b,
-        Err(_) => return text_response(StatusCode::BAD_GATEWAY, "failed reading upstream body"),
-    };
+    let mut up_body = Vec::new();
+    loop {
+        match upstream_resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if up_body.len().saturating_add(chunk.len()) > MAX_UPSTREAM_RESP {
+                    return text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream response exceeds 32 MiB broker cap",
+                    );
+                }
+                up_body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return text_response(StatusCode::BAD_GATEWAY, "failed reading upstream body"),
+        }
+    }
 
     let (clean_body, mut redactions) = redact_bytes(&up_body, &route.secrets, true);
     let mut builder = Response::builder().status(status.as_u16());
@@ -594,8 +635,15 @@ fn verify_placeholder(auth: &RouteAuth, headers: &http::HeaderMap) -> std::resul
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| "missing AWS SigV4 Authorization header".to_string())?;
-            let expected = format!("Credential={placeholder_access_key}/");
-            if val.contains(&expected) {
+            let after_cred = val
+                .split_once("Credential=")
+                .map(|(_, rest)| rest)
+                .ok_or_else(|| "missing SigV4 Credential= field".to_string())?;
+            let provided_key = after_cred
+                .split('/')
+                .next()
+                .ok_or_else(|| "malformed SigV4 Credential= field".to_string())?;
+            if ct_eq(provided_key.as_bytes(), placeholder_access_key.as_bytes()) {
                 Ok(())
             } else {
                 Err("invalid AWS placeholder credential".into())

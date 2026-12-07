@@ -88,6 +88,10 @@ impl DeviceStore {
         FileLock::acquire_exclusive(&self.device_dir.join("LOCK"))
     }
 
+    fn read_lock(&self) -> Result<FileLock> {
+        FileLock::acquire_shared(&self.device_dir.join("LOCK"))
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.list_state_files().ok().is_some_and(|v| !v.is_empty())
     }
@@ -99,6 +103,9 @@ impl DeviceStore {
         argon2: Argon2Config,
     ) -> Result<(LockedSecret<32>, DeviceIdentity, DeviceStatePayload)> {
         let _guard = self.lock()?;
+        if !self.list_state_files()?.is_empty() {
+            return Err(StoreError::Codec("device store already initialized".into()));
+        }
         let device_root = LockedSecret::<32>::random();
         let identity = DeviceIdentity::generate();
         let payload = DeviceStatePayload {
@@ -123,6 +130,7 @@ impl DeviceStore {
         &self,
         passphrase: &[u8],
     ) -> Result<(LockedSecret<32>, DeviceIdentity, DeviceStatePayload, u64, PassphraseSealed)> {
+        let _guard = self.read_lock()?;
         let mut files = self.list_state_files()?;
         if files.is_empty() {
             return Err(StoreError::NotInitialized);
@@ -194,12 +202,33 @@ impl DeviceStore {
         payload: &DeviceStatePayload,
     ) -> Result<u64> {
         let _guard = self.lock()?;
+        // Verify no newer committed valid generation exists (CAS check prevents lost updates!).
+        let existing = self.list_state_files()?;
+        for (g, p) in &existing {
+            if *g > prev_gen {
+                if let Ok(raw) = std::fs::read(p) {
+                    if let Ok(file) = ciborium::from_reader::<SealedDeviceFile, _>(raw.as_slice()) {
+                        if file.generation == *g {
+                            let state_key =
+                                derive_key_parts("nyx/v2/device-state-key", &[device_root.as_bytes()]);
+                            if open(&state_key, &state_aad(file.generation), &file.sealed_payload)
+                                .is_ok()
+                            {
+                                return Err(StoreError::Codec(format!(
+                                    "stale state generation {prev_gen} (on-disk generation {g} is newer)"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let next_gen = prev_gen
             .checked_add(1)
             .ok_or_else(|| StoreError::Codec("state generation overflow".into()))?;
         self.write_new_generation(next_gen, passphrase_slot, device_root, payload)?;
         for (g, p) in self.list_state_files()? {
-            if g < next_gen {
+            if g != next_gen {
                 let _ = std::fs::remove_file(p);
             }
         }
@@ -214,8 +243,8 @@ impl DeviceStore {
         device_root: &LockedSecret<32>,
         payload: &DeviceStatePayload,
     ) -> Result<()> {
-        let mut pt = Vec::new();
-        ciborium::into_writer(payload, &mut pt).map_err(|e| StoreError::Codec(e.to_string()))?;
+        let mut pt = zeroize::Zeroizing::new(Vec::new());
+        ciborium::into_writer(payload, &mut *pt).map_err(|e| StoreError::Codec(e.to_string()))?;
         let state_key = derive_key_parts("nyx/v2/device-state-key", &[device_root.as_bytes()]);
         let aad = state_aad(generation);
         let sealed_payload = seal(&state_key, &aad, &pt)?;
@@ -231,10 +260,21 @@ impl DeviceStore {
             .map_err(|e| StoreError::Codec(e.to_string()))?;
 
         let path = self.device_dir.join(format!("state-{generation}.sealed"));
-        let mut f = OpenOptions::new().create_new(true).write(true).open(&path)?;
+        let tmp = self.device_dir.join(format!("state-{generation}.sealed.tmp"));
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(&encoded)?;
         f.sync_all()?;
-        restrict_file_mode(&path)?;
+        drop(f);
+        restrict_file_mode(&tmp)?;
+        std::fs::rename(&tmp, &path)?;
         fsync_dir(&self.device_dir)?;
         Ok(())
     }

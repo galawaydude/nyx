@@ -14,11 +14,12 @@ use nyx_core::membership::MembershipState;
 use nyx_crypto::keys::KeyId;
 use nyx_store::vault_store::VaultStore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_WIRE_MSG: usize = 16 * 1024 * 1024;
 const CHUNK_TARGET_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SESSION_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SyncMsg {
@@ -96,9 +97,18 @@ async fn send_chunked_members<W: AsyncWrite + Unpin>(
 
 async fn recv_chunked_members<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<SignedFrame>> {
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     loop {
         match read_msg(r).await? {
-            SyncMsg::MemberChunk { frames } => out.extend(frames),
+            SyncMsg::MemberChunk { frames } => {
+                for f in frames {
+                    total_bytes = total_bytes.saturating_add(f.raw_payload.len() + f.signature.len());
+                    if total_bytes > MAX_SESSION_BYTES {
+                        return Err(SyncError::Rejected("member sync exceeds session byte cap".into()));
+                    }
+                    out.push(f);
+                }
+            }
             SyncMsg::MemberEnd => return Ok(out),
             SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
             _ => return Err(SyncError::Rejected("unexpected message during member sync".into())),
@@ -129,9 +139,18 @@ async fn send_chunked_data<W: AsyncWrite + Unpin>(
 
 async fn recv_chunked_data<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<SignedFrame>> {
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     loop {
         match read_msg(r).await? {
-            SyncMsg::DataChunk { frames } => out.extend(frames),
+            SyncMsg::DataChunk { frames } => {
+                for f in frames {
+                    total_bytes = total_bytes.saturating_add(f.raw_payload.len() + f.signature.len());
+                    if total_bytes > MAX_SESSION_BYTES {
+                        return Err(SyncError::Rejected("data sync exceeds session byte cap".into()));
+                    }
+                    out.push(f);
+                }
+            }
             SyncMsg::DataEnd => return Ok(out),
             SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
             _ => return Err(SyncError::Rejected("unexpected message during data sync".into())),
@@ -141,10 +160,12 @@ async fn recv_chunked_data<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<Signed
 
 /// Run one bidirectional sync session over `stream`.
 /// `authenticated_peer_net_id` MUST come from the authenticated transport layer (never self-declared).
+/// `pinned_recovery_rotations` is consulted and updated with any newly accepted conflict-free rotation.
 pub async fn run_sync_session<S>(
     stream: &mut S,
     authenticated_peer_net_id: KeyId,
     store: &VaultStore,
+    pinned_recovery_rotations: &mut BTreeMap<KeyId, FrameHash>,
     is_initiator: bool,
 ) -> Result<SyncStats>
 where
@@ -153,11 +174,16 @@ where
     let mut stats = SyncStats::default();
     let vid = store.vault_id();
     let local_members = store.read_member_frames()?;
-    let local_membership = MembershipState::resolve_for_vault(Some(vid), &local_members)?;
+    let local_membership =
+        MembershipState::resolve_with_pins(Some(vid), &local_members, pinned_recovery_rotations)?;
+    for (old_rec, rot_h) in &local_membership.accepted_recovery_rotations {
+        if !local_membership.fraud_proofs.iter().any(|fp| fp.author == *old_rec) {
+            pinned_recovery_rotations.entry(*old_rec).or_insert(*rot_h);
+        }
+    }
     let peer_already_active = local_membership.is_active_net_peer(authenticated_peer_net_id);
 
     // C4: If peer is NOT an active member locally, refuse immediately without leaking vault metadata!
-    // (A brand-new device joins via SPAKE2 pairing first, or an existing peer pushes its Add first.)
     if !peer_already_active {
         let _ = write_msg(
             stream,
@@ -175,34 +201,52 @@ where
         known_member_hashes: local_member_set.iter().copied().collect(),
     };
 
-    let peer_hello = if is_initiator {
+    // Responder validates peer Hello (vault_id == vid) BEFORE leaking local Hello!
+    let peer_member_set = if is_initiator {
         write_msg(stream, &hello).await?;
-        read_msg(stream).await?
-    } else {
-        let m = read_msg(stream).await?;
-        write_msg(stream, &hello).await?;
-        m
-    };
-
-    let peer_member_set = match peer_hello {
-        SyncMsg::Hello {
-            vault_id,
-            known_member_hashes,
-        } => {
-            if vault_id != vid {
-                let _ = write_msg(
-                    stream,
-                    &SyncMsg::Reject {
-                        reason: "vault mismatch".into(),
-                    },
-                )
-                .await;
-                return Err(SyncError::Rejected("vault mismatch".into()));
+        match read_msg(stream).await? {
+            SyncMsg::Hello {
+                vault_id,
+                known_member_hashes,
+            } => {
+                if vault_id != vid {
+                    let _ = write_msg(
+                        stream,
+                        &SyncMsg::Reject {
+                            reason: "vault mismatch".into(),
+                        },
+                    )
+                    .await;
+                    return Err(SyncError::Rejected("vault mismatch".into()));
+                }
+                known_member_hashes.into_iter().collect::<BTreeSet<_>>()
             }
-            known_member_hashes.into_iter().collect::<BTreeSet<_>>()
+            SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
+            _ => return Err(SyncError::Rejected("expected Hello".into())),
         }
-        SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
-        _ => return Err(SyncError::Rejected("expected Hello".into())),
+    } else {
+        let set = match read_msg(stream).await? {
+            SyncMsg::Hello {
+                vault_id,
+                known_member_hashes,
+            } => {
+                if vault_id != vid {
+                    let _ = write_msg(
+                        stream,
+                        &SyncMsg::Reject {
+                            reason: "vault mismatch".into(),
+                        },
+                    )
+                    .await;
+                    return Err(SyncError::Rejected("vault mismatch".into()));
+                }
+                known_member_hashes.into_iter().collect::<BTreeSet<_>>()
+            }
+            SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
+            _ => return Err(SyncError::Rejected("expected Hello".into())),
+        };
+        write_msg(stream, &hello).await?;
+        set
     };
 
     let members_to_send: Vec<SignedFrame> = local_members
@@ -210,15 +254,14 @@ where
         .filter(|f| !peer_member_set.contains(&f.hash()))
         .cloned()
         .collect();
-    stats.members_sent = members_to_send.len();
 
     let incoming_members = if is_initiator {
+        stats.members_sent = members_to_send.len();
         send_chunked_members(stream, &members_to_send).await?;
         recv_chunked_members(stream).await?
     } else {
-        let m = recv_chunked_members(stream).await?;
-        send_chunked_members(stream, &members_to_send).await?;
-        m
+        // Responder receives, validates, merges, and checks post-merge membership BEFORE sending!
+        recv_chunked_members(stream).await?
     };
 
     // C4: Buffer and validate ALL incoming member frames IN MEMORY before persisting a single byte!
@@ -239,10 +282,16 @@ where
         }
     }
 
-    // Recompute merged membership in memory first!
+    // Recompute merged membership in memory first with device-local recovery pins!
     let mut candidate_all = local_members;
     candidate_all.extend(validated_incoming.iter().cloned());
-    let merged_membership = MembershipState::resolve_for_vault(Some(vid), &candidate_all)?;
+    let merged_membership =
+        MembershipState::resolve_with_pins(Some(vid), &candidate_all, pinned_recovery_rotations)?;
+    for (old_rec, rot_h) in &merged_membership.accepted_recovery_rotations {
+        if !merged_membership.fraud_proofs.iter().any(|fp| fp.author == *old_rec) {
+            pinned_recovery_rotations.entry(*old_rec).or_insert(*rot_h);
+        }
+    }
 
     // Persist validated member frames (including any Remove that legitimately revoked the peer).
     for f in &validated_incoming {
@@ -253,7 +302,7 @@ where
         }
     }
 
-    // Enforce post-merge membership gate BEFORE exchanging ANY data frames!
+    // Enforce post-merge membership gate BEFORE responder sends member frames OR either side sends data!
     if !merged_membership.is_active_net_peer(authenticated_peer_net_id) {
         let _ = write_msg(
             stream,
@@ -265,54 +314,74 @@ where
         return Err(SyncError::Rejected("peer revoked in merged membership".into()));
     }
 
-    // Phase 2: Exchange data frames in bounded chunks.
-    let local_data = store.read_data_frames()?;
-    let mut local_data_set: BTreeSet<FrameHash> = local_data.iter().map(SignedFrame::hash).collect();
+    if !is_initiator {
+        stats.members_sent = members_to_send.len();
+        send_chunked_members(stream, &members_to_send).await?;
+    }
 
-    let have_msg = SyncMsg::DataHave {
-        known_data_hashes: local_data_set.iter().copied().collect(),
-    };
-    let peer_have = if is_initiator {
-        write_msg(stream, &have_msg).await?;
-        read_msg(stream).await?
-    } else {
-        let m = read_msg(stream).await?;
-        write_msg(stream, &have_msg).await?;
-        m
-    };
+    // H1/C4: Never stream encrypted vault data frames to BrokerOnly peers!
+    let peer_can_read_data = merged_membership
+        .active_members
+        .values()
+        .any(|r| r.bundle.net_key == authenticated_peer_net_id && r.role.can_read_raw_secrets());
 
-    let peer_data_set: BTreeSet<FrameHash> = match peer_have {
-        SyncMsg::DataHave { known_data_hashes } => known_data_hashes.into_iter().collect(),
-        SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
-        _ => return Err(SyncError::Rejected("expected DataHave".into())),
-    };
+    if peer_can_read_data {
+        // Phase 2: Exchange data frames in bounded chunks.
+        let local_data = store.read_data_frames()?;
+        let mut local_data_set: BTreeSet<FrameHash> = local_data.iter().map(SignedFrame::hash).collect();
 
-    let data_to_send: Vec<SignedFrame> = local_data
-        .iter()
-        .filter(|f| !peer_data_set.contains(&f.hash()))
-        .cloned()
-        .collect();
-    stats.data_sent = data_to_send.len();
-
-    let incoming_data = if is_initiator {
-        send_chunked_data(stream, &data_to_send).await?;
-        recv_chunked_data(stream).await?
-    } else {
-        let d = recv_chunked_data(stream).await?;
-        send_chunked_data(stream, &data_to_send).await?;
-        d
-    };
-
-    for f in incoming_data {
-        let Ok((h, payload)) = f.verify_and_decode() else {
-            continue;
+        let have_msg = SyncMsg::DataHave {
+            known_data_hashes: local_data_set.iter().copied().collect(),
         };
-        if payload.vault_id != vid {
-            continue;
-        }
-        if local_data_set.insert(h) {
-            store.append_data_frame(&f)?;
-            stats.data_received += 1;
+        let peer_have = if is_initiator {
+            write_msg(stream, &have_msg).await?;
+            read_msg(stream).await?
+        } else {
+            let m = read_msg(stream).await?;
+            write_msg(stream, &have_msg).await?;
+            m
+        };
+
+        let peer_data_set: BTreeSet<FrameHash> = match peer_have {
+            SyncMsg::DataHave { known_data_hashes } => known_data_hashes.into_iter().collect(),
+            SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
+            _ => return Err(SyncError::Rejected("expected DataHave".into())),
+        };
+
+        let data_to_send: Vec<SignedFrame> = local_data
+            .iter()
+            .filter(|f| !peer_data_set.contains(&f.hash()))
+            .cloned()
+            .collect();
+        stats.data_sent = data_to_send.len();
+
+        let incoming_data = if is_initiator {
+            send_chunked_data(stream, &data_to_send).await?;
+            recv_chunked_data(stream).await?
+        } else {
+            let d = recv_chunked_data(stream).await?;
+            send_chunked_data(stream, &data_to_send).await?;
+            d
+        };
+
+        for f in incoming_data {
+            let Ok((h, payload)) = f.verify_and_decode() else {
+                continue;
+            };
+            if payload.vault_id != vid || !matches!(payload.body, nyx_core::frame::FrameBody::Data(_)) {
+                continue;
+            }
+            let known_author = merged_membership.active_members.contains_key(&payload.author)
+                || merged_membership.removed_members.contains(&payload.author)
+                || merged_membership.recovery_root.sign_key == payload.author
+                || merged_membership.retired_recovery_keys.contains(&payload.author);
+            if !known_author {
+                continue;
+            }
+            if local_data_set.insert(h) {
+                store.append_data_frame(&f)?;
+                stats.data_received += 1;
+            }
         }
     }
 

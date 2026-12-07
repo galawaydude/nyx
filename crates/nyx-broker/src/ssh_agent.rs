@@ -5,6 +5,7 @@
 //! Child processes and AI agents can authenticate to Git/SSH servers using vault keys
 //! without private key material ever leaving memory or touching disk.
 
+use crate::proc_guard::{ProcId, is_descendant_checked};
 use crate::Result;
 use ed25519_dalek::{Signer, SigningKey};
 use std::path::{Path, PathBuf};
@@ -59,13 +60,23 @@ impl Drop for RunningSshAgent {
     }
 }
 
-/// Bind a `0600` Unix socket speaking OpenSSH agent protocol for `keys`.
+/// Bind a `0600` Unix socket inside a private `0700` parent directory speaking OpenSSH agent
+/// protocol for `keys`, enforcing `SO_PEERCRED` UID + optional process-tree ancestry.
 pub async fn start_ssh_agent(
     socket_path: impl AsRef<Path>,
     keys: Vec<BrokeredSshKey>,
+    allowed_root: Option<ProcId>,
     audit: Option<SshSignAudit>,
 ) -> Result<RunningSshAgent> {
     let path = socket_path.as_ref().to_path_buf();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
     if path.exists() {
         let _ = std::fs::remove_file(&path);
     }
@@ -85,11 +96,33 @@ pub async fn start_ssh_agent(
                 _ = &mut rx => break,
                 res = listener.accept() => {
                     let Ok((mut stream, _)) = res else { continue };
-                    let peer_pid = stream.peer_cred().ok().and_then(|c| c.pid()).map(|p| p as u32);
+                    let Ok(cred) = stream.peer_cred() else { continue };
+                    #[cfg(unix)]
+                    {
+                        let my_uid = std::fs::metadata("/proc/self")
+                            .map(|m| {
+                                use std::os::unix::fs::MetadataExt;
+                                m.uid()
+                            })
+                            .ok();
+                        if let Some(uid) = my_uid {
+                            if cred.uid() != uid {
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(peer_pid) = cred.pid().map(|p| p as u32) else {
+                        continue;
+                    };
+                    if let Some(root) = allowed_root {
+                        if is_descendant_checked(peer_pid, root) != Some(true) {
+                            continue;
+                        }
+                    }
                     let keys = keys.clone();
                     let audit = audit.clone();
                     tokio::spawn(async move {
-                        let _ = serve_ssh_client(&mut stream, &keys, peer_pid, audit.as_ref()).await;
+                        let _ = serve_ssh_client(&mut stream, &keys, Some(peer_pid), audit.as_ref()).await;
                     });
                 }
             }

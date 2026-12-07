@@ -7,12 +7,14 @@
 
 use crate::{Result, SyncError};
 use nyx_core::frame::{
-    FrameBody, MemberOp, MemberRole, SignedFrame, VaultId, sign_join_consent, wrap_aad,
+    FrameBody, MemberOp, MemberRole, SignedFrame, VaultId, sign_join_consent, verify_join_consent,
+    wrap_aad,
 };
 use nyx_core::membership::MembershipState;
 use nyx_crypto::aead::{open, seal};
 use nyx_crypto::kem::hybrid_seal;
-use nyx_crypto::keys::{DeviceIdentity, MemberPublicBundle};
+use nyx_crypto::keys::{DeviceIdentity, KeyId, MemberPublicBundle};
+use std::collections::BTreeMap;
 use nyx_crypto::spake2::{Spake2Role, Spake2State, normalize_pairing_code};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -120,6 +122,7 @@ impl PairingOffer {
         stream: &mut S,
         joiner: &DeviceIdentity,
         device_name: String,
+        pinned_recovery_rotations: &mut BTreeMap<KeyId, nyx_core::frame::FrameHash>,
         channel_binding: &[u8],
     ) -> Result<WelcomeBundle> {
         if !self.is_valid() {
@@ -181,14 +184,19 @@ impl PairingOffer {
 
         // Step 4+ (approver -> joiner): Chunked Welcome stream
         let mut step = 4u32;
-        let mut vault_id = ch.vault_id;
-        let mut vault_name = ch.vault_name;
-        let mut admitted_role = ch.role;
+        let vault_id = ch.vault_id;
+        let vault_name = ch.vault_name;
+        let admitted_role = ch.role;
         let mut member_frames = Vec::new();
         let mut data_frames = Vec::new();
+        let mut total_bytes = 0usize;
 
         loop {
             let sealed_chunk: Vec<u8> = recv_cbor(stream).await?;
+            total_bytes = total_bytes.saturating_add(sealed_chunk.len());
+            if total_bytes > 128 * 1024 * 1024 {
+                return Err(SyncError::Rejected("welcome bundle exceeds session byte cap".into()));
+            }
             let chunk_pt = open(
                 &session.shared_key,
                 &pairing_aad("approver", step),
@@ -203,9 +211,11 @@ impl PairingOffer {
                     vault_name: vn,
                     role,
                 } => {
-                    vault_id = vid;
-                    vault_name = vn;
-                    admitted_role = role;
+                    if vid != vault_id || vn != vault_name || role != admitted_role {
+                        return Err(SyncError::Rejected(
+                            "welcome Meta does not match signed ConsentChallenge".into(),
+                        ));
+                    }
                 }
                 WelcomeChunk::Members(m) => member_frames.extend(m),
                 WelcomeChunk::Data(d) => data_frames.extend(d),
@@ -213,11 +223,16 @@ impl PairingOffer {
             }
         }
 
-        // Verify pinned genesis, admission, and epoch key wrap in memory before returning!
-        let membership = MembershipState::resolve_for_vault(Some(vault_id), &member_frames)?;
-        if !membership.is_active_member(joiner.sign_id()) {
+        // Verify pinned genesis, admission, exact consented role, epoch key wrap, AND data frames
+        // BEFORE updating `pinned_recovery_rotations`!
+        let membership = MembershipState::resolve_with_pins(
+            Some(vault_id),
+            &member_frames,
+            pinned_recovery_rotations,
+        )?;
+        if membership.role_of(joiner.sign_id()) != Some(admitted_role) {
             return Err(SyncError::Rejected(
-                "welcome bundle does not admit this device".into(),
+                "welcome bundle does not admit this device with the consented role".into(),
             ));
         }
         if admitted_role.can_read_raw_secrets() {
@@ -230,8 +245,13 @@ impl PairingOffer {
         }
         for df in &data_frames {
             let (_, p) = df.verify_and_decode()?;
-            if p.vault_id != vault_id {
-                return Err(SyncError::Rejected("data frame vault mismatch".into()));
+            if p.vault_id != vault_id || !matches!(p.body, FrameBody::Data(_)) {
+                return Err(SyncError::Rejected("data frame vault/body mismatch".into()));
+            }
+        }
+        for (old_rec, rot_h) in &membership.accepted_recovery_rotations {
+            if !membership.fraud_proofs.iter().any(|fp| fp.author == *old_rec) {
+                pinned_recovery_rotations.entry(*old_rec).or_insert(*rot_h);
             }
         }
 
@@ -255,6 +275,7 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     raw_code: &str,
     approver: &DeviceIdentity,
     store: &nyx_store::vault_store::VaultStore,
+    pinned_recovery_rotations: &mut BTreeMap<KeyId, nyx_core::frame::FrameHash>,
     role: MemberRole,
     channel_binding: &[u8],
 ) -> Result<(MemberPublicBundle, String)> {
@@ -288,7 +309,29 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
 
     let vid = store.vault_id();
     let member_frames = store.read_member_frames()?;
-    let membership = MembershipState::resolve_for_vault(Some(vid), &member_frames)?;
+    let membership = MembershipState::resolve_with_pins(
+        Some(vid),
+        &member_frames,
+        pinned_recovery_rotations,
+    )?;
+    for (old_rec, rot_h) in &membership.accepted_recovery_rotations {
+        if !membership.fraud_proofs.iter().any(|fp| fp.author == *old_rec) {
+            pinned_recovery_rotations.entry(*old_rec).or_insert(*rot_h);
+        }
+    }
+    if !membership
+        .role_of(approver.sign_id())
+        .is_some_and(|r| r.can_manage_members())
+    {
+        return Err(SyncError::Rejected(
+            "approver does not have permission to add members".into(),
+        ));
+    }
+    if membership.removed_members.contains(&req.member.sign_key) {
+        return Err(SyncError::Rejected(
+            "cannot pair a previously removed device".into(),
+        ));
+    }
     let my_keys = membership.derive_epoch_keys(approver.kem_secret());
     let cur_ep_id = membership.current_epoch_id;
     let cur_key = my_keys
@@ -314,6 +357,8 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     let rep_pt = open(&session.shared_key, &pairing_aad("joiner", 3), &sealed_rep)?;
     let rep: ConsentReply =
         ciborium::from_reader(rep_pt.as_slice()).map_err(|e| SyncError::Codec(e.to_string()))?;
+    verify_join_consent(&req.member, membership.vault_id, role, &rep.join_consent)
+        .map_err(|e| SyncError::Rejected(format!("invalid join consent: {e}")))?;
 
     if !membership.is_active_member(req.member.sign_key) {
         // H1: Never wrap epoch key to BrokerOnly devices!
@@ -343,7 +388,12 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     let updated_members = store.read_member_frames()?;
-    let data_frames = store.read_data_frames()?;
+    // H1/C4: Never stream encrypted vault data frames to BrokerOnly joiners!
+    let data_frames = if role.can_read_raw_secrets() {
+        store.read_data_frames()?
+    } else {
+        Vec::new()
+    };
 
     // Step 4+: Stream Welcome in bounded chunks (H11)
     let mut step = 4u32;

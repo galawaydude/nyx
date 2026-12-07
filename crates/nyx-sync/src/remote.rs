@@ -88,6 +88,29 @@ impl DirObjectStore {
         }
         Ok(self.base.join(key))
     }
+
+    fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let parent = path.parent().ok_or_else(|| SyncError::Rejected("invalid key path".into()))?;
+        std::fs::create_dir_all(parent)?;
+        let mut nonce = [0u8; 8];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+        let tmp = parent.join(format!(".tmp-{}.nyxtmp", hex::encode(nonce)));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        let _ = nyx_store::fsync_dir(parent);
+        Ok(())
+    }
 }
 
 impl BlindObjectStore for DirObjectStore {
@@ -96,20 +119,13 @@ impl BlindObjectStore for DirObjectStore {
         if p.exists() {
             return Ok(false);
         }
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&p, data)?;
+        Self::write_atomic(&p, data)?;
         Ok(true)
     }
 
     fn put_overwrite(&mut self, key: &str, data: &[u8]) -> Result<()> {
         let p = self.resolve_key(key)?;
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&p, data)?;
-        Ok(())
+        Self::write_atomic(&p, data)
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -202,11 +218,12 @@ pub struct RemoteSyncReport {
 }
 
 /// Synchronize a `VaultStore` with a blind remote object store, checking both local anchors AND
-/// signed peer `DeviceHead` statements for rollback or withholding of unseen frames (H9).
+/// signed peer `DeviceHead` statements, using and updating `pinned_recovery_rotations`.
 pub fn sync_with_remote<R: BlindObjectStore>(
     store: &VaultStore,
     remote: &mut R,
     anchor: &mut RemoteAnchor,
+    pinned_recovery_rotations: &mut BTreeMap<KeyId, FrameHash>,
     identity: Option<&DeviceIdentity>,
 ) -> Result<RemoteSyncReport> {
     let vid: VaultId = store.vault_id();
@@ -231,10 +248,12 @@ pub fn sync_with_remote<R: BlindObjectStore>(
         }
     }
 
-    // 2. Pull & push member frames addressed by exact wire-byte BLAKE3 hash.
+    // 2. Pull member frames into memory first, enforce canonical wire bytes & fail-closed membership
+    //    resolution BEFORE persisting or updating recovery pins!
     let local_m = store.read_member_frames()?;
     let mut local_m_hashes: BTreeSet<FrameHash> = local_m.iter().map(SignedFrame::hash).collect();
     let mut known_m_wire: BTreeSet<FrameHash> = anchor.member_hashes.iter().copied().collect();
+    let mut incoming_m: Vec<(FrameHash, FrameHash, SignedFrame)> = Vec::new();
 
     for key in &remote_m_keys {
         let Some(expected_wire_hash) = parse_key_hash(key, &m_prefix) else {
@@ -254,6 +273,11 @@ pub fn sync_with_remote<R: BlindObjectStore>(
             report.quarantined_objects += 1;
             continue;
         };
+        // Reject non-canonical / trailing-byte wire aliases!
+        if f.to_bytes().ok().as_deref() != Some(raw.as_slice()) {
+            report.quarantined_objects += 1;
+            continue;
+        }
         let Ok((fh, payload)) = f.verify_and_decode() else {
             report.quarantined_objects += 1;
             continue;
@@ -267,11 +291,41 @@ pub fn sync_with_remote<R: BlindObjectStore>(
             report.quarantined_objects += 1;
             continue;
         }
+        if !local_m_hashes.contains(&fh) {
+            incoming_m.push((fh, expected_wire_hash, f));
+        }
+    }
+
+    // Resolve merged membership in memory FIRST (fail closed — never swallow errors!).
+    let mut candidate_m = local_m.clone();
+    candidate_m.extend(incoming_m.iter().map(|(_, _, f)| f.clone()));
+    let membership =
+        MembershipState::resolve_with_pins(Some(vid), &candidate_m, pinned_recovery_rotations)?;
+    for (old_rec, rot_h) in &membership.accepted_recovery_rotations {
+        if !membership.fraud_proofs.iter().any(|fp| fp.author == *old_rec) {
+            pinned_recovery_rotations.entry(*old_rec).or_insert(*rot_h);
+        }
+    }
+
+    // Persist only validated member frames that are part of the resolved vault membership DAG
+    // (or signed by a known member/recovery key so stranger junk cannot bloat logs or anchors!).
+    for (fh, wire_h, f) in incoming_m {
+        let is_known_member_frame = membership.frame_snapshots.contains_key(&fh)
+            || f.decode_payload().is_ok_and(|p| {
+                membership.active_members.contains_key(&p.author)
+                    || membership.removed_members.contains(&p.author)
+                    || membership.recovery_root.sign_key == p.author
+                    || membership.retired_recovery_keys.contains(&p.author)
+            });
+        if !is_known_member_frame {
+            report.quarantined_objects += 1;
+            continue;
+        }
         if local_m_hashes.insert(fh) {
             store.append_member_frame(&f)?;
             report.pulled_members += 1;
+            known_m_wire.insert(wire_h);
         }
-        known_m_wire.insert(expected_wire_hash);
     }
 
     for f in &local_m {
@@ -284,7 +338,7 @@ pub fn sync_with_remote<R: BlindObjectStore>(
         known_m_wire.insert(wire_hash);
     }
 
-    // 3. Pull & push encrypted data frames addressed by exact wire-byte BLAKE3 hash.
+    // 3. Pull & push encrypted data frames addressed by exact canonical wire-byte BLAKE3 hash.
     let local_d = store.read_data_frames()?;
     let mut local_d_hashes: BTreeSet<FrameHash> = local_d.iter().map(SignedFrame::hash).collect();
     let mut known_d_wire: BTreeSet<FrameHash> = anchor.data_hashes.iter().copied().collect();
@@ -307,6 +361,10 @@ pub fn sync_with_remote<R: BlindObjectStore>(
             report.quarantined_objects += 1;
             continue;
         };
+        if f.to_bytes().ok().as_deref() != Some(raw.as_slice()) {
+            report.quarantined_objects += 1;
+            continue;
+        }
         let Ok((fh, payload)) = f.verify_and_decode() else {
             report.quarantined_objects += 1;
             continue;
@@ -315,11 +373,19 @@ pub fn sync_with_remote<R: BlindObjectStore>(
             report.quarantined_objects += 1;
             continue;
         }
+        let known_author = membership.active_members.contains_key(&payload.author)
+            || membership.removed_members.contains(&payload.author)
+            || membership.recovery_root.sign_key == payload.author
+            || membership.retired_recovery_keys.contains(&payload.author);
+        if !known_author {
+            report.quarantined_objects += 1;
+            continue;
+        }
         if local_d_hashes.insert(fh) {
             store.append_data_frame(&f)?;
             report.pulled_data += 1;
+            known_d_wire.insert(expected_wire_hash);
         }
-        known_d_wire.insert(expected_wire_hash);
     }
 
     for f in &local_d {
@@ -333,74 +399,78 @@ pub fn sync_with_remote<R: BlindObjectStore>(
     }
 
     // 4. H9: Verify all active members' signed DeviceHead statements on remote!
-    //    - Deleting any previously anchored active peer's head file triggers RemoteRollbackDetected!
-    //    - Missing hashes declared by a peer are recorded in `missing_peer_refs` without letting a
-    //      single rogue member DoS sync for all other devices!
-    let all_members = store.read_member_frames()?;
-    if let Ok(membership) = MembershipState::resolve_for_vault(Some(vid), &all_members) {
-        let remote_heads: BTreeSet<String> = remote.list(&h_prefix)?.into_iter().collect();
+    //    - Require exact filename-author match AND valid signature (`seen_valid_heads`), so deleting,
+    //      corrupting, or substituting any anchored active peer's `.head` triggers RemoteRollbackDetected!
+    //    - Stage `device_max_seq` updates and commit only after all checks pass.
+    let remote_heads: BTreeSet<String> = remote.list(&h_prefix)?.into_iter().collect();
+    let mut seen_valid_heads: BTreeSet<KeyId> = BTreeSet::new();
+    let mut staged_device_max_seq = anchor.device_max_seq.clone();
 
-        // Detect deletion of any anchored active device's head file!
-        for &anchored_peer in anchor.device_max_seq.keys() {
-            if membership.is_active_member(anchored_peer) {
-                let expected = format!("{h_prefix}{}.head", anchored_peer.to_hex());
-                if !remote_heads.contains(&expected) {
-                    return Err(SyncError::RemoteRollbackDetected(format!(
-                        "remote deleted device head {expected}"
-                    )));
-                }
+    for hkey in &remote_heads {
+        let Some(raw) = remote.get(hkey)? else {
+            continue;
+        };
+        let Ok(signed_head) = ciborium::from_reader::<SignedDeviceHead, _>(raw.as_slice()) else {
+            report.quarantined_objects += 1;
+            continue;
+        };
+        let Ok(hp) = signed_head.verify_and_decode() else {
+            report.quarantined_objects += 1;
+            continue;
+        };
+        let expected_hkey = format!("{h_prefix}{}.head", hp.author.to_hex());
+        if hkey != &expected_hkey {
+            report.quarantined_objects += 1;
+            continue;
+        }
+        if hp.vault_id != vid || !membership.is_active_member(hp.author) {
+            continue;
+        }
+        seen_valid_heads.insert(hp.author);
+        if let Some(&prev_seq) = anchor.device_max_seq.get(&hp.author) {
+            if hp.head_seq < prev_seq {
+                return Err(SyncError::RemoteRollbackDetected(format!(
+                    "device head rollback for {}",
+                    hp.author.short_hex()
+                )));
             }
         }
-
-        for hkey in &remote_heads {
-            let Some(raw) = remote.get(hkey)? else {
-                continue;
-            };
-            let Ok(signed_head) = ciborium::from_reader::<SignedDeviceHead, _>(raw.as_slice()) else {
-                report.quarantined_objects += 1;
-                continue;
-            };
-            let Ok(hp) = signed_head.verify_and_decode() else {
-                report.quarantined_objects += 1;
-                continue;
-            };
-            if hp.vault_id != vid || !membership.is_active_member(hp.author) {
-                continue;
-            }
-            if let Some(&prev_seq) = anchor.device_max_seq.get(&hp.author) {
-                if hp.head_seq < prev_seq {
+        let is_self = identity.is_some_and(|d| d.sign_id() == hp.author);
+        for mh in &hp.member_wire_hashes {
+            if !known_m_wire.contains(mh) {
+                if is_self {
                     return Err(SyncError::RemoteRollbackDetected(format!(
-                        "device head rollback for {}",
-                        hp.author.short_hex()
+                        "remote withheld own member frame {}",
+                        mh.short_hex()
                     )));
                 }
+                report.missing_peer_refs.push((hp.author, *mh));
             }
-            let is_self = identity.is_some_and(|d| d.sign_id() == hp.author);
-            for mh in &hp.member_wire_hashes {
-                if !known_m_wire.contains(mh) {
-                    if is_self {
-                        return Err(SyncError::RemoteRollbackDetected(format!(
-                            "remote withheld own member frame {}",
-                            mh.short_hex()
-                        )));
-                    }
-                    report.missing_peer_refs.push((hp.author, *mh));
+        }
+        for dh in &hp.data_wire_hashes {
+            if !known_d_wire.contains(dh) {
+                if is_self {
+                    return Err(SyncError::RemoteRollbackDetected(format!(
+                        "remote withheld own data frame {}",
+                        dh.short_hex()
+                    )));
                 }
+                report.missing_peer_refs.push((hp.author, *dh));
             }
-            for dh in &hp.data_wire_hashes {
-                if !known_d_wire.contains(dh) {
-                    if is_self {
-                        return Err(SyncError::RemoteRollbackDetected(format!(
-                            "remote withheld own data frame {}",
-                            dh.short_hex()
-                        )));
-                    }
-                    report.missing_peer_refs.push((hp.author, *dh));
-                }
-            }
-            anchor.device_max_seq.insert(hp.author, hp.head_seq);
+        }
+        staged_device_max_seq.insert(hp.author, hp.head_seq);
+    }
+
+    // Detect deletion, corruption, OR cross-author substitution of any anchored active device's head!
+    for &anchored_peer in anchor.device_max_seq.keys() {
+        if membership.is_active_member(anchored_peer) && !seen_valid_heads.contains(&anchored_peer) {
+            return Err(SyncError::RemoteRollbackDetected(format!(
+                "remote deleted or corrupted device head for {}",
+                anchored_peer.short_hex()
+            )));
         }
     }
+    anchor.device_max_seq = staged_device_max_seq;
 
     // 5. Publish our own signed DeviceHead statement so other devices detect remote withholding of our writes!
     if let Some(dev) = identity {

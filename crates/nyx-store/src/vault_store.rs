@@ -61,6 +61,10 @@ impl VaultStore {
         FileLock::acquire_exclusive(&self.dir.join("LOCK"))
     }
 
+    fn read_lock(&self) -> Result<FileLock> {
+        FileLock::acquire_shared(&self.dir.join("LOCK"))
+    }
+
     pub fn append_member_frame(&self, frame: &SignedFrame) -> Result<FrameHash> {
         let _guard = self.write_lock()?;
         let h = frame.verify()?;
@@ -70,8 +74,9 @@ impl VaultStore {
         Ok(h)
     }
 
-    /// Lockless read-only scan of `members.log` (never truncates).
+    /// Shared-locked read-only scan of `members.log` (never truncates).
     pub fn read_member_frames(&self) -> Result<Vec<SignedFrame>> {
+        let _guard = self.read_lock()?;
         let recs = self.members_log.read_all_readonly()?;
         let mut out = Vec::with_capacity(recs.len());
         for r in recs {
@@ -85,7 +90,7 @@ impl VaultStore {
     pub fn append_data_frame(&self, frame: &SignedFrame) -> Result<FrameHash> {
         let _guard = self.write_lock()?;
         let h = frame.verify()?;
-        let generation = self.latest_pack_generation()?;
+        let generation = self.latest_verified_pack_generation()?;
         let wal = RecordLog::open_or_create(self.dir.join(format!("wal-{generation}.log")))?;
         let _ = wal.repair_and_read_all()?;
         let bytes = frame.to_bytes()?;
@@ -93,8 +98,14 @@ impl VaultStore {
         Ok(h)
     }
 
-    /// Lockless read-only scan across newest verified pack + all WALs >= pack generation.
+    /// Shared-locked read-only scan across newest verified pack + all WALs >= pack generation
+    /// (prevents `compact()` from deleting WALs mid-read and never creates files on read).
     pub fn read_data_frames(&self) -> Result<Vec<SignedFrame>> {
+        let _guard = self.read_lock()?;
+        self.read_data_frames_unlocked()
+    }
+
+    fn read_data_frames_unlocked(&self) -> Result<Vec<SignedFrame>> {
         let mut frames = Vec::new();
         let mut seen = BTreeSet::new();
         let mut base_gen = 0u64;
@@ -113,7 +124,7 @@ impl VaultStore {
             if wal_gen < base_gen {
                 continue;
             }
-            let log = RecordLog::open_or_create(wal_path)?;
+            let log = RecordLog::open_readonly(wal_path);
             for rec in log.read_all_readonly()? {
                 let f = SignedFrame::from_bytes(&rec)?;
                 let h = f.verify()?;
@@ -126,12 +137,12 @@ impl VaultStore {
         Ok(frames)
     }
 
-    /// Compact under exclusive vault lock: write & fsync `gen-<n+1>.pack` + dir fsync
-    /// BEFORE deleting superseded packs and WALs.
+    /// Compact under exclusive vault lock: atomically write & fsync `gen-<n+1>.pack.tmp` ->
+    /// `rename` -> dir fsync BEFORE deleting superseded packs and WALs.
     pub fn compact(&self) -> Result<(u64, [u8; 32])> {
         let _guard = self.write_lock()?;
-        let frames = self.read_data_frames()?;
-        let next_gen = self.latest_pack_generation()? + 1;
+        let frames = self.read_data_frames_unlocked()?;
+        let next_gen = self.latest_verified_pack_generation()? + 1;
 
         let mut raw_frames = Vec::with_capacity(frames.len());
         let mut hasher = blake3::Hasher::new();
@@ -159,13 +170,21 @@ impl VaultStore {
             .map_err(|e| StoreError::Codec(e.to_string()))?;
 
         let pack_path = self.dir.join(format!("gen-{next_gen}.pack"));
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&pack_path)?;
+        let tmp_path = self.dir.join(format!("gen-{next_gen}.pack.tmp"));
+        let _ = std::fs::remove_file(&tmp_path);
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
         f.write_all(&encoded)?;
         f.sync_all()?;
-        restrict_file_mode(&pack_path)?;
+        drop(f);
+        restrict_file_mode(&tmp_path)?;
+        std::fs::rename(&tmp_path, &pack_path)?;
         fsync_dir(&self.dir)?;
 
         let _ = RecordLog::open_or_create(self.dir.join(format!("wal-{next_gen}.log")))?;
@@ -186,7 +205,14 @@ impl VaultStore {
     }
 
     pub fn latest_pack_generation(&self) -> Result<u64> {
-        Ok(self.list_packs()?.last().map(|(g, _)| *g).unwrap_or(0))
+        self.latest_verified_pack_generation()
+    }
+
+    fn latest_verified_pack_generation(&self) -> Result<u64> {
+        Ok(self
+            .read_newest_verified_pack()?
+            .map(|(g, _)| g)
+            .unwrap_or(0))
     }
 
     /// Fail closed if the newest pack is unreadable/corrupt and no older verified pack exists.
