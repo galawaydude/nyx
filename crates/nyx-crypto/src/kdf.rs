@@ -55,6 +55,12 @@ impl Default for Argon2Config {
     }
 }
 
+pub const MIN_ARGON2_MEMORY_KIB: u32 = 4_096;
+pub const MAX_ARGON2_MEMORY_KIB: u32 = 1_048_576; // 1 GiB cap prevents OOM DoS
+pub const MIN_ARGON2_ITERATIONS: u32 = 1;
+pub const MAX_ARGON2_ITERATIONS: u32 = 32;
+pub const MAX_ARGON2_PARALLELISM: u32 = 16;
+
 impl Argon2Config {
     /// Fast parameters strictly for unit/simulation tests.
     pub fn fast_for_tests() -> Self {
@@ -65,7 +71,30 @@ impl Argon2Config {
         }
     }
 
+    pub fn validate(&self) -> Result<()> {
+        if !(MIN_ARGON2_MEMORY_KIB..=MAX_ARGON2_MEMORY_KIB).contains(&self.memory_kib) {
+            return Err(CryptoError::Kdf(format!(
+                "argon2 memory_kib {} outside safe bounds",
+                self.memory_kib
+            )));
+        }
+        if !(MIN_ARGON2_ITERATIONS..=MAX_ARGON2_ITERATIONS).contains(&self.iterations) {
+            return Err(CryptoError::Kdf(format!(
+                "argon2 iterations {} outside safe bounds",
+                self.iterations
+            )));
+        }
+        if !(1..=MAX_ARGON2_PARALLELISM).contains(&self.parallelism) {
+            return Err(CryptoError::Kdf(format!(
+                "argon2 parallelism {} outside safe bounds",
+                self.parallelism
+            )));
+        }
+        Ok(())
+    }
+
     pub fn derive(&self, passphrase: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        self.validate()?;
         let params = Params::new(self.memory_kib, self.iterations, self.parallelism, Some(32))
             .map_err(|e| CryptoError::Kdf(e.to_string()))?;
         let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -120,7 +149,7 @@ pub fn padme_len(raw_len: usize) -> usize {
         return n;
     }
     let e = (usize::BITS - 1 - n.leading_zeros()) as u32;
-    let s = (usize::BITS - e.leading_zeros()) as u32;
+    let s = u32::BITS - e.leading_zeros();
     let z = e.saturating_sub(s);
     let mask = (1usize << z) - 1;
     (n + mask) & !mask

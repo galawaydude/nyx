@@ -1,17 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! Per-vault append-only storage (`members.log`, immutable `gen-<n>.pack`, `wal-<n>.log`).
+//! Per-vault crash-safe append-only storage (`members.log`, `gen-<n>.pack`, `wal-<n>.log`).
 //!
-//! Enforces crash-safety invariants:
-//! - W1: Create-only, append-only, delete-only (no rename/overwrite of logs or packs).
-//! - W2: Fsync after every appended frame.
-//! - W3: Reopen from newest verified `gen-<n>.pack` + replay every WAL segment >= n.
-//! - W4: Truncate torn trailing record; fail closed on mid-log corruption.
-//! - W5: Compaction writes & fsyncs `gen-<n+1>.pack` before deleting old WAL/pack files.
-//! - W6: Lockless readers read verified packs + WALs without blocking writers.
+//! Hardened invariants (H8 + Medium):
+//! - Per-vault exclusive `FileLock` (`LOCK`) acquired on all writes, compaction, and tail repair.
+//! - Readers NEVER truncate logs (`read_all_readonly`).
+//! - Single-write CRC32-framed records + directory `fsync` after every file creation or unlink.
+//! - Fail-closed pack reading: corrupt newest pack errors unless an older verified pack + WALs exist.
 
+use crate::lock::FileLock;
 use crate::log::RecordLog;
-use crate::{Result, StoreError, ensure_private_dir, restrict_file_mode};
+use crate::{Result, StoreError, ensure_private_dir, fsync_dir, restrict_file_mode};
 use nyx_core::frame::{FrameHash, SignedFrame, VaultId};
 use nyx_crypto::kdf::hash_32;
 use serde::{Deserialize, Serialize};
@@ -58,15 +57,22 @@ impl VaultStore {
         &self.dir
     }
 
+    fn write_lock(&self) -> Result<FileLock> {
+        FileLock::acquire_exclusive(&self.dir.join("LOCK"))
+    }
+
     pub fn append_member_frame(&self, frame: &SignedFrame) -> Result<FrameHash> {
+        let _guard = self.write_lock()?;
         let h = frame.verify()?;
+        let _ = self.members_log.repair_and_read_all()?;
         let bytes = frame.to_bytes()?;
         self.members_log.append(&bytes)?;
         Ok(h)
     }
 
+    /// Lockless read-only scan of `members.log` (never truncates).
     pub fn read_member_frames(&self) -> Result<Vec<SignedFrame>> {
-        let recs = self.members_log.read_all(true)?;
+        let recs = self.members_log.read_all_readonly()?;
         let mut out = Vec::with_capacity(recs.len());
         for r in recs {
             let f = SignedFrame::from_bytes(&r)?;
@@ -77,15 +83,17 @@ impl VaultStore {
     }
 
     pub fn append_data_frame(&self, frame: &SignedFrame) -> Result<FrameHash> {
+        let _guard = self.write_lock()?;
         let h = frame.verify()?;
         let generation = self.latest_pack_generation()?;
         let wal = RecordLog::open_or_create(self.dir.join(format!("wal-{generation}.log")))?;
+        let _ = wal.repair_and_read_all()?;
         let bytes = frame.to_bytes()?;
         wal.append(&bytes)?;
         Ok(h)
     }
 
-    /// Lockless read of all verified data frames across the newest valid pack + all WALs >= pack generation.
+    /// Lockless read-only scan across newest verified pack + all WALs >= pack generation.
     pub fn read_data_frames(&self) -> Result<Vec<SignedFrame>> {
         let mut frames = Vec::new();
         let mut seen = BTreeSet::new();
@@ -106,7 +114,7 @@ impl VaultStore {
                 continue;
             }
             let log = RecordLog::open_or_create(wal_path)?;
-            for rec in log.read_all(true)? {
+            for rec in log.read_all_readonly()? {
                 let f = SignedFrame::from_bytes(&rec)?;
                 let h = f.verify()?;
                 if seen.insert(h) {
@@ -118,9 +126,10 @@ impl VaultStore {
         Ok(frames)
     }
 
-    /// Compact all current data frames into a new immutable `gen-<n+1>.pack`, fsync it,
-    /// and only then reclaim superseded packs and WALs (invariant W5).
+    /// Compact under exclusive vault lock: write & fsync `gen-<n+1>.pack` + dir fsync
+    /// BEFORE deleting superseded packs and WALs.
     pub fn compact(&self) -> Result<(u64, [u8; 32])> {
+        let _guard = self.write_lock()?;
         let frames = self.read_data_frames()?;
         let next_gen = self.latest_pack_generation()? + 1;
 
@@ -146,15 +155,19 @@ impl VaultStore {
             digest,
         };
         let mut encoded = Vec::new();
-        ciborium::into_writer(&pack, &mut encoded).map_err(|e| StoreError::Codec(e.to_string()))?;
+        ciborium::into_writer(&pack, &mut encoded)
+            .map_err(|e| StoreError::Codec(e.to_string()))?;
 
         let pack_path = self.dir.join(format!("gen-{next_gen}.pack"));
-        let mut f = OpenOptions::new().create_new(true).write(true).open(&pack_path)?;
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&pack_path)?;
         f.write_all(&encoded)?;
         f.sync_all()?;
         restrict_file_mode(&pack_path)?;
+        fsync_dir(&self.dir)?;
 
-        // Ensure fresh empty WAL for next_gen exists before reclaiming old files.
         let _ = RecordLog::open_or_create(self.dir.join(format!("wal-{next_gen}.log")))?;
 
         for (g, p) in self.list_packs()? {
@@ -167,6 +180,7 @@ impl VaultStore {
                 let _ = std::fs::remove_file(p);
             }
         }
+        fsync_dir(&self.dir)?;
 
         Ok((next_gen, hash_32(&encoded)))
     }
@@ -175,16 +189,39 @@ impl VaultStore {
         Ok(self.list_packs()?.last().map(|(g, _)| *g).unwrap_or(0))
     }
 
+    /// Fail closed if the newest pack is unreadable/corrupt and no older verified pack exists.
     fn read_newest_verified_pack(&self) -> Result<Option<(u64, Vec<SignedFrame>)>> {
         let mut packs = self.list_packs()?;
+        if packs.is_empty() {
+            return Ok(None);
+        }
         packs.reverse();
+        let mut last_err: Option<StoreError> = None;
+
         for (generation, path) in packs {
-            let bytes = std::fs::read(&path)?;
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    continue;
+                }
+            };
             let pack: PackFile = match ciborium::from_reader(bytes.as_slice()) {
                 Ok(p) => p,
-                Err(_) => continue,
+                Err(e) => {
+                    last_err = Some(StoreError::CorruptPack(format!(
+                        "gen-{generation}.pack unreadable: {e}"
+                    )));
+                    continue;
+                }
             };
-            if pack.magic != PACK_MAGIC || pack.vault_id != self.vault_id || pack.generation != generation {
+            if pack.magic != PACK_MAGIC
+                || pack.vault_id != self.vault_id
+                || pack.generation != generation
+            {
+                last_err = Some(StoreError::CorruptPack(format!(
+                    "gen-{generation}.pack header mismatch"
+                )));
                 continue;
             }
             let mut hasher = blake3::Hasher::new();
@@ -196,7 +233,10 @@ impl VaultStore {
                 hasher.update(b);
             }
             if hasher.finalize().as_bytes() != &pack.digest {
-                return Err(StoreError::CorruptPack(format!("digest mismatch on gen-{generation}.pack")));
+                last_err = Some(StoreError::CorruptPack(format!(
+                    "digest mismatch on gen-{generation}.pack"
+                )));
+                continue;
             }
             let mut frames = Vec::with_capacity(pack.frames.len());
             for b in pack.frames {
@@ -206,7 +246,8 @@ impl VaultStore {
             }
             return Ok(Some((generation, frames)));
         }
-        Ok(None)
+
+        Err(last_err.unwrap_or_else(|| StoreError::CorruptPack("all packs unreadable".into())))
     }
 
     fn list_packs(&self) -> Result<Vec<(u64, PathBuf)>> {
@@ -245,83 +286,77 @@ mod tests {
     use super::*;
     use crate::activity::{ActivityKind, ActivityLog, ActivityRow};
     use crate::device::DeviceStore;
-    use nyx_core::frame::{DeltaClock, EpochBundle, FrameBody, MemberOp, SignedFrame};
+    use nyx_core::frame::SignedFrame;
     use nyx_core::item::{DataOp, FieldValue, ItemId, ItemKind};
+    use nyx_core::membership::MembershipState;
     use nyx_crypto::kdf::Argon2Config;
     use nyx_crypto::keys::RecoveryRoot;
     use std::collections::BTreeMap;
 
     #[test]
-    fn torn_tail_truncates_and_mid_corruption_fails_closed() {
+    fn torn_tail_zero_tail_and_mid_corruption_behave_safely() {
         let tmp = tempfile::tempdir().unwrap();
         let log = RecordLog::open_or_create(tmp.path().join("test.log")).unwrap();
         log.append(b"first-record").unwrap();
         log.append(b"second-record").unwrap();
 
-        // Simulate power-loss torn tail
+        // Simulate zero-filled power-loss tail (Medium fix!)
+        let before_len = log.byte_len().unwrap();
         {
             let mut f = OpenOptions::new().append(true).open(log.path()).unwrap();
-            f.write_all(b"NYXR\x10\x00\x00\x00\xde\xad\xbe\xefPARTIAL").unwrap();
+            f.write_all(&[0u8; 32]).unwrap();
         }
-        let recs = log.read_all(true).unwrap();
-        assert_eq!(recs.len(), 2);
-        assert_eq!(recs[0], b"first-record");
-        assert_eq!(recs[1], b"second-record");
+        // Reader MUST NOT truncate the file!
+        let recs_ro = log.read_all_readonly().unwrap();
+        assert_eq!(recs_ro.len(), 2);
+        assert_eq!(log.byte_len().unwrap(), before_len + 32);
 
-        // Corrupt a byte inside record 0 -> must fail closed!
+        // Writer repair truncates zero tail cleanly
+        let recs_rw = log.repair_and_read_all().unwrap();
+        assert_eq!(recs_rw.len(), 2);
+        assert_eq!(log.byte_len().unwrap(), before_len);
+
+        // Corrupt a byte inside record 1 -> MUST fail closed (never silently drop last record!)
         let mut bytes = std::fs::read(log.path()).unwrap();
-        bytes[13] ^= 0xFF;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
         std::fs::write(log.path(), &bytes).unwrap();
-        assert!(matches!(log.read_all(true), Err(StoreError::CorruptLog { .. })));
+        assert!(matches!(
+            log.read_all_readonly(),
+            Err(StoreError::CorruptLog { .. })
+        ));
     }
 
     #[test]
-    fn device_vault_compaction_and_activity_log_roundtrip() {
+    fn device_state_fallback_compaction_fail_closed_and_chained_activity() {
         let tmp = tempfile::tempdir().unwrap();
         let ds = DeviceStore::new(tmp.path()).unwrap();
         let (root, dev, mut state) = ds
-            .init("arch-omarchy".into(), b"passphrase-123", Argon2Config::fast_for_tests())
+            .init(
+                "arch-omarchy".into(),
+                b"passphrase-123",
+                Argon2Config::fast_for_tests(),
+            )
             .unwrap();
 
         let rec = RecoveryRoot::generate();
-        let vid = VaultId::random();
-        let (ep0, k0) = EpochBundle::mint(
-            vid,
-            0,
-            &[dev.kem_secret().public(), rec.kem_secret().public()],
-            None,
-        )
-        .unwrap();
-        let create = SignedFrame::sign_device(
-            &dev,
-            vid,
-            1,
-            vec![],
-            FrameBody::Member(MemberOp::Create {
-                vault_name: "main".into(),
-                creator: dev.public_bundle(),
-                creator_name: "arch-omarchy".into(),
-                recovery: rec.public_bundle(),
-                initial_epoch: ep0,
-            }),
-        )
-        .unwrap();
+        let (create, vid, k0) =
+            SignedFrame::create_vault(&dev, &rec, "main".into(), "arch-omarchy".into()).unwrap();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), &[create.clone()]).unwrap();
 
         let vs = VaultStore::open(tmp.path(), vid).unwrap();
         vs.append_member_frame(&create).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("password".into(), FieldValue::secret("S3cr3t!Value#99"));
-        let mut clk = DeltaClock::default();
-        clk.tick(dev.sign_id(), 1);
         let d1 = SignedFrame::sign_data_ops(
             &dev,
             vid,
             1,
             vec![],
-            0,
+            vec![create.hash()],
+            m0.current_epoch_id,
             &k0,
-            clk,
             &[DataOp::CreateItem {
                 id: ItemId::random(),
                 kind: ItemKind::Login,
@@ -337,27 +372,32 @@ mod tests {
         .unwrap();
         vs.append_data_frame(&d1).unwrap();
 
-        // Verify plaintext secret NEVER appears on disk!
         let wal_bytes = std::fs::read(vs.dir().join("wal-0.log")).unwrap();
         assert!(!wal_bytes.windows(14).any(|w| w == b"S3cr3t!Value#99"));
 
-        // Compact to gen-1.pack and verify recovery
+        // Compact to gen-1.pack
         let (generation, _) = vs.compact().unwrap();
         assert_eq!(generation, 1);
         assert_eq!(vs.read_data_frames().unwrap().len(), 1);
 
-        // Save updated state and reopen from passphrase
-        state.default_vault = Some(vid);
-        state.vault_names.insert(vid, "main".into());
-        let (_, _, _, g, slot) = ds.unlock(b"passphrase-123").unwrap();
-        let g2 = ds.save_state(g, slot, &root, &state).unwrap();
-        assert_eq!(g2, 2);
-        let (_, _, reloaded, _, _) = ds.unlock(b"passphrase-123").unwrap();
-        assert_eq!(reloaded.default_vault, Some(vid));
+        // Corrupt gen-1.pack -> MUST fail closed instead of silently returning empty vault!
+        std::fs::write(vs.dir().join("gen-1.pack"), b"corrupt-pack").unwrap();
+        assert!(matches!(
+            vs.read_data_frames(),
+            Err(StoreError::CorruptPack(_))
+        ));
 
-        // Encrypted activity log
-        let act = ActivityLog::open(ds.device_dir(), &root).unwrap();
-        act.append(&ActivityRow {
+        // Torn state-2.sealed falls back to valid state-1.sealed on unlock!
+        std::fs::write(ds.device_dir().join("state-2.sealed"), b"truncated").unwrap();
+        let (_, _, reloaded, g, _) = ds.unlock(b"passphrase-123").unwrap();
+        assert_eq!(g, 1);
+        assert_eq!(reloaded.device_name, "arch-omarchy");
+        let _ = (root, state.default_vault.take());
+
+        // Hash-chained activity log detects tampering!
+        let (root2, _, _, _, _) = ds.unlock(b"passphrase-123").unwrap();
+        let act = ActivityLog::open(ds.device_dir(), &root2).unwrap();
+        let row = ActivityRow {
             timestamp_unix: 1_700_000_000,
             kind: ActivityKind::BrokerHttpRequest,
             caller_pid: Some(1234),
@@ -366,10 +406,13 @@ mod tests {
             target: "openai POST /v1/chat/completions".into(),
             detail: "status=200 latency_ms=42 redacted=0".into(),
             outcome: "ok".into(),
-        })
-        .unwrap();
-        let rows = act.read_recent(10).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].target, "openai POST /v1/chat/completions");
+            prev_hash: [0u8; 32],
+        };
+        act.append(&row).unwrap();
+        act.append(&row).unwrap();
+        let (rows, gaps) = act.read_recent_checked(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(gaps, 0);
+        assert_ne!(rows[1].prev_hash, [0u8; 32]);
     }
 }

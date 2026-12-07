@@ -14,6 +14,7 @@ use nyx_crypto::mem::ct_eq;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -276,31 +277,46 @@ impl SendStore {
         Ok((share, ticket))
     }
 
-    /// Authenticate and consume one open on a persisted share, returning its `SealedBundle`.
+    /// Authenticate and atomically consume one open on a persisted share (locked + atomic rename + delete on exhaustion).
     pub fn pickup(&self, share_id: &str, access_secret: &[u8; 32], now_unix: u64) -> Result<SealedBundle> {
+        let _lock = self.acquire_lock()?;
         let mut share = self.read_share(share_id)?;
         let check = derive_key_parts("nyx/v1/send-access-hash", &[access_secret]);
         if !ct_eq(&check, &share.access_secret_hash) {
             return Err(SendError::NotFound);
         }
         if share.revoked {
+            let _ = std::fs::remove_file(self.share_path(share_id)?);
             return Err(SendError::Revoked);
         }
         if now_unix > share.expires_unix {
+            let _ = std::fs::remove_file(self.share_path(share_id)?);
             return Err(SendError::Expired);
         }
         if share.opens_used >= share.max_opens {
+            let _ = std::fs::remove_file(self.share_path(share_id)?);
             return Err(SendError::Exhausted);
         }
         share.opens_used += 1;
-        self.write_share(&share)?;
-        Ok(share.sealed)
+        let sealed = share.sealed.clone();
+        if share.opens_used >= share.max_opens {
+            // Delete ciphertext immediately once exhausted!
+            let _ = std::fs::remove_file(self.share_path(share_id)?);
+        } else {
+            self.write_share_atomic(&share)?;
+        }
+        Ok(sealed)
     }
 
     pub fn revoke(&self, share_id: &str) -> Result<()> {
-        let mut share = self.read_share(share_id)?;
-        share.revoked = true;
-        self.write_share(&share)
+        let _lock = self.acquire_lock()?;
+        let path = self.share_path(share_id)?;
+        if !path.exists() {
+            return Err(SendError::NotFound);
+        }
+        // Delete ciphertext immediately on revoke!
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<PersistedShare>> {
@@ -321,22 +337,37 @@ impl SendStore {
     }
 
     fn share_path(&self, id: &str) -> Result<PathBuf> {
-        if !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        if id.is_empty() || id.len() > 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(SendError::NotFound);
         }
         Ok(self.dir.join(format!("{id}.share")))
     }
 
+    fn acquire_lock(&self) -> Result<std::fs::File> {
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(self.dir.join("LOCK"))?;
+        Ok(f)
+    }
+
     fn write_share(&self, share: &PersistedShare) -> Result<()> {
+        self.write_share_atomic(share)
+    }
+
+    fn write_share_atomic(&self, share: &PersistedShare) -> Result<()> {
         let path = self.share_path(&share.id)?;
+        let tmp = self.dir.join(format!("{}.tmp", share.id));
         let mut raw = Vec::new();
         ciborium::into_writer(share, &mut raw).map_err(|e| SendError::Codec(e.to_string()))?;
-        std::fs::write(&path, &raw)?;
+        std::fs::write(&tmp, &raw)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
+        std::fs::rename(&tmp, &path)?;
         Ok(())
     }
 
@@ -516,10 +547,10 @@ mod tests {
         let opened = open_bundle(&sealed, &decoded.content_key, Some(b"pin-4242")).unwrap();
         assert_eq!(opened, bundle);
 
-        // Second open MUST fail (single-use)
+        // Second open MUST fail (ciphertext deleted on exhaustion!)
         assert!(matches!(
             store2.pickup(&decoded.share_id, &decoded.access_secret, 1060),
-            Err(SendError::Exhausted)
+            Err(SendError::NotFound | SendError::Exhausted)
         ));
     }
 

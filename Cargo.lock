@@ -1184,6 +1184,7 @@ dependencies = [
  "kem",
  "rand_core 0.6.4",
  "sha3",
+ "zeroize",
 ]
 
 [[package]]
@@ -1311,6 +1312,7 @@ dependencies = [
  "ciborium",
  "crc32fast",
  "hex",
+ "libc",
  "nyx-core",
  "nyx-crypto",
  "serde",

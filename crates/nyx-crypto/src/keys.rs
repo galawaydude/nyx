@@ -7,8 +7,9 @@ use crate::kem::{HybridKemPublic, HybridKemSecret};
 use crate::mem::LockedSecret;
 use crate::{CryptoError, Result};
 use bip39::{Language, Mnemonic};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// 32-byte Ed25519 public key identifier for an author (device or recovery root).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -32,7 +33,7 @@ impl KeyId {
         let vk = self.verifying_key()?;
         let sig = Signature::from_bytes(sig_bytes);
         let digest = derive_key_parts(domain, &[message]);
-        vk.verify(&digest, &sig)
+        vk.verify_strict(&digest, &sig)
             .map_err(|_| CryptoError::InvalidSignature)
     }
 }
@@ -65,16 +66,25 @@ impl DeviceIdentity {
         Self::from_seed(*seed.as_bytes())
     }
 
-    pub fn from_seed(seed: [u8; 32]) -> Self {
-        let sign_seed = derive_key_parts("nyx/v1/device/sign", &[&seed]);
-        let kem_seed = derive_key_parts("nyx/v1/device/kem", &[&seed]);
-        let net_seed = derive_key_parts("nyx/v1/device/net", &[&seed]);
+    pub fn from_seed(mut seed: [u8; 32]) -> Self {
+        let mut sign_seed = derive_key_parts("nyx/v1/device/sign", &[&seed]);
+        let mut kem_seed = derive_key_parts("nyx/v1/device/kem", &[&seed]);
+        let mut net_seed = derive_key_parts("nyx/v1/device/net", &[&seed]);
+
+        let locked = LockedSecret::new(seed);
+        seed.zeroize();
+        let sign_key = SigningKey::from_bytes(&sign_seed);
+        sign_seed.zeroize();
+        let kem_key = HybridKemSecret::from_seed(kem_seed);
+        kem_seed.zeroize();
+        let net_key = SigningKey::from_bytes(&net_seed);
+        net_seed.zeroize();
 
         Self {
-            seed: LockedSecret::new(seed),
-            sign_key: SigningKey::from_bytes(&sign_seed),
-            kem_key: HybridKemSecret::from_seed(kem_seed),
-            net_key: SigningKey::from_bytes(&net_seed),
+            seed: locked,
+            sign_key,
+            kem_key,
+            net_key,
         }
     }
 

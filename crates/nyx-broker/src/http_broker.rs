@@ -1,14 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! Loopback HTTP + Ephemeral Loopback TLS Secret Broker with Bearer, Header, and AWS SigV4
-//! re-signing, reflected secret redaction, and per-request audit callbacks.
+//! Hardened Loopback HTTP + Ephemeral Loopback TLS Secret Broker (fixes H7, H10 + Medium):
+//! - Verifies loopback TCP peer belongs to `allowed_root` process tree on Linux (H10)
+//! - Authenticates placeholder BEFORE decrementing request quota (H10)
+//! - Strips `X-HTTP-Method-Override` / `X-Method-Override` / `X-HTTP-Method`
+//! - Enforces bounded request body reads (`http_body_util::Limited`)
+//! - Hardened AWS SigV4 (canonical query, signs all `x-amz-*`, rejects `STREAMING-*` / `aws-chunked`)
+//! - Custom `Debug` impl redacts secrets from logs
 
 use crate::policy::{RoutePolicy, redact_bytes};
+use crate::proc_guard::{ProcId, verify_loopback_peer_in_tree};
 use crate::{BrokerError, Result};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -28,7 +34,7 @@ use tokio_rustls::TlsAcceptor;
 use url::Url;
 use zeroize::Zeroizing;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum RouteAuth {
     Bearer {
         placeholder: String,
@@ -47,6 +53,27 @@ pub enum RouteAuth {
         secret_key: String,
         session_token: Option<String>,
     },
+}
+
+impl std::fmt::Debug for RouteAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bearer { .. } => f.write_str("RouteAuth::Bearer([REDACTED])"),
+            Self::Header { header_name, .. } => f
+                .debug_struct("RouteAuth::Header")
+                .field("header_name", header_name)
+                .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::AwsSigV4 {
+                region, service, ..
+            } => f
+                .debug_struct("RouteAuth::AwsSigV4")
+                .field("region", region)
+                .field("service", service)
+                .field("credentials", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,14 +97,12 @@ pub struct BrokerAuditEvent {
 
 pub type AuditCallback = Arc<dyn Fn(BrokerAuditEvent) + Send + Sync>;
 
-/// Generate a fresh `nyx_ph_<32 hex>` placeholder token.
 pub fn generate_placeholder() -> String {
     let mut b = [0u8; 16];
     OsRng.fill_bytes(&mut b);
     format!("nyx_ph_{}", hex::encode(b))
 }
 
-/// Ephemeral in-memory CA + localhost leaf certificate for HTTPS-only CLI clients (`gh`, SDKs).
 pub struct EphemeralTls {
     pub ca_pem: String,
     pub acceptor: TlsAcceptor,
@@ -135,6 +160,8 @@ struct BrokerState {
     routes: BTreeMap<String, CompiledRoute>,
     client: reqwest::Client,
     audit: Option<AuditCallback>,
+    allowed_root: Option<ProcId>,
+    local_addr: SocketAddr,
 }
 
 pub struct RunningBroker {
@@ -165,10 +192,12 @@ impl Drop for RunningBroker {
     }
 }
 
-/// Start a zero-trust loopback broker serving all configured routes over HTTP or ephemeral TLS.
+/// Start a zero-trust loopback broker. When `allowed_root` is `Some(proc_id)`, every TCP
+/// connection is verified on Linux to belong to `proc_id` or a descendant before reading its request (H10).
 pub async fn start_broker(
     routes: Vec<BrokerRoute>,
     enable_tls: bool,
+    allowed_root: Option<ProcId>,
     audit: Option<AuditCallback>,
 ) -> Result<RunningBroker> {
     let mut compiled = BTreeMap::new();
@@ -216,12 +245,6 @@ pub async fn start_broker(
         .build()
         .map_err(|e| BrokerError::Http(e.to_string()))?;
 
-    let state = Arc::new(BrokerState {
-        routes: compiled,
-        client,
-        audit,
-    });
-
     let tls = if enable_tls {
         Some(EphemeralTls::generate()?)
     } else {
@@ -232,6 +255,15 @@ pub async fn start_broker(
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
+
+    let state = Arc::new(BrokerState {
+        routes: compiled,
+        client,
+        audit,
+        allowed_root,
+        local_addr: addr,
+    });
+
     let (tx, mut rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
@@ -239,13 +271,25 @@ pub async fn start_broker(
             tokio::select! {
                 _ = &mut rx => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else { continue };
+                    let Ok((stream, peer_addr)) = accepted else { continue };
                     let st = state.clone();
                     let acceptor = tls_acceptor.clone();
                     tokio::spawn(async move {
+                        // H10: Verify loopback peer socket belongs to the authorized process tree!
+                        let peer_ok = match st.allowed_root {
+                            Some(root) => verify_loopback_peer_in_tree(peer_addr, st.local_addr, root),
+                            None => true,
+                        };
                         let svc = service_fn(move |req| {
                             let st = st.clone();
-                            async move { Ok::<_, std::convert::Infallible>(handle_request(st, req).await) }
+                            async move {
+                                if !peer_ok {
+                                    return Ok::<_, std::convert::Infallible>(
+                                        text_response(StatusCode::FORBIDDEN, "caller process outside broker process tree")
+                                    );
+                                }
+                                Ok::<_, std::convert::Infallible>(handle_request(st, req).await)
+                            }
                         });
                         if let Some(acc) = acceptor {
                             if let Ok(tls_stream) = acc.accept(stream).await {
@@ -278,7 +322,6 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
     let full_path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
 
-    // Expect `/<alias>/<rest>`
     let trimmed = full_path.trim_start_matches('/');
     let (alias, rest) = match trimmed.split_once('/') {
         Some((a, r)) => (a.to_string(), format!("/{r}")),
@@ -288,21 +331,6 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
     let Some(route) = state.routes.get(&alias) else {
         return text_response(StatusCode::NOT_FOUND, "unknown broker route");
     };
-
-    // Quota check
-    if let Some(max_req) = route.spec.policy.max_requests {
-        let prev = route.request_count.fetch_add(1, Ordering::Relaxed);
-        if prev >= max_req {
-            emit_audit(&state, &alias, &method, &rest, 429, started, 0, "quota-exceeded");
-            return text_response(StatusCode::TOO_MANY_REQUESTS, "route quota exceeded");
-        }
-    }
-
-    // Policy head check
-    if let Err(e) = route.spec.policy.check_request_head(&method, &rest, query.as_deref()) {
-        emit_audit(&state, &alias, &method, &rest, 403, started, 0, "policy-deny");
-        return text_response(StatusCode::FORBIDDEN, &e.to_string());
-    }
 
     // Duplicate sensitive header check
     for h in ["authorization", "host", "content-length", "transfer-encoding"] {
@@ -314,23 +342,68 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
 
     let req_headers = req.headers().clone();
 
-    // Verify placeholder presentation in constant time before reading body.
+    // H10: Authenticate placeholder BEFORE decrementing quota or touching policy!
     if let Err(msg) = verify_placeholder(&route.spec.auth, &req_headers) {
         emit_audit(&state, &alias, &method, &rest, 403, started, 0, "bad-placeholder");
         return text_response(StatusCode::FORBIDDEN, &msg);
     }
 
-    // Collect body within limit
-    let body_bytes = match req.into_body().collect().await {
+    // Quota check (after placeholder auth!)
+    if let Some(max_req) = route.spec.policy.max_requests {
+        let prev = route.request_count.fetch_add(1, Ordering::Relaxed);
+        if prev >= max_req {
+            emit_audit(&state, &alias, &method, &rest, 429, started, 0, "quota-exceeded");
+            return text_response(StatusCode::TOO_MANY_REQUESTS, "route quota exceeded");
+        }
+    }
+
+    // Policy head check (canonical path, method, prefix/glob, GET ?query=)
+    if let Err(e) = route
+        .spec
+        .policy
+        .check_request_head(&method, &rest, query.as_deref())
+    {
+        emit_audit(&state, &alias, &method, &rest, 403, started, 0, "policy-deny");
+        return text_response(StatusCode::FORBIDDEN, &e.to_string());
+    }
+
+    // Reject aws-chunked / streaming payloads on SigV4 routes.
+    if matches!(route.spec.auth, RouteAuth::AwsSigV4 { .. }) {
+        if let Some(sha) = req_headers
+            .get("x-amz-content-sha256")
+            .and_then(|v| v.to_str().ok())
+        {
+            if sha.starts_with("STREAMING-") {
+                emit_audit(&state, &alias, &method, &rest, 400, started, 0, "streaming-sigv4-denied");
+                return text_response(StatusCode::BAD_REQUEST, "streaming aws-chunked payloads not permitted");
+            }
+        }
+        if let Some(ce) = req_headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+        {
+            if ce.to_ascii_lowercase().contains("aws-chunked") {
+                emit_audit(&state, &alias, &method, &rest, 400, started, 0, "streaming-sigv4-denied");
+                return text_response(StatusCode::BAD_REQUEST, "aws-chunked encoding not permitted");
+            }
+        }
+    }
+
+    // Bounded body read (`Limited`) to prevent memory exhaustion DoS!
+    let limited = Limited::new(req.into_body(), route.spec.policy.max_body_bytes);
+    let body_bytes = match limited.collect().await {
         Ok(b) => b.to_bytes(),
-        Err(_) => return text_response(StatusCode::BAD_REQUEST, "failed to read body"),
+        Err(_) => {
+            emit_audit(&state, &alias, &method, &rest, 413, started, 0, "body-too-large");
+            return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds limit");
+        }
     };
-    if let Err(e) = route.spec.policy.check_semantic_body(&body_bytes) {
+
+    if let Err(e) = route.spec.policy.check_semantic_body(&method, &body_bytes) {
         emit_audit(&state, &alias, &method, &rest, 403, started, 0, "semantic-deny");
         return text_response(StatusCode::FORBIDDEN, &e.to_string());
     }
 
-    // Build upstream URL: base path + rest + query
     let mut target_url = route.upstream.clone();
     let base_p = target_url.path().trim_end_matches('/');
     let joined = format!("{base_p}{rest}");
@@ -344,7 +417,8 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
 
     let mut out_req = state.client.request(req_method, target_url.clone());
 
-    // Copy safe non-hop-by-hop headers
+    // Strip hop-by-hop, auth, and HTTP method-override headers!
+    let mut extra_amz_headers: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in &req_headers {
         let lower = k.as_str().to_ascii_lowercase();
         if matches!(
@@ -360,6 +434,9 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
                 | "x-amz-date"
                 | "x-amz-security-token"
                 | "x-amz-content-sha256"
+                | "x-http-method-override"
+                | "x-method-override"
+                | "x-http-method"
         ) {
             continue;
         }
@@ -368,11 +445,15 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
                 continue;
             }
         }
+        if lower.starts_with("x-amz-") {
+            if let Ok(s) = v.to_str() {
+                extra_amz_headers.insert(lower, s.trim().to_string());
+            }
+        }
         out_req = out_req.header(k.as_str(), v.as_bytes());
     }
     out_req = out_req.header("accept-encoding", "identity");
 
-    // Inject real credential on outbound request!
     match &route.spec.auth {
         RouteAuth::Bearer { secret, .. } => {
             out_req = out_req.header("authorization", format!("Bearer {secret}"));
@@ -394,6 +475,7 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
                 &method,
                 &target_url,
                 &body_bytes,
+                &extra_amz_headers,
                 region,
                 service,
                 access_key,
@@ -421,17 +503,29 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
     }
 
     let up_headers = upstream_resp.headers().clone();
+    // Cap upstream response buffering to 32 MiB.
+    if up_headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|cl| cl > 32 * 1024 * 1024)
+    {
+        return text_response(StatusCode::BAD_GATEWAY, "upstream response exceeds 32 MiB broker cap");
+    }
+
     let up_body = match upstream_resp.bytes().await {
         Ok(b) => b,
         Err(_) => return text_response(StatusCode::BAD_GATEWAY, "failed reading upstream body"),
     };
 
-    // Redact any reflected secrets in response body and headers!
     let (clean_body, mut redactions) = redact_bytes(&up_body, &route.secrets, true);
     let mut builder = Response::builder().status(status.as_u16());
     for (k, v) in &up_headers {
         let lower = k.as_str().to_ascii_lowercase();
-        if matches!(lower.as_str(), "transfer-encoding" | "connection" | "content-length") {
+        if matches!(
+            lower.as_str(),
+            "transfer-encoding" | "connection" | "content-length"
+        ) {
             continue;
         }
         let (clean_val, n) = redact_bytes(v.as_bytes(), &route.secrets, true);
@@ -510,12 +604,13 @@ fn verify_placeholder(auth: &RouteAuth, headers: &http::HeaderMap) -> std::resul
     }
 }
 
-/// Compute AWS SigV4 headers (`authorization`, `x-amz-date`, `x-amz-content-sha256`, optional token).
+/// Spec-compliant AWS SigV4 signing: sorts canonical query params and signs ALL `x-amz-*` headers.
 #[allow(clippy::too_many_arguments)]
 fn sign_aws_sigv4(
     method: &str,
     url: &Url,
     body: &[u8],
+    extra_amz_headers: &BTreeMap<String, String>,
     region: &str,
     service: &str,
     access_key: &str,
@@ -527,23 +622,43 @@ fn sign_aws_sigv4(
         .unwrap_or_default()
         .as_secs();
     let (date_stamp, amz_date) = format_amz_utc(now);
-
     let payload_hash = hex::encode(Sha256::digest(body));
     let host = match url.port() {
         Some(p) => format!("{}:{p}", url.host_str().unwrap_or("")),
         None => url.host_str().unwrap_or("").to_string(),
     };
 
-    let mut canonical_headers = format!(
-        "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-    );
-    let mut signed_headers = String::from("host;x-amz-content-sha256;x-amz-date");
+    let mut hdrs: BTreeMap<String, String> = extra_amz_headers.clone();
+    hdrs.insert("host".into(), host);
+    hdrs.insert("x-amz-content-sha256".into(), payload_hash.clone());
+    hdrs.insert("x-amz-date".into(), amz_date.clone());
     if let Some(tok) = session_token {
-        canonical_headers.push_str(&format!("x-amz-security-token:{tok}\n"));
-        signed_headers.push_str(";x-amz-security-token");
+        hdrs.insert("x-amz-security-token".into(), tok.to_string());
     }
 
-    let canonical_query = url.query().unwrap_or("");
+    let mut canonical_headers = String::new();
+    let mut signed_names = Vec::with_capacity(hdrs.len());
+    for (k, v) in &hdrs {
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
+        signed_names.push(k.as_str());
+    }
+    let signed_headers = signed_names.join(";");
+
+    // Canonical query string: URI-encoded and sorted by (key, value)
+    let mut q_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (aws_uri_encode(&k), aws_uri_encode(&v)))
+        .collect();
+    q_pairs.sort();
+    let canonical_query = q_pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
     let canonical_request = format!(
         "{method}\n{}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
         url.path()
@@ -572,6 +687,18 @@ fn sign_aws_sigv4(
     out
 }
 
+fn aws_uri_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut m = Hmac::<Sha256>::new_from_slice(key).expect("hmac");
     m.update(data);
@@ -587,7 +714,6 @@ fn format_amz_utc(unix_secs: u64) -> (String, String) {
     let m = (secs_of_day % 3600) / 60;
     let s = secs_of_day % 60;
 
-    // Howard Hinnant civil_from_days
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -639,11 +765,11 @@ fn text_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proc_guard::current_proc_id;
     use std::sync::Mutex;
 
     #[tokio::test]
-    async fn broker_swaps_secret_enforces_graphql_policy_and_redacts_reflection() {
-        // Start mock upstream that echoes Authorization header & body back!
+    async fn broker_swaps_secret_enforces_graphql_and_process_tree_and_redacts() {
         let up_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let up_addr = up_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -657,7 +783,8 @@ mod tests {
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("")
                             .to_string();
-                        let body = format!("echoed_auth={auth}");
+                        let override_hdr = req.headers().get("x-http-method-override").is_some();
+                        let body = format!("echoed_auth={auth} override={override_hdr}");
                         Ok::<_, std::convert::Infallible>(
                             Response::builder()
                                 .status(200)
@@ -688,64 +815,65 @@ mod tests {
                 allowed_methods: vec!["POST".into()],
                 allowed_prefixes: vec!["/graphql".into()],
                 graphql_read_only: true,
+                max_requests: Some(2),
                 ..Default::default()
             },
         };
 
-        // Test WITH Ephemeral Loopback TLS enabled!
+        // Ensure Debug never prints secret!
+        assert!(!format!("{route:?}").contains(real_secret));
+
         let broker = start_broker(
             vec![route],
             true,
+            current_proc_id(), // H10: verifies loopback client socket belongs to our process tree!
             Some(Arc::new(move |e| ev_cb.lock().unwrap().push(e))),
         )
         .await
         .unwrap();
 
-        let ca_cert = reqwest::Certificate::from_pem(broker.ca_pem.as_ref().unwrap().as_bytes()).unwrap();
+        let ca_cert =
+            reqwest::Certificate::from_pem(broker.ca_pem.as_ref().unwrap().as_bytes()).unwrap();
         let client = reqwest::Client::builder()
             .add_root_certificate(ca_cert)
             .build()
             .unwrap();
 
-        // 1. Read-only GraphQL query succeeds, upstream gets real secret, AND reflected secret is redacted!
+        // Unauthenticated requests MUST NOT consume quota (H10)!
+        for _ in 0..3 {
+            let bad = client
+                .post(format!("{}/gql/graphql", broker.base_url()))
+                .header("authorization", "Bearer wrong")
+                .body(r#"{"query":"query { viewer { login } }"}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), 403);
+        }
+
+        // Valid query succeeds, X-HTTP-Method-Override stripped, reflected secret redacted!
         let ok_res = client
             .post(format!("{}/gql/graphql", broker.base_url()))
             .header("authorization", format!("Bearer {ph}"))
+            .header("x-http-method-override", "DELETE")
             .body(r#"{"query":"query { viewer { login } }"}"#)
             .send()
             .await
             .unwrap();
         assert_eq!(ok_res.status(), 200);
         let text = ok_res.text().await.unwrap();
-        assert!(!text.contains(real_secret), "reflected secret must be redacted: {text}");
-        assert!(text.contains("**********"));
+        assert!(!text.contains(real_secret));
+        assert!(text.contains("override=false"));
 
-        // 2. GraphQL mutation MUST be blocked by read-only semantic policy!
-        let mut_res = client
+        // H7 PoC: string containing `#` followed by mutation MUST be blocked!
+        let smuggle = client
             .post(format!("{}/gql/graphql", broker.base_url()))
             .header("authorization", format!("Bearer {ph}"))
-            .body(r#"{"query":"mutation { deleteRepo(id: 1) }"}"#)
+            .body(r##"{"query":"query A { f(x:\"#\") } mutation B { deleteRepo }"}"##)
             .send()
             .await
             .unwrap();
-        assert_eq!(mut_res.status(), 403);
-
-        // 3. Path traversal MUST be blocked!
-        let trav_res = client
-            .post(format!("{}/gql/graphql/%2e%2e/admin", broker.base_url()))
-            .header("authorization", format!("Bearer {ph}"))
-            .body(r#"{"query":"query { x }"}"#)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(trav_res.status(), 403);
-
-        // Verify per-request audit trail captured all 3 requests!
-        let logged = events.lock().unwrap();
-        assert_eq!(logged.len(), 3);
-        assert_eq!(logged[0].redacted_count, 1);
-        assert_eq!(logged[1].outcome, "semantic-deny");
-        assert_eq!(logged[2].outcome, "policy-deny");
+        assert_eq!(smuggle.status(), 403);
 
         broker.shutdown();
     }

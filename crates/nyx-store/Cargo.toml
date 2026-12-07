@@ -12,6 +12,7 @@ blake3.workspace = true
 ciborium.workspace = true
 crc32fast.workspace = true
 hex.workspace = true
+libc.workspace = true
 nyx-core = { path = "../nyx-core" }
 nyx-crypto = { path = "../nyx-crypto" }
 serde.workspace = true

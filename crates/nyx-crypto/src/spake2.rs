@@ -96,6 +96,13 @@ pub struct Spake2State {
     responder_id: Vec<u8>,
 }
 
+impl Drop for Spake2State {
+    fn drop(&mut self) {
+        self.scalar.zeroize();
+        self.w.zeroize();
+    }
+}
+
 /// Completed SPAKE2 session keys (transport key + confirmation tags).
 pub struct Spake2Session {
     pub shared_key: Zeroizing<[u8; 32]>,
@@ -306,9 +313,25 @@ mod tests {
 
     #[test]
     fn padme_aead_and_argon2_roundtrip() {
+        // H6 regression: verify exact Padmé known-answer lengths (not raw_len + 4!)
+        assert_eq!(crate::kdf::padme_len(10), 256);
+        assert_eq!(crate::kdf::padme_len(252), 256);
+        assert_eq!(crate::kdf::padme_len(253), 272);   // n=257, step 16 -> 272
+        assert_eq!(crate::kdf::padme_len(1000), 1024); // n=1004, step 32 -> 1024
+        assert_eq!(crate::kdf::padme_len(1021), 1088); // n=1025, step 64 -> 1088
+        assert_eq!(crate::kdf::padme_len(4096), 4352); // n=4100, step 256 -> 4352
+
+        // Argon2id parameter clamping rejects OOM-bomb configs
+        let bad = Argon2Config {
+            memory_kib: u32::MAX,
+            iterations: 1,
+            parallelism: 1,
+        };
+        assert!(bad.derive(b"pw", b"0123456789abcdef").is_err());
+
         let key = [42u8; 32];
         let ct = seal_padded(&key, b"frame-aad", b"hello nyx").unwrap();
-        assert!(ct.len() >= 256 + 24 + 16);
+        assert_eq!(ct.len(), 256 + 24 + 16);
         let pt = open_padded(&key, b"frame-aad", &ct).unwrap();
         assert_eq!(pt.as_slice(), b"hello nyx");
 

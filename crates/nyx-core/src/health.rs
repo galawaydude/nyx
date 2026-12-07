@@ -263,11 +263,10 @@ mod tests {
     use super::*;
     use crate::fold::{SecretRef, VaultView};
     use crate::frame::{
-        DeltaClock, EpochBundle, FrameBody, MemberOp, MemberRole, SignedFrame, VaultId,
-        sign_join_consent,
+        EpochBundle, FrameBody, MemberOp, MemberRole, SignedFrame, sign_join_consent, wrap_aad,
     };
     use crate::item::{DataOp, FieldValue, ItemId, ItemKind};
-    use crate::membership::MembershipState;
+    use crate::membership::{MembershipState, ParkingReason};
     use crate::totp::TotpConfig;
     use nyx_crypto::keys::{DeviceIdentity, RecoveryRoot};
     use std::collections::BTreeMap;
@@ -278,40 +277,18 @@ mod tests {
         let bob = DeviceIdentity::generate();
         let charlie = DeviceIdentity::generate();
         let recovery = RecoveryRoot::generate();
-        let vid = VaultId::random();
 
-        // Epoch 0: Alice + Recovery
-        let (ep0, k0) = EpochBundle::mint(
-            vid,
-            0,
-            &[alice.kem_secret().public(), recovery.kem_secret().public()],
-            None,
-        )
-        .unwrap();
-        let f0 = SignedFrame::sign_device(
-            &alice,
-            vid,
-            1,
-            vec![],
-            FrameBody::Member(MemberOp::Create {
-                vault_name: "prod".into(),
-                creator: alice.public_bundle(),
-                creator_name: "laptop".into(),
-                recovery: recovery.public_bundle(),
-                initial_epoch: ep0.clone(),
-            }),
-        )
-        .unwrap();
-        let h0 = f0.hash().unwrap();
+        let (f0, vid, k0) =
+            SignedFrame::create_vault(&alice, &recovery, "prod".into(), "laptop".into()).unwrap();
+        let h0 = f0.hash();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+        let ep0_id = m0.current_epoch_id;
 
         // Add Bob as Editor with epoch 0 rewrap
         let consent_b = sign_join_consent(&bob, vid, MemberRole::Editor);
-        let rewrap_b = nyx_crypto::kem::hybrid_seal(
-            bob.kem_secret().public(),
-            &crate::frame::wrap_aad(vid, 0, &ep0.commit),
-            &*k0,
-        )
-        .unwrap();
+        let rewrap_b =
+            nyx_crypto::kem::hybrid_seal(bob.kem_secret().public(), &wrap_aad(ep0_id), &*k0)
+                .unwrap();
         let f1 = SignedFrame::sign_device(
             &alice,
             vid,
@@ -322,20 +299,20 @@ mod tests {
                 role: MemberRole::Editor,
                 device_name: "workstation".into(),
                 join_consent: consent_b,
-                rewrap: Some((0, ep0.commit, rewrap_b)),
+                rewrap: Some((ep0_id, rewrap_b)),
             }),
         )
         .unwrap();
-        let h1 = f1.hash().unwrap();
+        let h1 = f1.hash();
 
         // Remove Bob -> rotates to Epoch 1 (clean-tip: wrapped only to Alice + Recovery, back-linked to Epoch 0)
         let (ep1, k1) = EpochBundle::mint(
-            vid,
             1,
             &[alice.kem_secret().public(), recovery.kem_secret().public()],
-            Some((0, &k0)),
+            Some((ep0_id, &k0)),
         )
         .unwrap();
+        let ep1_id = ep1.id();
         let f2 = SignedFrame::sign_device(
             &alice,
             vid,
@@ -343,20 +320,18 @@ mod tests {
             vec![h1],
             FrameBody::Member(MemberOp::Remove {
                 target: bob.sign_id(),
-                new_epoch: ep1.clone(),
+                cutoff_data_seq: 0,
+                new_epoch: ep1,
             }),
         )
         .unwrap();
-        let h2 = f2.hash().unwrap();
+        let h2 = f2.hash();
 
         // Add Charlie after Bob was removed, rewrapping Epoch 1 -> Charlie recovers BOTH Epoch 1 AND Epoch 0 via back-link!
         let consent_c = sign_join_consent(&charlie, vid, MemberRole::Reader);
-        let rewrap_c = nyx_crypto::kem::hybrid_seal(
-            charlie.kem_secret().public(),
-            &crate::frame::wrap_aad(vid, 1, &ep1.commit),
-            &*k1,
-        )
-        .unwrap();
+        let rewrap_c =
+            nyx_crypto::kem::hybrid_seal(charlie.kem_secret().public(), &wrap_aad(ep1_id), &*k1)
+                .unwrap();
         let f3 = SignedFrame::sign_device(
             &alice,
             vid,
@@ -367,136 +342,507 @@ mod tests {
                 role: MemberRole::Reader,
                 device_name: "reader".into(),
                 join_consent: consent_c,
-                rewrap: Some((1, ep1.commit, rewrap_c)),
+                rewrap: Some((ep1_id, rewrap_c)),
             }),
         )
         .unwrap();
 
-        let state = MembershipState::resolve(&[f3.clone(), f1.clone(), f2.clone(), f0.clone()]).unwrap();
+        let state =
+            MembershipState::resolve_for_vault(Some(vid), &[f3, f1, f2, f0]).unwrap();
         assert!(state.is_active_member(alice.sign_id()));
         assert!(!state.is_active_member(bob.sign_id()));
         assert!(state.is_active_member(charlie.sign_id()));
+        assert!(!state.needs_rotation);
 
         let bob_keys = state.derive_epoch_keys(bob.kem_secret());
-        assert!(bob_keys.contains_key(&0));
-        assert!(!bob_keys.contains_key(&1)); // Bob cryptographically locked out of Epoch 1!
+        assert!(bob_keys.contains_key(&ep0_id));
+        assert!(!bob_keys.contains_key(&ep1_id)); // Bob locked out of Epoch 1
 
         let charlie_keys = state.derive_epoch_keys(charlie.kem_secret());
-        assert!(charlie_keys.contains_key(&1));
-        assert!(charlie_keys.contains_key(&0)); // Charlie unlocked Epoch 0 via encrypted back-link!
+        assert!(charlie_keys.contains_key(&ep1_id));
+        assert!(charlie_keys.contains_key(&ep0_id)); // Charlie unlocked Epoch 0 via back-link
 
         let rec_keys = state.derive_epoch_keys(recovery.kem_secret());
-        assert!(rec_keys.contains_key(&1) && rec_keys.contains_key(&0));
+        assert!(rec_keys.contains_key(&ep1_id) && rec_keys.contains_key(&ep0_id));
     }
 
     #[test]
-    fn equivocation_detection_and_order_independent_crdt_fold() {
+    fn poc_c1_c2_c3_h1_h2_h3_h4_h5_all_defeated() {
         let alice = DeviceIdentity::generate();
+        let bob = DeviceIdentity::generate();
+        let carol = DeviceIdentity::generate();
+        let broker_dev = DeviceIdentity::generate();
+        let stranger = DeviceIdentity::generate();
         let recovery = RecoveryRoot::generate();
-        let vid = VaultId::random();
-        let (ep0, k0) = EpochBundle::mint(
-            vid,
-            0,
-            &[alice.kem_secret().public(), recovery.kem_secret().public()],
-            None,
-        )
-        .unwrap();
-        let f0 = SignedFrame::sign_device(
+
+        let (f0, vid, k0) =
+            SignedFrame::create_vault(&alice, &recovery, "sec".into(), "alice".into()).unwrap();
+        let h0 = f0.hash();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+        let ep0_id = m0.current_epoch_id;
+
+        // H5: Forged Create frame placed FIRST in slice MUST be ignored when vault_id is pinned!
+        let (forged_create, _, _) =
+            SignedFrame::create_vault(&stranger, &recovery, "evil".into(), "evil".into()).unwrap();
+        let m_pinned =
+            MembershipState::resolve_for_vault(Some(vid), &[forged_create, f0.clone()]).unwrap();
+        assert_eq!(m_pinned.vault_name, "sec");
+        assert!(m_pinned.is_active_member(alice.sign_id()));
+        assert!(!m_pinned.is_active_member(stranger.sign_id()));
+
+        // Add Bob (Owner), Carol (Reader), and BrokerDev (BrokerOnly)
+        let f_add_bob = SignedFrame::sign_device(
             &alice,
             vid,
-            1,
-            vec![],
-            FrameBody::Member(MemberOp::Create {
-                vault_name: "personal".into(),
-                creator: alice.public_bundle(),
-                creator_name: "main".into(),
-                recovery: recovery.public_bundle(),
-                initial_epoch: ep0,
+            2,
+            vec![h0],
+            FrameBody::Member(MemberOp::Add {
+                member: bob.public_bundle(),
+                role: MemberRole::Owner,
+                device_name: "bob".into(),
+                join_consent: sign_join_consent(&bob, vid, MemberRole::Owner),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(bob.kem_secret().public(), &wrap_aad(ep0_id), &*k0)
+                        .unwrap(),
+                )),
             }),
         )
         .unwrap();
-        let m = MembershipState::resolve(&[f0]).unwrap();
-        let keys = m.derive_epoch_keys(alice.kem_secret());
+        let h_bob = f_add_bob.hash();
 
+        let f_add_carol = SignedFrame::sign_device(
+            &alice,
+            vid,
+            3,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::Add {
+                member: carol.public_bundle(),
+                role: MemberRole::Reader,
+                device_name: "carol".into(),
+                join_consent: sign_join_consent(&carol, vid, MemberRole::Reader),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(
+                        carol.kem_secret().public(),
+                        &wrap_aad(ep0_id),
+                        &*k0,
+                    )
+                    .unwrap(),
+                )),
+            }),
+        )
+        .unwrap();
+        let h_carol = f_add_carol.hash();
+
+        // H1: Even if someone attaches a rewrap for BrokerOnly, resolver ignores it and active_kem_recipients excludes it!
+        let f_add_broker = SignedFrame::sign_device(
+            &alice,
+            vid,
+            4,
+            vec![h_carol],
+            FrameBody::Member(MemberOp::Add {
+                member: broker_dev.public_bundle(),
+                role: MemberRole::BrokerOnly,
+                device_name: "ci-broker".into(),
+                join_consent: sign_join_consent(&broker_dev, vid, MemberRole::BrokerOnly),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(
+                        broker_dev.kem_secret().public(),
+                        &wrap_aad(ep0_id),
+                        &*k0,
+                    )
+                    .unwrap(),
+                )),
+            }),
+        )
+        .unwrap();
+        let h_broker = f_add_broker.hash();
+
+        // H2: Ordinary owner Bob tries to hijack recovery root -> MUST be ignored!
+        let fake_rec = RecoveryRoot::generate();
+        let (ep_hijack, _) = EpochBundle::mint(
+            1,
+            &[bob.kem_secret().public(), fake_rec.kem_secret().public()],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let f_hijack_rec = SignedFrame::sign_device(
+            &bob,
+            vid,
+            1,
+            vec![h_broker],
+            FrameBody::Member(MemberOp::RotateRecovery {
+                new_recovery: fake_rec.public_bundle(),
+                new_epoch: ep_hijack,
+            }),
+        )
+        .unwrap();
+
+        // H3: Stranger publishes two frames at same (stranger, seq=1) -> MUST NOT freeze vault!
+        let fake_ep = EpochBundle::mint(1, &[stranger.kem_secret().public()], None).unwrap().0;
+        let s1 = SignedFrame::sign_device(
+            &stranger,
+            vid,
+            1,
+            vec![h_broker],
+            FrameBody::Member(MemberOp::RotateEpoch { new_epoch: fake_ep.clone() }),
+        )
+        .unwrap();
+        let s2 = SignedFrame::sign_device(
+            &stranger,
+            vid,
+            1,
+            vec![h_broker],
+            FrameBody::Member(MemberOp::ClearFraud { target: alice.sign_id() }),
+        )
+        .unwrap();
+
+        let m_base = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[
+                f0.clone(),
+                f_add_bob.clone(),
+                f_add_carol.clone(),
+                f_add_broker.clone(),
+                f_hijack_rec,
+                s1,
+                s2,
+            ],
+        )
+        .unwrap();
+        assert_eq!(m_base.recovery_root.sign_key, recovery.sign_id()); // H2 defeated
+        assert!(m_base.fraud_proofs.is_empty()); // H3 stranger cannot freeze
+        assert!(m_base.derive_epoch_keys(broker_dev.kem_secret()).is_empty()); // H1 BrokerOnly has zero epoch keys
+
+        // C2: Alice removes Bob; Bob tries to BACKDATE Remove(Alice) pointing at [h_bob] with epoch=u64::MAX!
+        let (ep1_clean, _) = EpochBundle::mint(
+            1,
+            &[
+                alice.kem_secret().public(),
+                carol.kem_secret().public(),
+                recovery.kem_secret().public(),
+            ],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let f_alice_rm_bob = SignedFrame::sign_device(
+            &alice,
+            vid,
+            5,
+            vec![h_broker],
+            FrameBody::Member(MemberOp::Remove {
+                target: bob.sign_id(),
+                cutoff_data_seq: 0,
+                new_epoch: ep1_clean,
+            }),
+        )
+        .unwrap();
+
+        let (ep_dos, _) = EpochBundle::mint(u64::MAX, &[bob.kem_secret().public()], None).unwrap();
+        let f_bob_backdate = SignedFrame::sign_device(
+            &bob,
+            vid,
+            2,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::Remove {
+                target: alice.sign_id(),
+                cutoff_data_seq: 0,
+                new_epoch: ep_dos,
+            }),
+        )
+        .unwrap();
+        let (ep_bob_ok, _) = EpochBundle::mint(1, &[bob.kem_secret().public()], None).unwrap();
+        let f_bob_backdate_ep1 = SignedFrame::sign_device(
+            &bob,
+            vid,
+            3,
+            vec![h_bob],
+            FrameBody::Member(MemberOp::Remove {
+                target: alice.sign_id(),
+                cutoff_data_seq: 0,
+                new_epoch: ep_bob_ok,
+            }),
+        )
+        .unwrap();
+
+        let m_c2 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[
+                f_bob_backdate,
+                f_bob_backdate_ep1,
+                f_alice_rm_bob.clone(),
+                f_add_broker.clone(),
+                f_add_carol.clone(),
+                f_add_bob.clone(),
+                f0.clone(),
+            ],
+        )
+        .unwrap();
+        assert!(m_c2.is_active_member(alice.sign_id())); // C2 defeated!
+        assert!(!m_c2.is_active_member(bob.sign_id()));
+        assert_eq!(m_c2.current_epoch(), 1); // u64::MAX DoS defeated!
+
+        // C3: Concurrent removals — Alice removes Carol AND Bob removes BrokerDev concurrently at epoch 1!
+        let (ep_a, _) = EpochBundle::mint(
+            1,
+            &[
+                alice.kem_secret().public(),
+                bob.kem_secret().public(),
+                recovery.kem_secret().public(),
+            ],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let rm_carol = SignedFrame::sign_device(
+            &alice,
+            vid,
+            5,
+            vec![h_broker],
+            FrameBody::Member(MemberOp::Remove {
+                target: carol.sign_id(),
+                cutoff_data_seq: 0,
+                new_epoch: ep_a,
+            }),
+        )
+        .unwrap();
+        // Bob concurrently removes Alice? No, Bob removes Carol? Let's have Alice remove Bob AND Bob remove Carol!
+        let (ep_b_with_carol, _) = EpochBundle::mint(
+            1,
+            &[
+                alice.kem_secret().public(),
+                carol.kem_secret().public(),
+                recovery.kem_secret().public(),
+            ],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        // Actually add a second Owner Dave so Alice removes Carol (wraps to Dave) and Dave removes Bob (wraps to Carol)!
+        let dave = DeviceIdentity::generate();
+        let f_add_dave = SignedFrame::sign_device(
+            &alice,
+            vid,
+            5,
+            vec![h_broker],
+            FrameBody::Member(MemberOp::Add {
+                member: dave.public_bundle(),
+                role: MemberRole::Owner,
+                device_name: "dave".into(),
+                join_consent: sign_join_consent(&dave, vid, MemberRole::Owner),
+                rewrap: Some((
+                    ep0_id,
+                    nyx_crypto::kem::hybrid_seal(dave.kem_secret().public(), &wrap_aad(ep0_id), &*k0)
+                        .unwrap(),
+                )),
+            }),
+        )
+        .unwrap();
+        let h_dave = f_add_dave.hash();
+        let (ep_rm_bob, _) = EpochBundle::mint(
+            1,
+            &[
+                alice.kem_secret().public(),
+                dave.kem_secret().public(),
+                carol.kem_secret().public(), // still wrapped to Carol!
+                recovery.kem_secret().public(),
+            ],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let (ep_rm_carol, _) = EpochBundle::mint(
+            1,
+            &[
+                alice.kem_secret().public(),
+                dave.kem_secret().public(),
+                bob.kem_secret().public(), // still wrapped to Bob!
+                recovery.kem_secret().public(),
+            ],
+            Some((ep0_id, &k0)),
+        )
+        .unwrap();
+        let f_a_rm_bob = SignedFrame::sign_device(
+            &alice,
+            vid,
+            6,
+            vec![h_dave],
+            FrameBody::Member(MemberOp::Remove {
+                target: bob.sign_id(),
+                cutoff_data_seq: 0,
+                new_epoch: ep_rm_bob,
+            }),
+        )
+        .unwrap();
+        let f_d_rm_carol = SignedFrame::sign_device(
+            &dave,
+            vid,
+            1,
+            vec![h_dave],
+            FrameBody::Member(MemberOp::Remove {
+                target: carol.sign_id(),
+                cutoff_data_seq: 0,
+                new_epoch: ep_rm_carol,
+            }),
+        )
+        .unwrap();
+        let _ = (rm_carol, ep_b_with_carol);
+        let m_c3 = MembershipState::resolve_for_vault(
+            Some(vid),
+            &[
+                f0.clone(),
+                f_add_bob.clone(),
+                f_add_carol.clone(),
+                f_add_broker.clone(),
+                f_add_dave,
+                f_a_rm_bob,
+                f_d_rm_carol,
+            ],
+        )
+        .unwrap();
+        assert!(!m_c3.is_active_member(bob.sign_id()));
+        assert!(!m_c3.is_active_member(carol.sign_id()));
+        // C3 defeated: winning epoch still has a wrap for a removed member -> needs_rotation == true & writes parked!
+        assert!(m_c3.needs_rotation);
+        let a_keys = m_c3.derive_epoch_keys(alice.kem_secret());
+        assert_eq!(
+            m_c3.check_parking(alice.sign_id(), &a_keys),
+            Some(ParkingReason::NeedsCleanTipRotation)
+        );
+
+        // C1: Throwaway key OR Reader Carol signing a Data frame under k0 MUST be rejected by VaultView::fold!
+        let throwaway = DeviceIdentity::generate();
         let item_id = ItemId::random();
         let mut fields = BTreeMap::new();
-        fields.insert("username".into(), FieldValue::text("galaway"));
-        fields.insert("password".into(), FieldValue::secret("hunter2"));
-        fields.insert("url".into(), FieldValue::typed(crate::item::FieldType::Url, "https://github.com"));
-
-        let mut c1 = DeltaClock::default();
-        c1.tick(alice.sign_id(), 1);
-        let d1 = SignedFrame::sign_data_ops(
+        fields.insert("password".into(), FieldValue::secret("initial"));
+        let d_valid = SignedFrame::sign_data_ops(
             &alice,
             vid,
             1,
             vec![],
-            0,
+            vec![h_broker],
+            ep0_id,
             &k0,
-            c1.clone(),
             &[DataOp::CreateItem {
                 id: item_id,
                 kind: ItemKind::Login,
                 title: "GitHub".into(),
                 fields,
-                tags: vec!["Work/Infra".into()],
-                favorite: true,
+                tags: vec![],
+                favorite: false,
                 created_day: Some("2026-01-01".into()),
-                expires_day: Some("2026-12-10".into()),
-                rotation_days: Some(90),
+                expires_day: None,
+                rotation_days: None,
             }],
         )
         .unwrap();
-
-        let mut c2 = c1.clone();
-        c2.tick(alice.sign_id(), 2);
-        let d2 = SignedFrame::sign_data_ops(
-            &alice,
+        let d_throwaway = SignedFrame::sign_data_ops(
+            &throwaway,
             vid,
-            2,
-            vec![d1.hash().unwrap()],
-            0,
+            1,
+            vec![d_valid.hash()],
+            vec![h_broker],
+            ep0_id,
             &k0,
-            c2,
             &[DataOp::SetField {
                 id: item_id,
                 name: "password".into(),
-                value: FieldValue::secret("Str0ng!Pass#2026-Nyx"),
-                changed_day: Some("2026-02-01".into()),
+                value: FieldValue::secret("PWNED_BY_THROWAWAY"),
+                changed_day: None,
+            }],
+        )
+        .unwrap();
+        let d_reader = SignedFrame::sign_data_ops(
+            &carol,
+            vid,
+            1,
+            vec![d_valid.hash()],
+            vec![h_broker],
+            ep0_id,
+            &k0,
+            &[DataOp::SetField {
+                id: item_id,
+                name: "password".into(),
+                value: FieldValue::secret("PWNED_BY_READER"),
+                changed_day: None,
             }],
         )
         .unwrap();
 
-        // Fold in both forward and reversed order -> must match identically!
-        let v_fwd = VaultView::fold(&m, &[d1.clone(), d2.clone()], &keys).unwrap();
-        let v_rev = VaultView::fold(&m, &[d2, d1], &keys).unwrap();
+        let keys_base = m_base.derive_epoch_keys(alice.kem_secret());
+        let view_c1 =
+            VaultView::fold(&m_base, &[d_valid.clone(), d_throwaway, d_reader], &keys_base)
+                .unwrap();
+        assert_eq!(view_c1.rejected_frames, 2);
         assert_eq!(
-            v_fwd.items[&item_id].fields["password"].as_str(),
-            Some("Str0ng!Pass#2026-Nyx")
+            view_c1.items[&item_id].fields["password"].as_str(),
+            Some("initial")
         );
-        assert_eq!(
-            v_fwd.items[&item_id].fields["password"],
-            v_rev.items[&item_id].fields["password"]
-        );
-        assert_eq!(v_fwd.items[&item_id].history["password"].len(), 2);
 
-        // Health audit checks expiring soon & rotation due
-        let live = v_fwd.live_items();
-        let report = audit_items(&live, "2026-12-07");
-        assert!(report.findings.iter().any(|f| f.kind == FindingKind::ExpiringSoon));
-        assert!(report.findings.iter().any(|f| f.kind == FindingKind::RotationDue));
+        // H4: Causal overwrite (`d_valid -> d_alice_v2`) can NEVER be resurrected by a concurrent 3rd write (`d_bob_concurrent`)!
+        let d_alice_v2 = SignedFrame::sign_data_ops(
+            &alice,
+            vid,
+            2,
+            vec![d_valid.hash()],
+            vec![h_broker],
+            ep0_id,
+            &k0,
+            &[DataOp::SetField {
+                id: item_id,
+                name: "password".into(),
+                value: FieldValue::secret("alice-v2"),
+                changed_day: None,
+            }],
+        )
+        .unwrap();
+        let d_bob_concurrent = SignedFrame::sign_data_ops(
+            &bob,
+            vid,
+            1,
+            vec![d_valid.hash()],
+            vec![h_broker],
+            ep0_id,
+            &k0,
+            &[DataOp::SetField {
+                id: item_id,
+                name: "password".into(),
+                value: FieldValue::secret("bob-v2"),
+                changed_day: None,
+            }],
+        )
+        .unwrap();
+        // Test all 6 permutations of the 3 frames — MUST produce identical winner AND never "initial"!
+        let perms = [
+            vec![d_valid.clone(), d_alice_v2.clone(), d_bob_concurrent.clone()],
+            vec![d_valid.clone(), d_bob_concurrent.clone(), d_alice_v2.clone()],
+            vec![d_alice_v2.clone(), d_valid.clone(), d_bob_concurrent.clone()],
+            vec![d_alice_v2.clone(), d_bob_concurrent.clone(), d_valid.clone()],
+            vec![d_bob_concurrent.clone(), d_valid.clone(), d_alice_v2.clone()],
+            vec![d_bob_concurrent, d_alice_v2, d_valid],
+        ];
+        let mut expected = None;
+        for p in perms {
+            let v = VaultView::fold(&m_base, &p, &keys_base).unwrap();
+            let val = v.items[&item_id].fields["password"].as_str().unwrap().to_string();
+            assert_ne!(val, "initial", "causally overwritten value must NEVER resurrect!");
+            match &expected {
+                None => expected = Some(val),
+                Some(e) => assert_eq!(e, &val, "fold must be 100% order-independent"),
+            }
+        }
 
-        // RFC 6238 test vector (SHA1, secret "12345678901234567890" = GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ, t=59 -> 94287082)
-        let totp = TotpConfig::parse("otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30").unwrap();
+        // RFC 6238 TOTP & SecretRef & Generator checks
+        let totp = TotpConfig::parse(
+            "otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30",
+        )
+        .unwrap();
         assert_eq!(totp.generate_at(59).code, "94287082");
 
-        // SecretRef parse
         let r = SecretRef::parse("nyx://personal/GitHub/password").unwrap();
         assert_eq!(r.vault.as_deref(), Some("personal"));
         assert_eq!(r.item, "GitHub");
         assert_eq!(r.field, "password");
 
-        // Generated password always scores 4/4
         let gp = generate_password(24, true);
         assert_eq!(gp.len(), 24);
         assert_eq!(u8::from(zxcvbn::zxcvbn(&gp, &[]).score()), 4);

@@ -1,73 +1,94 @@
 #![forbid(unsafe_code)]
 
-//! Clockless deterministic CRDT folding for `Data` frames and `nyx://` secret reference parsing.
+//! Clockless, DAG-causal CRDT folding fixing C1 and H4:
+//! - Rejects any author who was not an Owner/Editor as-of the frame's `member_heads` (or past removal cutoff)
+//! - Derives causality strictly from verified `parents: Vec<FrameHash>` DAG (no trusted embedded clock!)
+//! - Merges every LWW register via maximal causal frontier + ONE strict total order `(frame_hash, op_index)`
+//!   so causally overwritten values can NEVER resurrect and `sort_by` is mathematically guaranteed transitive.
 
-use crate::frame::{DeltaClock, FrameBody, FrameHash, SignedFrame, VaultId};
-use crate::item::{DataOp, FieldRevision, FieldValue, ItemId, ItemView, normalize_tag};
+use crate::frame::{EpochId, FrameBody, FrameHash, FramePayload, SignedFrame, VaultId};
+use crate::item::{DataOp, FieldRevision, FieldValue, ItemId, ItemKind, ItemView, normalize_tag};
 use crate::membership::MembershipState;
 use crate::{CoreError, Result};
 use nyx_crypto::keys::KeyId;
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
-/// Total causal rank for LWW registers without wall clocks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OpOrder {
-    clock: DeltaClock,
-    author: KeyId,
-    seq: u64,
-    frame_hash: FrameHash,
+/// Unique coordinate of an operation within the verified Data DAG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct OpId {
+    frame: FrameHash,
     op_index: usize,
 }
 
-impl OpOrder {
-    fn beats(&self, current: &Self) -> bool {
-        if self.clock.dominates(&current.clock) {
-            return true;
+/// Causal LWW register storing the maximal (concurrent) causal frontier.
+/// Eliminates non-transitivity completely: any op with a causal descendant is dropped,
+/// and remaining concurrent ops break ties via ONE strict total order `OpId`.
+struct CausalRegister<T> {
+    entries: Vec<(OpId, T)>,
+}
+
+impl<T> Default for CausalRegister<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
         }
-        if current.clock.dominates(&self.clock) {
-            return false;
-        }
-        // Concurrent: deterministic total tie-break.
-        (self.author, self.seq, self.frame_hash, self.op_index)
-            > (current.author, current.seq, current.frame_hash, current.op_index)
     }
 }
 
-struct Register<T> {
-    value: T,
-    order: OpOrder,
-}
-
-impl<T> Register<T> {
-    fn new(value: T, order: OpOrder) -> Self {
-        Self { value, order }
+impl<T: Clone> CausalRegister<T> {
+    fn insert(&mut self, id: OpId, val: T) {
+        self.entries.push((id, val));
     }
 
-    fn update(&mut self, value: T, order: OpOrder) -> bool {
-        if order.beats(&self.order) {
-            self.value = value;
-            self.order = order;
-            true
-        } else {
-            false
+    fn resolve(
+        &self,
+        ancestors: &BTreeMap<FrameHash, BTreeSet<FrameHash>>,
+    ) -> Option<T> {
+        if self.entries.is_empty() {
+            return None;
         }
+        // Keep only maximal elements: drop `a` if any `b` causally dominates `a`.
+        let mut best: Option<&(OpId, T)> = None;
+        for cand in &self.entries {
+            let dominated = self.entries.iter().any(|other| {
+                if other.0 == cand.0 {
+                    return false;
+                }
+                if other.0.frame == cand.0.frame {
+                    other.0.op_index > cand.0.op_index
+                } else {
+                    ancestors
+                        .get(&other.0.frame)
+                        .is_some_and(|anc| anc.contains(&cand.0.frame))
+                }
+            });
+            if dominated {
+                continue;
+            }
+            best = match best {
+                None => Some(cand),
+                Some(cur) if cand.0 > cur.0 => Some(cand),
+                Some(cur) => Some(cur),
+            };
+        }
+        best.map(|(_, v)| v.clone())
     }
 }
 
 struct ItemAccumulator {
     id: ItemId,
-    kind: crate::item::ItemKind,
-    title: Register<String>,
-    fields: BTreeMap<String, Register<Option<FieldValue>>>,
-    history: BTreeMap<String, Vec<(OpOrder, FieldRevision)>>,
-    favorite: Register<bool>,
-    tag_added: BTreeMap<String, BTreeMap<[u8; 8], String>>, // folded -> (token -> display)
+    kind: ItemKind,
+    title: CausalRegister<String>,
+    fields: BTreeMap<String, CausalRegister<Option<FieldValue>>>,
+    history: BTreeMap<String, Vec<(OpId, FieldRevision)>>,
+    favorite: CausalRegister<bool>,
+    tag_added: BTreeMap<String, BTreeMap<[u8; 8], String>>,
     tag_removed: BTreeMap<String, BTreeSet<[u8; 8]>>,
-    deleted: Register<(bool, Option<String>)>,
-    password_changed: Register<Option<String>>,
-    lifecycle: Register<(Option<String>, Option<u32>)>,
-    ignored: BTreeMap<String, Register<Option<[u8; 32]>>>,
+    deleted: CausalRegister<(bool, Option<String>)>,
+    password_changed: CausalRegister<Option<String>>,
+    lifecycle: CausalRegister<(Option<String>, Option<u32>)>,
+    ignored: BTreeMap<String, CausalRegister<Option<[u8; 32]>>>,
 }
 
 /// Folded vault state ready for queries, health checks, and secret brokering.
@@ -76,82 +97,94 @@ pub struct VaultView {
     pub vault_id: VaultId,
     pub vault_name: String,
     pub items: BTreeMap<ItemId, ItemView>,
-    pub clock: DeltaClock,
+    pub max_author_seq: BTreeMap<KeyId, u64>,
     pub heads: BTreeSet<FrameHash>,
     pub undecrypted_frames: usize,
+    pub rejected_frames: usize,
 }
 
 impl VaultView {
     /// Deterministically fold encrypted `Data` frames under resolved `MembershipState` and unlocked epoch keys.
-    /// Completely order-independent: shuffling `data_frames` always produces the identical `VaultView`.
+    /// Completely order-independent: any permutation of `data_frames` produces the identical `VaultView`.
     pub fn fold(
         membership: &MembershipState,
         data_frames: &[SignedFrame],
-        epoch_keys: &BTreeMap<u64, Zeroizing<[u8; 32]>>,
+        epoch_keys: &BTreeMap<EpochId, Zeroizing<[u8; 32]>>,
     ) -> Result<Self> {
-        let mut decoded_frames: Vec<(FrameHash, &SignedFrame, DeltaClock, Vec<DataOp>)> = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut vault_clock = DeltaClock::default();
+        let mut verified: BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)> = BTreeMap::new();
         let mut heads = BTreeSet::new();
         let mut all_parents = BTreeSet::new();
+        let mut max_author_seq: BTreeMap<KeyId, u64> = BTreeMap::new();
         let mut undecrypted = 0usize;
+        let mut rejected = 0usize;
 
         for f in data_frames {
-            if f.payload.vault_id != membership.vault_id {
-                continue;
-            }
-            let FrameBody::Data(ref d) = f.payload.body else {
+            let Ok((h, payload)) = f.verify_and_decode() else {
+                rejected += 1;
                 continue;
             };
-            let h = f.verify()?;
-            if !seen.insert(h) {
+            if payload.vault_id != membership.vault_id {
+                rejected += 1;
                 continue;
             }
-            // Enforce RBAC + anti-equivocation: only Owners/Editors (and RecoveryRoot) not quarantined can write data.
-            if membership.quarantined_authors.contains(&f.payload.author) {
+            let FrameBody::Data(ref d) = payload.body else {
                 continue;
-            }
-            let can_write = membership
-                .role_of(f.payload.author)
-                .is_some_and(|r| r.can_write_items());
-            // Note: historical frames from previously active authors whose epoch we hold still fold,
-            // unless their role is explicitly Reader/BrokerOnly or quarantined.
-            if membership.active_members.contains_key(&f.payload.author) && !can_write {
+            };
+            if verified.contains_key(&h) {
                 continue;
             }
 
-            heads.insert(h);
-            for p in &f.payload.parents {
-                all_parents.insert(*p);
+            // C1: Enforce as-of membership write authorization & removal cutoff!
+            if !membership.can_author_data_at(payload.author, payload.seq, &d.member_heads) {
+                rejected += 1;
+                continue;
             }
 
-            let Some(ek) = epoch_keys.get(&d.epoch) else {
+            // Void data frames at/after an equivocating author's fork seq.
+            if membership
+                .equivocation_seq
+                .get(&payload.author)
+                .is_some_and(|&fs| payload.seq >= fs)
+            {
+                rejected += 1;
+                continue;
+            }
+
+            let Some(ek) = epoch_keys.get(&d.epoch_id) else {
                 undecrypted += 1;
                 continue;
             };
-            let ops = match f.decrypt_data_ops(ek) {
+            let ops = match f.decrypt_data_ops(&payload, ek) {
                 Ok(o) => o,
                 Err(_) => {
                     undecrypted += 1;
                     continue;
                 }
             };
-            vault_clock.merge(&d.clock);
-            vault_clock.tick(f.payload.author, f.payload.seq);
-            decoded_frames.push((h, f, d.clock.clone(), ops));
+
+            heads.insert(h);
+            for p in &payload.parents {
+                all_parents.insert(*p);
+            }
+            let e = max_author_seq.entry(payload.author).or_insert(0);
+            if payload.seq > *e {
+                *e = payload.seq;
+            }
+            verified.insert(h, (payload, ops));
         }
 
         for p in all_parents {
             heads.remove(&p);
         }
 
-        // Canonical sort of frames so creation happens before mutations even in arbitrary arrival order.
-        decoded_frames.sort_by_key(|(h, f, _, _)| (f.payload.seq, f.payload.author, *h));
+        // H4: Compute transitive causal ancestor sets strictly from verified `parents: Vec<FrameHash>`!
+        let (topo_order, ancestors, depth) = compute_data_dag(&verified);
 
         let mut accs: BTreeMap<ItemId, ItemAccumulator> = BTreeMap::new();
 
-        // Pass 1: apply CreateItem ops first so item kind & base registers exist regardless of arrival order.
-        for (h, f, clock, ops) in &decoded_frames {
+        // Pass 1: Process CreateItem ops deterministically in topological order.
+        for &h in &topo_order {
+            let (payload, ops) = &verified[&h];
             for (idx, op) in ops.iter().enumerate() {
                 if let DataOp::CreateItem {
                     id,
@@ -165,79 +198,72 @@ impl VaultView {
                     rotation_days,
                 } = op
                 {
-                    let ord = OpOrder {
-                        clock: clock.clone(),
-                        author: f.payload.author,
-                        seq: f.payload.seq,
-                        frame_hash: *h,
+                    let op_id = OpId {
+                        frame: h,
                         op_index: idx,
                     };
-                    accs.entry(*id).or_insert_with(|| {
-                        let mut f_map = BTreeMap::new();
-                        let mut h_map = BTreeMap::new();
-                        for (k, v) in fields {
-                            f_map.insert(k.clone(), Register::new(Some(v.clone()), ord.clone()));
-                            h_map.insert(
-                                k.clone(),
-                                vec![(
-                                    ord.clone(),
-                                    FieldRevision {
-                                        author: f.payload.author,
-                                        seq: f.payload.seq,
-                                        value: Some(v.clone()),
-                                        changed_day: created_day.clone(),
-                                    },
-                                )],
-                            );
-                        }
-                        let mut tag_added: BTreeMap<String, BTreeMap<[u8; 8], String>> = BTreeMap::new();
-                        for (ti, raw_tag) in tags.iter().enumerate() {
-                            if let Ok((folded, display)) = normalize_tag(raw_tag) {
-                                let mut tok = [0u8; 8];
-                                tok[..6].copy_from_slice(&h.0[..6]);
-                                tok[6..8].copy_from_slice(&(ti as u16).to_le_bytes());
-                                tag_added.entry(folded).or_default().insert(tok, display);
-                            }
-                        }
-                        let pw_day = if fields.contains_key("password") {
-                            created_day.clone()
-                        } else {
-                            None
-                        };
-                        ItemAccumulator {
-                            id: *id,
-                            kind: *kind,
-                            title: Register::new(title.clone(), ord.clone()),
-                            fields: f_map,
-                            history: h_map,
-                            favorite: Register::new(*favorite, ord.clone()),
-                            tag_added,
-                            tag_removed: BTreeMap::new(),
-                            deleted: Register::new((false, None), ord.clone()),
-                            password_changed: Register::new(pw_day, ord.clone()),
-                            lifecycle: Register::new((expires_day.clone(), *rotation_days), ord),
-                            ignored: BTreeMap::new(),
-                        }
+                    let acc = accs.entry(*id).or_insert_with(|| ItemAccumulator {
+                        id: *id,
+                        kind: *kind,
+                        title: CausalRegister::default(),
+                        fields: BTreeMap::new(),
+                        history: BTreeMap::new(),
+                        favorite: CausalRegister::default(),
+                        tag_added: BTreeMap::new(),
+                        tag_removed: BTreeMap::new(),
+                        deleted: CausalRegister::default(),
+                        password_changed: CausalRegister::default(),
+                        lifecycle: CausalRegister::default(),
+                        ignored: BTreeMap::new(),
                     });
+                    acc.title.insert(op_id, title.clone());
+                    acc.favorite.insert(op_id, *favorite);
+                    acc.deleted.insert(op_id, (false, None));
+                    acc.lifecycle
+                        .insert(op_id, (expires_day.clone(), *rotation_days));
+                    for (k, v) in fields {
+                        acc.fields
+                            .entry(k.clone())
+                            .or_default()
+                            .insert(op_id, Some(v.clone()));
+                        acc.history.entry(k.clone()).or_default().push((
+                            op_id,
+                            FieldRevision {
+                                author: payload.author,
+                                seq: payload.seq,
+                                value: Some(v.clone()),
+                                changed_day: created_day.clone(),
+                            },
+                        ));
+                    }
+                    if fields.contains_key("password") {
+                        acc.password_changed.insert(op_id, created_day.clone());
+                    }
+                    for (ti, raw_tag) in tags.iter().enumerate() {
+                        if let Ok((folded, display)) = normalize_tag(raw_tag) {
+                            let mut tok = [0u8; 8];
+                            tok[..6].copy_from_slice(&h.0[..6]);
+                            tok[6..8].copy_from_slice(&(ti as u16).to_le_bytes());
+                            acc.tag_added.entry(folded).or_default().insert(tok, display);
+                        }
+                    }
                 }
             }
         }
 
-        // Pass 2: apply all mutation ops deterministically via LWW/OR-Set rules.
-        for (h, f, clock, ops) in &decoded_frames {
+        // Pass 2: Insert all mutations into causal registers & OR-Sets.
+        for &h in &topo_order {
+            let (payload, ops) = &verified[&h];
             for (idx, op) in ops.iter().enumerate() {
-                let ord = OpOrder {
-                    clock: clock.clone(),
-                    author: f.payload.author,
-                    seq: f.payload.seq,
-                    frame_hash: *h,
+                let op_id = OpId {
+                    frame: h,
                     op_index: idx,
                 };
                 match op {
                     DataOp::CreateItem { .. } => {}
                     DataOp::SetTitle { id, title } => {
                         if let Some(a) = accs.get_mut(id) {
-                            a.title.update(title.clone(), ord);
+                            a.title.insert(op_id, title.clone());
                         }
                     }
                     DataOp::SetField {
@@ -247,57 +273,50 @@ impl VaultView {
                         changed_day,
                     } => {
                         if let Some(a) = accs.get_mut(id) {
+                            a.fields
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(op_id, Some(value.clone()));
                             a.history.entry(name.clone()).or_default().push((
-                                ord.clone(),
+                                op_id,
                                 FieldRevision {
-                                    author: f.payload.author,
-                                    seq: f.payload.seq,
+                                    author: payload.author,
+                                    seq: payload.seq,
                                     value: Some(value.clone()),
                                     changed_day: changed_day.clone(),
                                 },
                             ));
                             if name == "password" && changed_day.is_some() {
-                                a.password_changed.update(changed_day.clone(), ord.clone());
-                            }
-                            match a.fields.get_mut(name) {
-                                Some(reg) => {
-                                    reg.update(Some(value.clone()), ord);
-                                }
-                                None => {
-                                    a.fields
-                                        .insert(name.clone(), Register::new(Some(value.clone()), ord));
-                                }
+                                a.password_changed.insert(op_id, changed_day.clone());
                             }
                         }
                     }
                     DataOp::DeleteField { id, name } => {
                         if let Some(a) = accs.get_mut(id) {
+                            a.fields
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(op_id, None);
                             a.history.entry(name.clone()).or_default().push((
-                                ord.clone(),
+                                op_id,
                                 FieldRevision {
-                                    author: f.payload.author,
-                                    seq: f.payload.seq,
+                                    author: payload.author,
+                                    seq: payload.seq,
                                     value: None,
                                     changed_day: None,
                                 },
                             ));
-                            match a.fields.get_mut(name) {
-                                Some(reg) => {
-                                    reg.update(None, ord);
-                                }
-                                None => {
-                                    a.fields.insert(name.clone(), Register::new(None, ord));
-                                }
-                            }
                         }
                     }
                     DataOp::SetFavorite { id, favorite } => {
                         if let Some(a) = accs.get_mut(id) {
-                            a.favorite.update(*favorite, ord);
+                            a.favorite.insert(op_id, *favorite);
                         }
                     }
                     DataOp::TagAdd { id, tag, token } => {
-                        if let (Some(a), Ok((folded, display))) = (accs.get_mut(id), normalize_tag(tag)) {
+                        if let (Some(a), Ok((folded, display))) =
+                            (accs.get_mut(id), normalize_tag(tag))
+                        {
                             a.tag_added.entry(folded).or_default().insert(*token, display);
                         }
                     }
@@ -320,7 +339,7 @@ impl VaultView {
                     } => {
                         if let Some(a) = accs.get_mut(id) {
                             a.lifecycle
-                                .update((expires_day.clone(), *rotation_days), ord);
+                                .insert(op_id, (expires_day.clone(), *rotation_days));
                         }
                     }
                     DataOp::IgnoreFinding {
@@ -329,62 +348,48 @@ impl VaultView {
                         bound_hash,
                     } => {
                         if let Some(a) = accs.get_mut(id) {
-                            match a.ignored.get_mut(kind) {
-                                Some(reg) => {
-                                    reg.update(Some(*bound_hash), ord);
-                                }
-                                None => {
-                                    a.ignored
-                                        .insert(kind.clone(), Register::new(Some(*bound_hash), ord));
-                                }
-                            }
+                            a.ignored
+                                .entry(kind.clone())
+                                .or_default()
+                                .insert(op_id, Some(*bound_hash));
                         }
                     }
                     DataOp::UnignoreFinding { id, kind } => {
                         if let Some(a) = accs.get_mut(id) {
-                            match a.ignored.get_mut(kind) {
-                                Some(reg) => {
-                                    reg.update(None, ord);
-                                }
-                                None => {
-                                    a.ignored.insert(kind.clone(), Register::new(None, ord));
-                                }
-                            }
+                            a.ignored
+                                .entry(kind.clone())
+                                .or_default()
+                                .insert(op_id, None);
                         }
                     }
                     DataOp::SoftDelete { id, deleted_day } => {
                         if let Some(a) = accs.get_mut(id) {
-                            a.deleted.update((true, deleted_day.clone()), ord);
+                            a.deleted.insert(op_id, (true, deleted_day.clone()));
                         }
                     }
                     DataOp::Restore { id } => {
                         if let Some(a) = accs.get_mut(id) {
-                            a.deleted.update((false, None), ord);
+                            a.deleted.insert(op_id, (false, None));
                         }
                     }
                 }
             }
         }
 
-        // Materialize ItemViews.
+        // Materialize ItemViews using causal frontier resolution and strict total ordering for history.
         let mut items = BTreeMap::new();
         for (id, acc) in accs {
             let mut fields = BTreeMap::new();
             for (k, reg) in acc.fields {
-                if let Some(v) = reg.value {
+                if let Some(Some(v)) = reg.resolve(&ancestors) {
                     fields.insert(k, v);
                 }
             }
             let mut history = BTreeMap::new();
             for (k, mut revs) in acc.history {
-                revs.sort_by(|(a, _), (b, _)| {
-                    if a.beats(b) {
-                        std::cmp::Ordering::Greater
-                    } else if b.beats(a) {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
+                // Strict total order: (DAG depth, frame_hash, op_index) — guaranteed transitive!
+                revs.sort_by_key(|(op_id, _)| {
+                    (depth.get(&op_id.frame).copied().unwrap_or(0), *op_id)
                 });
                 history.insert(k, revs.into_iter().map(|(_, r)| r).collect());
             }
@@ -409,27 +414,31 @@ impl VaultView {
 
             let mut ignored_findings = BTreeMap::new();
             for (k, reg) in acc.ignored {
-                if let Some(bh) = reg.value {
+                if let Some(Some(bh)) = reg.resolve(&ancestors) {
                     ignored_findings.insert(k, bh);
                 }
             }
+
+            let (deleted, deleted_day) = acc.deleted.resolve(&ancestors).unwrap_or((false, None));
+            let (expires_day, rotation_days) =
+                acc.lifecycle.resolve(&ancestors).unwrap_or((None, None));
 
             items.insert(
                 id,
                 ItemView {
                     id: acc.id,
                     kind: acc.kind,
-                    title: acc.title.value,
+                    title: acc.title.resolve(&ancestors).unwrap_or_default(),
                     fields,
                     history,
-                    favorite: acc.favorite.value,
+                    favorite: acc.favorite.resolve(&ancestors).unwrap_or(false),
                     tags,
                     tag_tokens,
-                    deleted: acc.deleted.value.0,
-                    deleted_day: acc.deleted.value.1,
-                    password_changed_day: acc.password_changed.value,
-                    expires_day: acc.lifecycle.value.0,
-                    rotation_days: acc.lifecycle.value.1,
+                    deleted,
+                    deleted_day,
+                    password_changed_day: acc.password_changed.resolve(&ancestors).flatten(),
+                    expires_day,
+                    rotation_days,
                     ignored_findings,
                 },
             );
@@ -439,18 +448,30 @@ impl VaultView {
             vault_id: membership.vault_id,
             vault_name: membership.vault_name.clone(),
             items,
-            clock: vault_clock,
+            max_author_seq,
             heads,
             undecrypted_frames: undecrypted,
+            rejected_frames: rejected,
         })
+    }
+
+    pub fn next_seq(&self, author: KeyId) -> Result<u64> {
+        self.max_author_seq
+            .get(&author)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| CoreError::InvalidFrame("data sequence overflow".into()))
     }
 
     pub fn live_items(&self) -> Vec<&ItemView> {
         let mut list: Vec<&ItemView> = self.items.values().filter(|i| !i.deleted).collect();
         list.sort_by(|a, b| {
-            b.favorite
-                .cmp(&a.favorite)
-                .then_with(|| a.display_label().to_ascii_lowercase().cmp(&b.display_label().to_ascii_lowercase()))
+            b.favorite.cmp(&a.favorite).then_with(|| {
+                a.display_label()
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_label().to_ascii_lowercase())
+            })
         });
         list
     }
@@ -459,7 +480,6 @@ impl VaultView {
         self.items.values().filter(|i| i.deleted).collect()
     }
 
-    /// Resolve a unique live item by exact title (case-insensitive) or hex ID prefix (>= 4 hex chars).
     pub fn find_item(&self, query: &str) -> Result<&ItemView> {
         let q = query.trim();
         let q_lower = q.to_ascii_lowercase();
@@ -487,6 +507,64 @@ impl VaultView {
             }
         }
     }
+}
+
+/// Topological sort, transitive ancestor sets, and DAG depths strictly from verified `parents`.
+fn compute_data_dag(
+    verified: &BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)>,
+) -> (
+    Vec<FrameHash>,
+    BTreeMap<FrameHash, BTreeSet<FrameHash>>,
+    BTreeMap<FrameHash, usize>,
+) {
+    let mut order = Vec::with_capacity(verified.len());
+    let mut placed = BTreeSet::new();
+    let mut ancestors: BTreeMap<FrameHash, BTreeSet<FrameHash>> = BTreeMap::new();
+    let mut depth: BTreeMap<FrameHash, usize> = BTreeMap::new();
+
+    while placed.len() < verified.len() {
+        let mut ready: Vec<FrameHash> = verified
+            .iter()
+            .filter(|(h, (p, _))| {
+                !placed.contains(*h)
+                    && p.parents
+                        .iter()
+                        .all(|par| !verified.contains_key(par) || placed.contains(par))
+            })
+            .map(|(h, _)| *h)
+            .collect();
+
+        if ready.is_empty() {
+            // Break any theoretical hash cycle deterministically by smallest hash.
+            if let Some(&h) = verified.keys().find(|h| !placed.contains(*h)) {
+                ready.push(h);
+            } else {
+                break;
+            }
+        }
+        ready.sort();
+
+        for h in ready {
+            let (p, _) = &verified[&h];
+            let mut anc = BTreeSet::new();
+            let mut d = 0usize;
+            for par in &p.parents {
+                if placed.contains(par) {
+                    anc.insert(*par);
+                    if let Some(pa) = ancestors.get(par) {
+                        anc.extend(pa.iter().copied());
+                    }
+                    d = d.max(depth.get(par).copied().unwrap_or(0) + 1);
+                }
+            }
+            ancestors.insert(h, anc);
+            depth.insert(h, d);
+            placed.insert(h);
+            order.push(h);
+        }
+    }
+
+    (order, ancestors, depth)
 }
 
 /// Parsed `nyx://[vault/]item/field` secret reference.

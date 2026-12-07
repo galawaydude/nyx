@@ -1,16 +1,15 @@
-//! Process hardening (`RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`) and `(pid, start_time)`
-//! process-tree taint verification on Linux.
+//! Process hardening (`RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`), `(pid, start_time)` process-tree
+//! tainting, authenticated broker audit tokens (C5), and Linux loopback TCP socket-owner check (H10).
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 
-/// Identity of a process pinned by both PID and kernel start time (prevents PID reuse attacks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProcId {
     pub pid: u32,
     pub start_time: u64,
 }
 
-/// Disable core dumps and ptrace attachment on the current process.
 pub fn harden_current_process() {
     #[cfg(unix)]
     unsafe {
@@ -26,15 +25,12 @@ pub fn harden_current_process() {
     }
 }
 
-/// Read `(ppid, start_time)` for `pid` from `/proc/<pid>/stat` on Linux.
 #[cfg(target_os = "linux")]
 pub fn read_proc_stat(pid: u32) -> Option<(u32, u64)> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Fields after the last ')' handle comm names containing spaces or parens.
     let close = raw.rfind(')')?;
     let rest = raw.get(close + 2..)?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After ')': index 0 = state, 1 = ppid, ..., 19 = starttime
     let ppid: u32 = fields.get(1)?.parse().ok()?;
     let start_time: u64 = fields.get(19)?.parse().ok()?;
     Some((ppid, start_time))
@@ -45,10 +41,13 @@ pub fn read_proc_stat(_pid: u32) -> Option<(u32, u64)> {
     None
 }
 
-pub fn current_proc_id() -> Option<ProcId> {
-    let pid = std::process::id();
+pub fn proc_id_for_pid(pid: u32) -> Option<ProcId> {
     let (_, start_time) = read_proc_stat(pid)?;
     Some(ProcId { pid, start_time })
+}
+
+pub fn current_proc_id() -> Option<ProcId> {
+    proc_id_for_pid(std::process::id())
 }
 
 pub fn proc_exe_name(pid: u32) -> Option<String> {
@@ -70,7 +69,6 @@ pub fn proc_exe_name(pid: u32) -> Option<String> {
     }
 }
 
-/// Walk `/proc` ancestry from `pid` upwards; returns true if `pid` equals or descends from `ancestor`.
 pub fn is_descendant_of(pid: u32, ancestor: ProcId) -> bool {
     let mut cur = pid;
     for _ in 0..128 {
@@ -88,21 +86,87 @@ pub fn is_descendant_of(pid: u32, ancestor: ProcId) -> bool {
     false
 }
 
+/// On Linux, verify whether a loopback TCP connection from `peer` to `local` belongs to `root`
+/// or one of its descendants by resolving the client socket inode in `/proc/net/tcp` and scanning
+/// matching descendant `/proc/<pid>/fd` entries (H10).
+#[cfg(target_os = "linux")]
+pub fn verify_loopback_peer_in_tree(peer: SocketAddr, local: SocketAddr, root: ProcId) -> bool {
+    let (SocketAddr::V4(p4), SocketAddr::V4(l4)) = (peer, local) else {
+        return false;
+    };
+    let Some(inode) = find_tcp_socket_inode(p4.port(), l4.port()) else {
+        return false;
+    };
+    let needle = format!("socket:[{inode}]");
+    let Ok(proc_dir) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in proc_dir.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if !is_descendant_of(pid, root) {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(link) = std::fs::read_link(fd.path()) {
+                if link.to_string_lossy() == needle {
+                    // Re-verify process identity to defend against mid-check PID reuse.
+                    return is_descendant_of(pid, root);
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn verify_loopback_peer_in_tree(_peer: SocketAddr, _local: SocketAddr, _root: ProcId) -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn find_tcp_socket_inode(client_port: u16, server_port: u16) -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    let want_local = format!("0100007F:{client_port:04X}");
+    let want_remote = format!("0100007F:{server_port:04X}");
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 10 && cols[1] == want_local && cols[2] == want_remote {
+            return cols[9].parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+struct TaintEntry {
+    root: ProcId,
+    audit_token: String,
+}
+
 /// Registry of active tainted `nyx run` roots maintained by the daemon.
-#[derive(Debug, Default)]
+/// Both registration and untainting are strictly bound to `SO_PEERCRED`-verified `ProcId`s (C5).
+#[derive(Default)]
 pub struct TaintTable {
-    runs: BTreeMap<String, ProcId>,
+    runs: BTreeMap<String, TaintEntry>,
 }
 
 impl TaintTable {
-    pub fn register(&mut self, run_id: String, root: ProcId) {
+    pub fn register(&mut self, run_id: String, root: ProcId, audit_token: String) {
         self.prune_dead();
-        self.runs.insert(run_id, root);
+        self.runs.insert(run_id, TaintEntry { root, audit_token });
     }
 
-    /// Only the originating `(pid, start_time)` process can end its own taint entry.
-    pub fn unregister(&mut self, run_id: &str, caller: ProcId) -> bool {
-        if self.runs.get(run_id).is_some_and(|p| *p == caller) {
+    /// Only the exact `SO_PEERCRED`-verified `(pid, start_time)` process that registered `run_id` can end it!
+    pub fn unregister(&mut self, run_id: &str, verified_caller: ProcId) -> bool {
+        if self
+            .runs
+            .get(run_id)
+            .is_some_and(|e| e.root == verified_caller)
+        {
             self.runs.remove(run_id);
             true
         } else {
@@ -110,17 +174,24 @@ impl TaintTable {
         }
     }
 
-    /// Returns true if `caller_pid` is any tainted `nyx run` process or descendant thereof.
+    /// Verify a broker audit token in constant time so tainted children cannot forge audit entries.
+    pub fn verify_audit_token(&mut self, token: &str) -> bool {
+        self.prune_dead();
+        self.runs
+            .values()
+            .any(|e| nyx_crypto::mem::ct_eq(e.audit_token.as_bytes(), token.as_bytes()))
+    }
+
     pub fn is_tainted(&mut self, caller_pid: u32) -> bool {
         self.prune_dead();
         self.runs
             .values()
-            .any(|&root| is_descendant_of(caller_pid, root))
+            .any(|e| is_descendant_of(caller_pid, e.root))
     }
 
     fn prune_dead(&mut self) {
-        self.runs.retain(|_, root| {
-            read_proc_stat(root.pid).is_some_and(|(_, st)| st == root.start_time)
+        self.runs.retain(|_, e| {
+            read_proc_stat(e.root.pid).is_some_and(|(_, st)| st == e.root.start_time)
         });
     }
 }

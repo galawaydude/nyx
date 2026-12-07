@@ -1,16 +1,17 @@
-#![forbid(unsafe_code)]
-
 //! Crash-safe append-only storage engine (`nyx-store`):
-//! - Create-only / append-only / delete-only log & pack files (no in-place overwrites)
-//! - CRC32-framed records with fsync commit boundary and torn-tail truncation
-//! - Immutable checkpoint packs with lockless readers and write-before-delete compaction
-//! - Argon2id-wrapped device root, sealed device metadata, and encrypted activity audit log
+//! - Per-vault exclusive `flock` for writers; lockless readers NEVER truncate
+//! - Single-write CRC32-framed records with fsync + directory fsync
+//! - Writer-only torn-tail recovery (handles zero-filled power-loss tails; mid-log fails closed)
+//! - Immutable checkpoint packs with fail-closed verification
+//! - Generation-bound AEAD device state with newest-to-oldest fallback & hash-chained activity log
 
 pub mod activity;
 pub mod device;
+pub mod lock;
 pub mod log;
 pub mod vault_store;
 
+use std::path::Path;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -35,8 +36,7 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-/// Ensure directory exists with `0700` permissions on Unix.
-pub fn ensure_private_dir(path: &std::path::Path) -> Result<()> {
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -46,12 +46,26 @@ pub fn ensure_private_dir(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Set file permissions to `0600` on Unix.
-pub fn restrict_file_mode(path: &std::path::Path) -> Result<()> {
+pub fn restrict_file_mode(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Fsync a directory so file creations and unlinks are durable across power loss.
+pub fn fsync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        if let Ok(f) = std::fs::File::open(dir) {
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
     }
     Ok(())
 }

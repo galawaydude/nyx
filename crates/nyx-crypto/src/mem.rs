@@ -1,22 +1,76 @@
-//! Memory-hardened secret containers: best-effort `mlock`, constant-time equality,
-//! and guaranteed zeroization on drop.
+//! Memory-hardened secret containers: dedicated anonymous `mmap` pages with
+//! `MADV_DONTDUMP` + `mlock`, constant-time equality, and guaranteed zeroization on drop.
+//!
+//! Dedicated pages ensure `munlock` on drop never unlocks neighboring heap secrets.
 
+use rand_core::RngCore;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Fixed-size secret buffer pinned in RAM (best-effort `mlock`) and wiped on drop.
+/// Fixed-size secret buffer backed by a dedicated page-aligned allocation (`mmap` on Unix)
+/// pinned with `mlock`, excluded from core dumps (`MADV_DONTDUMP`), and zeroized on drop.
 pub struct LockedSecret<const N: usize> {
+    #[cfg(unix)]
+    ptr: *mut u8,
+    #[cfg(unix)]
+    map_len: usize,
+    #[cfg(not(unix))]
     buf: Box<[u8; N]>,
     locked: bool,
 }
 
+// SAFETY: `LockedSecret` exclusively owns its private anonymous mmap allocation.
+unsafe impl<const N: usize> Send for LockedSecret<N> {}
+unsafe impl<const N: usize> Sync for LockedSecret<N> {}
+
 impl<const N: usize> LockedSecret<N> {
+    #[cfg(unix)]
+    pub fn new(mut bytes: [u8; N]) -> Self {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = if page > 0 { page as usize } else { 4096 };
+        let map_len = N.max(1).div_ceil(page_size) * page_size;
+
+        // SAFETY: Anonymous private RW mapping of `map_len` bytes.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert!(
+            raw != libc::MAP_FAILED && !raw.is_null(),
+            "mmap failed for LockedSecret"
+        );
+
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::madvise(raw, map_len, libc::MADV_DONTDUMP);
+        }
+        let locked = unsafe { libc::mlock(raw, map_len) == 0 };
+
+        let ptr = raw.cast::<u8>();
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, N);
+        }
+        bytes.zeroize();
+
+        Self {
+            ptr,
+            map_len,
+            locked,
+        }
+    }
+
+    #[cfg(not(unix))]
     pub fn new(mut bytes: [u8; N]) -> Self {
         let mut buf = Box::new([0u8; N]);
         buf.copy_from_slice(&bytes);
         bytes.zeroize();
-        let locked = Self::try_mlock(buf.as_ptr(), N);
-        Self { buf, locked }
+        Self { buf, locked: false }
     }
 
     pub fn random() -> Self {
@@ -25,6 +79,13 @@ impl<const N: usize> LockedSecret<N> {
         Self::new(raw)
     }
 
+    #[cfg(unix)]
+    pub fn as_bytes(&self) -> &[u8; N] {
+        // SAFETY: `self.ptr` points to at least `N` initialized bytes owned by `self`.
+        unsafe { &*self.ptr.cast::<[u8; N]>() }
+    }
+
+    #[cfg(not(unix))]
     pub fn as_bytes(&self) -> &[u8; N] {
         &self.buf
     }
@@ -32,44 +93,17 @@ impl<const N: usize> LockedSecret<N> {
     pub fn is_mlocked(&self) -> bool {
         self.locked
     }
-
-    #[cfg(unix)]
-    fn try_mlock(ptr: *const u8, len: usize) -> bool {
-        if len == 0 {
-            return false;
-        }
-        // SAFETY: `ptr` points to a valid heap allocation of `len` bytes owned by `Box`.
-        unsafe { libc::mlock(ptr.cast::<libc::c_void>(), len) == 0 }
-    }
-
-    #[cfg(not(unix))]
-    fn try_mlock(_ptr: *const u8, _len: usize) -> bool {
-        false
-    }
-
-    #[cfg(unix)]
-    fn try_munlock(ptr: *const u8, len: usize) {
-        if len > 0 {
-            // SAFETY: `ptr` was previously locked with `mlock` for `len` bytes.
-            unsafe {
-                let _ = libc::munlock(ptr.cast::<libc::c_void>(), len);
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn try_munlock(_ptr: *const u8, _len: usize) {}
 }
 
 impl<const N: usize> Clone for LockedSecret<N> {
     fn clone(&self) -> Self {
-        Self::new(*self.buf)
+        Self::new(*self.as_bytes())
     }
 }
 
 impl<const N: usize> PartialEq for LockedSecret<N> {
     fn eq(&self, other: &Self) -> bool {
-        self.buf.ct_eq(&*other.buf).into()
+        self.as_bytes().ct_eq(other.as_bytes()).into()
     }
 }
 
@@ -83,14 +117,21 @@ impl<const N: usize> std::fmt::Debug for LockedSecret<N> {
 
 impl<const N: usize> Drop for LockedSecret<N> {
     fn drop(&mut self) {
-        self.buf.zeroize();
-        if self.locked {
-            Self::try_munlock(self.buf.as_ptr(), N);
+        #[cfg(unix)]
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(self.ptr, N);
+            slice.zeroize();
+            if self.locked {
+                let _ = libc::munlock(self.ptr.cast::<libc::c_void>(), self.map_len);
+            }
+            let _ = libc::munmap(self.ptr.cast::<libc::c_void>(), self.map_len);
+        }
+        #[cfg(not(unix))]
+        {
+            self.buf.zeroize();
         }
     }
 }
-
-use rand_core::RngCore;
 
 /// Variable-length secret bytes automatically zeroized on drop.
 pub type SecretBytes = Zeroizing<Vec<u8>>;

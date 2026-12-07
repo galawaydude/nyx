@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Canonical signed `NYX1` frames, hybrid PQ epoch bundles, and causal vector clocks.
+//! Canonical signed `NYX1` frames over exact wire bytes, pinned genesis `VaultId`,
+//! hybrid PQ `EpochBundle`s identified by `(epoch, commit)`, and explicit `member_heads`.
 
 use crate::item::DataOp;
 use crate::{CoreError, Result};
@@ -10,22 +11,26 @@ use nyx_crypto::kem::{HybridKemPublic, HybridWrapped, hybrid_seal};
 use nyx_crypto::keys::{DeviceIdentity, KeyId, MemberPublicBundle, RecoveryRoot};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub const FRAME_MAGIC: [u8; 4] = *b"NYX1";
-pub const FRAME_VERSION: u8 = 1;
-const FRAME_SIGN_DOMAIN: &str = "nyx/v1/frame-signature";
-const JOIN_CONSENT_DOMAIN: &str = "nyx/v1/join-consent";
+pub const FRAME_VERSION: u8 = 2;
+const FRAME_SIGN_DOMAIN: &str = "nyx/v2/frame-signature";
+const JOIN_CONSENT_DOMAIN: &str = "nyx/v2/join-consent";
 
+/// Cryptographically pinned vault identifier derived from the genesis `Create` frame hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VaultId(pub [u8; 16]);
 
 impl VaultId {
-    pub fn random() -> Self {
-        let mut b = [0u8; 16];
-        OsRng.fill_bytes(&mut b);
-        Self(b)
+    /// Sentinel value placed inside the genesis `Create` frame before hashing.
+    pub const GENESIS_SENTINEL: Self = Self([0u8; 16]);
+
+    /// Derive the authoritative `VaultId` from the genesis frame's BLAKE3 hash (H5).
+    pub fn from_genesis_hash(hash: FrameHash) -> Self {
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&hash.0[..16]);
+        Self(id)
     }
 
     pub fn to_hex(&self) -> String {
@@ -64,6 +69,13 @@ impl FrameHash {
     }
 }
 
+/// Unique epoch identifier combining epoch number and cryptographic key commitment (C3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EpochId {
+    pub epoch: u64,
+    pub commit: [u8; 32],
+}
+
 /// Role-based access control for shared and agent-scoped vaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum MemberRole {
@@ -73,7 +85,7 @@ pub enum MemberRole {
     Editor,
     /// Read-only access to items and secrets.
     Reader,
-    /// Broker-only access (CI / AI agents): can resolve scoped broker routes, cannot author vault mutations.
+    /// Broker-only access: NEVER receives vault epoch keys directly (H1).
     BrokerOnly,
 }
 
@@ -101,95 +113,69 @@ impl MemberRole {
     }
 }
 
-/// Causal vector clock mapping each author's `KeyId` to highest observed sequence number.
-/// Replaces wall clocks completely so skewed/malicious peers cannot poison merges.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeltaClock(pub BTreeMap<KeyId, u64>);
-
-impl DeltaClock {
-    pub fn tick(&mut self, author: KeyId, seq: u64) {
-        let entry = self.0.entry(author).or_insert(0);
-        if seq > *entry {
-            *entry = seq;
-        }
-    }
-
-    pub fn merge(&mut self, other: &Self) {
-        for (&k, &v) in &other.0 {
-            self.tick(k, v);
-        }
-    }
-
-    /// True if `self` strictly dominates `other` (happens-after).
-    pub fn dominates(&self, other: &Self) -> bool {
-        let mut strictly_greater = false;
-        for (&k, &ov) in &other.0 {
-            let sv = self.0.get(&k).copied().unwrap_or(0);
-            if sv < ov {
-                return false;
-            }
-            if sv > ov {
-                strictly_greater = true;
-            }
-        }
-        if !strictly_greater {
-            for (&k, &sv) in &self.0 {
-                let ov = other.0.get(&k).copied().unwrap_or(0);
-                if sv > ov {
-                    strictly_greater = true;
-                    break;
-                }
-            }
-        }
-        strictly_greater
-    }
-}
-
-/// Hybrid PQ epoch key distribution bundle with key commitment and encrypted predecessor back-link.
+/// Hybrid PQ epoch key distribution bundle with key commitment and explicit predecessor back-link.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct EpochBundle {
     pub epoch: u64,
     pub commit: [u8; 32],
     pub wraps: Vec<HybridWrapped>,
-    /// Predecessor epoch key `K_{epoch-1}` sealed under `K_back(epoch)` so authorized/newly joined
-    /// devices can decrypt historical frames without rewriting logs.
+    /// Explicit predecessor `EpochId` so skipped or concurrent epochs never break back-links.
+    pub prev_epoch: Option<EpochId>,
+    /// Predecessor epoch key sealed under `K_back(epoch, commit)`.
     pub back_link: Option<Vec<u8>>,
 }
 
 impl EpochBundle {
-    pub fn compute_commit(vault_id: VaultId, epoch: u64, epoch_key: &[u8; 32]) -> [u8; 32] {
-        derive_key_parts(
-            "nyx/v1/epoch-commit",
-            &[&vault_id.0, &epoch.to_le_bytes(), epoch_key],
-        )
+    pub fn id(&self) -> EpochId {
+        EpochId {
+            epoch: self.epoch,
+            commit: self.commit,
+        }
     }
 
-    pub fn derive_data_key(vault_id: VaultId, epoch: u64, epoch_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(derive_key_parts(
-            "nyx/v1/epoch-data-key",
-            &[&vault_id.0, &epoch.to_le_bytes(), epoch_key],
-        ))
+    pub fn compute_commit(epoch: u64, epoch_key: &[u8; 32]) -> [u8; 32] {
+        derive_key_parts("nyx/v2/epoch-commit", &[&epoch.to_le_bytes(), epoch_key])
     }
 
-    pub fn derive_backlink_key(vault_id: VaultId, epoch: u64, epoch_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(derive_key_parts(
-            "nyx/v1/epoch-backlink-key",
-            &[&vault_id.0, &epoch.to_le_bytes(), epoch_key],
-        ))
-    }
-
-    /// Mint a brand-new random 256-bit epoch key wrapped to all recipients via Hybrid ML-KEM-768 + X25519.
-    pub fn mint(
+    pub fn derive_data_key(
         vault_id: VaultId,
+        epoch_id: EpochId,
+        epoch_key: &[u8; 32],
+    ) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(derive_key_parts(
+            "nyx/v2/epoch-data-key",
+            &[
+                &vault_id.0,
+                &epoch_id.epoch.to_le_bytes(),
+                &epoch_id.commit,
+                epoch_key,
+            ],
+        ))
+    }
+
+    pub fn derive_backlink_key(
+        epoch_id: EpochId,
+        epoch_key: &[u8; 32],
+    ) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(derive_key_parts(
+            "nyx/v2/epoch-backlink-key",
+            &[&epoch_id.epoch.to_le_bytes(), &epoch_id.commit, epoch_key],
+        ))
+    }
+
+    /// Mint a fresh 256-bit epoch key wrapped to all `recipients` via Hybrid ML-KEM-768 + X25519.
+    pub fn mint(
         epoch: u64,
         recipients: &[&HybridKemPublic],
-        prev_epoch: Option<(u64, &[u8; 32])>,
+        prev: Option<(EpochId, &[u8; 32])>,
     ) -> Result<(Self, Zeroizing<[u8; 32]>)> {
         let mut key = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut *key);
 
-        let commit = Self::compute_commit(vault_id, epoch, &key);
-        let aad = wrap_aad(vault_id, epoch, &commit);
+        let commit = Self::compute_commit(epoch, &key);
+        let id = EpochId { epoch, commit };
+        let aad = wrap_aad(id);
 
         let mut wraps = Vec::with_capacity(recipients.len());
         let mut seen = std::collections::BTreeSet::new();
@@ -200,12 +186,12 @@ impl EpochBundle {
             }
         }
 
-        let back_link = if let Some((prev_ep, prev_key)) = prev_epoch {
-            let bk = Self::derive_backlink_key(vault_id, epoch, &key);
-            let bl_aad = backlink_aad(vault_id, epoch, prev_ep);
-            Some(seal(&bk, &bl_aad, prev_key)?)
+        let (prev_epoch, back_link) = if let Some((prev_id, prev_key)) = prev {
+            let bk = Self::derive_backlink_key(id, &key);
+            let bl_aad = backlink_aad(id, prev_id);
+            (Some(prev_id), Some(seal(&bk, &bl_aad, prev_key)?))
         } else {
-            None
+            (None, None)
         };
 
         Ok((
@@ -213,6 +199,7 @@ impl EpochBundle {
                 epoch,
                 commit,
                 wraps,
+                prev_epoch,
                 back_link,
             },
             key,
@@ -221,57 +208,63 @@ impl EpochBundle {
 
     pub fn unwrap_backlink(
         &self,
-        vault_id: VaultId,
         current_key: &[u8; 32],
-    ) -> Result<Option<(u64, Zeroizing<[u8; 32]>)>> {
-        let Some(ref blob) = self.back_link else {
+    ) -> Result<Option<(EpochId, Zeroizing<[u8; 32]>)>> {
+        let (Some(prev_id), Some(blob)) = (self.prev_epoch, self.back_link.as_ref()) else {
             return Ok(None);
         };
-        if self.epoch == 0 {
-            return Ok(None);
-        }
-        let prev_ep = self.epoch - 1;
-        let bk = Self::derive_backlink_key(vault_id, self.epoch, current_key);
-        let bl_aad = backlink_aad(vault_id, self.epoch, prev_ep);
+        let bk = Self::derive_backlink_key(self.id(), current_key);
+        let bl_aad = backlink_aad(self.id(), prev_id);
         let pt = open(&bk, &bl_aad, blob)?;
         let arr: [u8; 32] = pt
             .as_slice()
             .try_into()
             .map_err(|_| CoreError::InvalidFrame("invalid backlink key size".into()))?;
-        Ok(Some((prev_ep, Zeroizing::new(arr))))
+        Ok(Some((prev_id, Zeroizing::new(arr))))
     }
 }
 
-pub fn wrap_aad(vault_id: VaultId, epoch: u64, commit: &[u8; 32]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(16 + 8 + 32 + 12);
-    aad.extend_from_slice(b"nyx/v1/wrap:");
-    aad.extend_from_slice(&vault_id.0);
-    aad.extend_from_slice(&epoch.to_le_bytes());
-    aad.extend_from_slice(commit);
+pub fn wrap_aad(epoch_id: EpochId) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(12 + 8 + 32);
+    aad.extend_from_slice(b"nyx/v2/wrap:");
+    aad.extend_from_slice(&epoch_id.epoch.to_le_bytes());
+    aad.extend_from_slice(&epoch_id.commit);
     aad
 }
 
-fn backlink_aad(vault_id: VaultId, epoch: u64, prev_epoch: u64) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(16 + 16 + 16);
-    aad.extend_from_slice(b"nyx/v1/backlink:");
-    aad.extend_from_slice(&vault_id.0);
-    aad.extend_from_slice(&epoch.to_le_bytes());
-    aad.extend_from_slice(&prev_epoch.to_le_bytes());
+fn backlink_aad(current: EpochId, prev: EpochId) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(16 + 40 + 40);
+    aad.extend_from_slice(b"nyx/v2/backlink:");
+    aad.extend_from_slice(&current.epoch.to_le_bytes());
+    aad.extend_from_slice(&current.commit);
+    aad.extend_from_slice(&prev.epoch.to_le_bytes());
+    aad.extend_from_slice(&prev.commit);
     aad
 }
 
-fn data_aad(vault_id: VaultId, author: KeyId, seq: u64, epoch: u64) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(12 + 16 + 32 + 8 + 8);
-    aad.extend_from_slice(b"nyx/v1/data:");
+fn data_aad(
+    vault_id: VaultId,
+    author: KeyId,
+    seq: u64,
+    epoch_id: EpochId,
+    member_heads: &[FrameHash],
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(12 + 16 + 32 + 8 + 40 + member_heads.len() * 32);
+    aad.extend_from_slice(b"nyx/v2/data:");
     aad.extend_from_slice(&vault_id.0);
     aad.extend_from_slice(&author.0);
     aad.extend_from_slice(&seq.to_le_bytes());
-    aad.extend_from_slice(&epoch.to_le_bytes());
+    aad.extend_from_slice(&epoch_id.epoch.to_le_bytes());
+    aad.extend_from_slice(&epoch_id.commit);
+    for h in member_heads {
+        aad.extend_from_slice(&h.0);
+    }
     aad
 }
 
 /// Signed membership log operations (`members.log`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub enum MemberOp {
     Create {
         vault_name: String,
@@ -279,6 +272,8 @@ pub enum MemberOp {
         creator_name: String,
         recovery: MemberPublicBundle,
         initial_epoch: EpochBundle,
+        /// Random 16-byte genesis salt so two vaults with identical names get distinct pinned `VaultId`s.
+        genesis_nonce: [u8; 16],
     },
     Add {
         member: MemberPublicBundle,
@@ -286,42 +281,51 @@ pub enum MemberOp {
         device_name: String,
         /// Joiner's signature over `(vault_id || member.sign_key || role)` proving consent.
         join_consent: Vec<u8>,
-        /// Optional epoch rewrap delivering current epoch key to the newly added member.
-        rewrap: Option<(u64, [u8; 32], HybridWrapped)>,
+        /// Optional epoch rewrap (must be `None` for `BrokerOnly` members).
+        rewrap: Option<(EpochId, HybridWrapped)>,
     },
     SetRole {
         target: KeyId,
         role: MemberRole,
     },
-    /// Clean-tip revocation: removes `target` and rotates to a fresh epoch wrapped only to survivors.
+    /// Clean-tip revocation: removes `target`, pins their last accepted data `seq`, and rotates to `epoch + 1`.
     Remove {
         target: KeyId,
+        cutoff_data_seq: u64,
         new_epoch: EpochBundle,
     },
     RotateEpoch {
         new_epoch: EpochBundle,
     },
     Rewrap {
-        epoch: u64,
-        commit: [u8; 32],
+        epoch_id: EpochId,
         wraps: Vec<HybridWrapped>,
     },
+    /// Restricted strictly to `author == current_recovery_root` (H2).
     RotateRecovery {
         new_recovery: MemberPublicBundle,
         new_epoch: EpochBundle,
     },
+    /// Restricted strictly to `author == current_recovery_root` (H3): unparks a vault after equivocation.
+    ClearFraud {
+        target: KeyId,
+    },
 }
 
 /// Encrypted data frame payload (`wal-<n>.log`).
+/// Causality is derived strictly from verified `FramePayload.parents` (no embedded untrusted clock).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct EncryptedDataBody {
-    pub epoch: u64,
-    pub clock: DeltaClock,
+    pub epoch_id: EpochId,
+    /// Membership frontier this data frame was authored against (C1).
+    pub member_heads: Vec<FrameHash>,
     pub ciphertext: Vec<u8>,
 }
 
 /// Checkpoint descriptor referencing an immutable compacted pack.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CheckpointBody {
     pub generation: u64,
     pub pack_hash: [u8; 32],
@@ -329,14 +333,16 @@ pub struct CheckpointBody {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub enum FrameBody {
     Member(MemberOp),
     Data(EncryptedDataBody),
     Checkpoint(CheckpointBody),
 }
 
-/// Unsigned payload hashed & signed to create a canonical `SignedFrame`.
+/// Unsigned payload serialized into `SignedFrame.raw_payload`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FramePayload {
     pub magic: [u8; 4],
     pub version: u8,
@@ -348,26 +354,59 @@ pub struct FramePayload {
 }
 
 impl FramePayload {
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         ciborium::into_writer(self, &mut buf).map_err(|e| CoreError::Codec(e.to_string()))?;
         Ok(buf)
     }
 
-    pub fn hash(&self) -> Result<FrameHash> {
-        let bytes = self.canonical_bytes()?;
-        Ok(FrameHash(hash_32(&bytes)))
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        ciborium::from_reader(bytes).map_err(|e| CoreError::Codec(e.to_string()))
     }
 }
 
-/// A canonical, Ed25519-signed `NYX1` frame.
+/// A canonical, Ed25519-signed `NYX1` frame whose hash & signature bind exact `raw_payload` wire bytes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SignedFrame {
-    pub payload: FramePayload,
+    pub raw_payload: Vec<u8>,
     pub signature: Vec<u8>,
 }
 
 impl SignedFrame {
+    /// Create a pinned genesis `Create` frame and return `(frame, pinned_vault_id, initial_epoch_key)`.
+    pub fn create_vault(
+        creator: &DeviceIdentity,
+        recovery: &RecoveryRoot,
+        vault_name: String,
+        creator_name: String,
+    ) -> Result<(Self, VaultId, Zeroizing<[u8; 32]>)> {
+        let (ep0, k0) = EpochBundle::mint(
+            0,
+            &[creator.kem_secret().public(), recovery.kem_secret().public()],
+            None,
+        )?;
+        let mut genesis_nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut genesis_nonce);
+
+        let frame = Self::sign_device(
+            creator,
+            VaultId::GENESIS_SENTINEL,
+            1,
+            vec![],
+            FrameBody::Member(MemberOp::Create {
+                vault_name,
+                creator: creator.public_bundle(),
+                creator_name,
+                recovery: recovery.public_bundle(),
+                initial_epoch: ep0,
+                genesis_nonce,
+            }),
+        )?;
+        let vid = VaultId::from_genesis_hash(frame.hash());
+        Ok((frame, vid, k0))
+    }
+
     pub fn sign_device(
         device: &DeviceIdentity,
         vault_id: VaultId,
@@ -384,10 +423,10 @@ impl SignedFrame {
             parents,
             body,
         };
-        let raw = payload.canonical_bytes()?;
-        let sig = device.sign(FRAME_SIGN_DOMAIN, &raw);
+        let raw_payload = payload.to_bytes()?;
+        let sig = device.sign(FRAME_SIGN_DOMAIN, &raw_payload);
         Ok(Self {
-            payload,
+            raw_payload,
             signature: sig.to_vec(),
         })
     }
@@ -408,29 +447,30 @@ impl SignedFrame {
             parents,
             body,
         };
-        let raw = payload.canonical_bytes()?;
-        let sig = recovery.sign(FRAME_SIGN_DOMAIN, &raw);
+        let raw_payload = payload.to_bytes()?;
+        let sig = recovery.sign(FRAME_SIGN_DOMAIN, &raw_payload);
         Ok(Self {
-            payload,
+            raw_payload,
             signature: sig.to_vec(),
         })
     }
 
-    /// Build and encrypt a `Data` frame containing one or more causal `DataOp`s.
+    /// Build and encrypt a `Data` frame bound to `member_heads` and `(epoch, commit)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_data_ops(
         device: &DeviceIdentity,
         vault_id: VaultId,
         seq: u64,
         parents: Vec<FrameHash>,
-        epoch: u64,
+        member_heads: Vec<FrameHash>,
+        epoch_id: EpochId,
         epoch_key: &[u8; 32],
-        clock: DeltaClock,
         ops: &[DataOp],
     ) -> Result<Self> {
         let mut pt = Vec::new();
         ciborium::into_writer(ops, &mut pt).map_err(|e| CoreError::Codec(e.to_string()))?;
-        let data_key = EpochBundle::derive_data_key(vault_id, epoch, epoch_key);
-        let aad = data_aad(vault_id, device.sign_id(), seq, epoch);
+        let data_key = EpochBundle::derive_data_key(vault_id, epoch_id, epoch_key);
+        let aad = data_aad(vault_id, device.sign_id(), seq, epoch_id, &member_heads);
         let ciphertext = seal_padded(&data_key, &aad, &pt)?;
         Self::sign_device(
             device,
@@ -438,24 +478,25 @@ impl SignedFrame {
             seq,
             parents,
             FrameBody::Data(EncryptedDataBody {
-                epoch,
-                clock,
+                epoch_id,
+                member_heads,
                 ciphertext,
             }),
         )
     }
 
-    /// Decrypt `DataOp`s from a verified `Data` frame using the epoch key.
-    pub fn decrypt_data_ops(&self, epoch_key: &[u8; 32]) -> Result<Vec<DataOp>> {
-        let FrameBody::Data(ref data) = self.payload.body else {
+    /// Decrypt `DataOp`s from a verified `Data` frame using its `(epoch, commit)` key.
+    pub fn decrypt_data_ops(&self, payload: &FramePayload, epoch_key: &[u8; 32]) -> Result<Vec<DataOp>> {
+        let FrameBody::Data(ref data) = payload.body else {
             return Err(CoreError::InvalidFrame("not a data frame".into()));
         };
-        let data_key = EpochBundle::derive_data_key(self.payload.vault_id, data.epoch, epoch_key);
+        let data_key = EpochBundle::derive_data_key(payload.vault_id, data.epoch_id, epoch_key);
         let aad = data_aad(
-            self.payload.vault_id,
-            self.payload.author,
-            self.payload.seq,
-            data.epoch,
+            payload.vault_id,
+            payload.author,
+            payload.seq,
+            data.epoch_id,
+            &data.member_heads,
         );
         let pt = open_padded(&data_key, &aad, &data.ciphertext)?;
         let ops: Vec<DataOp> =
@@ -463,14 +504,21 @@ impl SignedFrame {
         Ok(ops)
     }
 
-    pub fn verify(&self) -> Result<FrameHash> {
-        if self.payload.magic != FRAME_MAGIC {
+    /// Exact hash over received `raw_payload` wire bytes (never re-encoded).
+    pub fn hash(&self) -> FrameHash {
+        FrameHash(hash_32(&self.raw_payload))
+    }
+
+    /// Verify signature over exact `raw_payload` bytes (using strict Ed25519 verification) and decode payload.
+    pub fn verify_and_decode(&self) -> Result<(FrameHash, FramePayload)> {
+        let payload = FramePayload::from_bytes(&self.raw_payload)?;
+        if payload.magic != FRAME_MAGIC {
             return Err(CoreError::InvalidFrame("bad NYX1 magic".into()));
         }
-        if self.payload.version != FRAME_VERSION {
+        if payload.version != FRAME_VERSION {
             return Err(CoreError::InvalidFrame(format!(
                 "unsupported frame version {}",
-                self.payload.version
+                payload.version
             )));
         }
         let sig: [u8; 64] = self
@@ -478,13 +526,18 @@ impl SignedFrame {
             .as_slice()
             .try_into()
             .map_err(|_| CoreError::InvalidFrame("signature must be 64 bytes".into()))?;
-        let raw = self.payload.canonical_bytes()?;
-        self.payload.author.verify(FRAME_SIGN_DOMAIN, &raw, &sig)?;
-        Ok(FrameHash(hash_32(&raw)))
+        payload
+            .author
+            .verify(FRAME_SIGN_DOMAIN, &self.raw_payload, &sig)?;
+        Ok((self.hash(), payload))
     }
 
-    pub fn hash(&self) -> Result<FrameHash> {
-        self.payload.hash()
+    pub fn verify(&self) -> Result<FrameHash> {
+        Ok(self.verify_and_decode()?.0)
+    }
+
+    pub fn decode_payload(&self) -> Result<FramePayload> {
+        FramePayload::from_bytes(&self.raw_payload)
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
@@ -498,7 +551,8 @@ impl SignedFrame {
     }
 
     pub fn is_member_frame(&self) -> bool {
-        matches!(self.payload.body, FrameBody::Member(_))
+        self.decode_payload()
+            .is_ok_and(|p| matches!(p.body, FrameBody::Member(_)))
     }
 }
 

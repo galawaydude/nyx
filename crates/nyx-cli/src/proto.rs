@@ -7,7 +7,7 @@ use nyx_store::activity::ActivityRow;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -75,17 +75,15 @@ pub enum DaemonRequest {
         refs: Vec<String>,
         purpose: String,
     },
-    RunTaint {
-        run_id: String,
-        pid: u32,
-        start_time: u64,
-    },
+    /// Daemon derives `(pid, start_time)` strictly from `SO_PEERCRED` (C5).
+    RunTaint,
+    /// Daemon verifies caller via `SO_PEERCRED` against registered root (C5).
     RunUntaint {
         run_id: String,
-        pid: u32,
-        start_time: u64,
     },
+    /// Requires `audit_token` issued by `RunTaint` so tainted children cannot forge audit rows.
     RecordBrokerAudit {
+        audit_token: String,
         route_alias: String,
         method: String,
         path: String,
@@ -161,6 +159,10 @@ pub enum DaemonResponse {
         code: String,
         message: String,
     },
+    Tainted {
+        run_id: String,
+        audit_token: String,
+    },
     Status {
         protocol_version: u32,
         initialized: bool,
@@ -203,11 +205,13 @@ pub enum DaemonResponse {
     },
     Activity {
         rows: Vec<ActivityRow>,
+        chain_gaps: usize,
     },
     SyncReport {
         pushed_members: usize,
         pulled_members: usize,
         pushed_data: usize,
         pulled_data: usize,
+        quarantined_objects: usize,
     },
 }

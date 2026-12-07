@@ -1,18 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! Blind object-store remote sync planner (S3 / R2 / WebDAV / local mirror) with
-//! rollback and frame-withholding detection.
-//!
-//! The remote sees ONLY signed, epoch-encrypted `NYX1` frames — never plaintext items,
-//! titles, field names, or cryptographic keys.
+//! Blind object-store remote sync planner (fixes H9):
+//! - Objects are addressed strictly by `BLAKE3(exact_wire_bytes)` and verified on `GET`
+//! - Detects BOTH member AND data rollback/withholding against per-remote `RemoteAnchor`
+//! - Skips & counts corrupt/undecodable objects instead of bricking sync for all devices
 
 use crate::{Result, SyncError};
 use nyx_core::frame::{FrameHash, SignedFrame, VaultId};
+use nyx_crypto::kdf::hash_32;
+use nyx_store::device::RemoteAnchor;
 use nyx_store::vault_store::VaultStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Minimal four-verb blind object store contract (`PUT` create-only, `GET`, `LIST`, `DELETE`).
+/// Minimal four-verb blind object store contract.
 pub trait BlindObjectStore {
     fn put_if_absent(&mut self, key: &str, data: &[u8]) -> Result<bool>;
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
@@ -20,7 +21,6 @@ pub trait BlindObjectStore {
     fn delete(&mut self, key: &str) -> Result<()>;
 }
 
-/// In-memory blind object store (great for tests and deterministic simulation).
 #[derive(Debug, Default, Clone)]
 pub struct MemoryObjectStore {
     objects: BTreeMap<String, Vec<u8>>,
@@ -54,7 +54,6 @@ impl BlindObjectStore for MemoryObjectStore {
     }
 }
 
-/// Directory-backed blind object store (for NAS / synced folders / local blind mirrors).
 pub struct DirObjectStore {
     base: PathBuf,
 }
@@ -128,111 +127,154 @@ pub struct RemoteSyncReport {
     pub pulled_members: usize,
     pub pushed_data: usize,
     pub pulled_data: usize,
+    pub quarantined_objects: usize,
 }
 
-/// Synchronize a `VaultStore` with a blind remote object store, checking rollback anchors
-/// so a malicious remote cannot silently withhold previously observed `members.log` frames.
+/// Synchronize a `VaultStore` with a blind remote object store.
+/// - Keys every object by `BLAKE3(exact_wire_bytes)` and verifies bytes on `GET`.
+/// - Checks BOTH member AND data rollback/withholding against `anchor` (per-remote!).
+/// - Skips corrupt/undecodable objects (incrementing `quarantined_objects`) instead of DoS-ing sync.
 pub fn sync_with_remote<R: BlindObjectStore>(
     store: &VaultStore,
     remote: &mut R,
-    anchor_member_hashes: &mut BTreeSet<FrameHash>,
+    anchor: &mut RemoteAnchor,
 ) -> Result<RemoteSyncReport> {
     let vid: VaultId = store.vault_id();
     let m_prefix = format!("{}/m/", vid.to_hex());
     let d_prefix = format!("{}/d/", vid.to_hex());
     let mut report = RemoteSyncReport::default();
 
-    // 1. Check remote membership listing against known rollback anchor!
+    // 1. Check remote membership AND data listings against anchored exact byte hashes!
     let remote_m_keys: BTreeSet<String> = remote.list(&m_prefix)?.into_iter().collect();
-    for anchored in anchor_member_hashes.iter() {
-        let expected_key = format!("{m_prefix}{}.nyx", anchored.to_hex());
-        if !remote_m_keys.contains(&expected_key) {
-            return Err(SyncError::RemoteRollbackDetected(expected_key));
+    for anchored in &anchor.member_hashes {
+        let expected = format!("{m_prefix}{}.nyx", anchored.to_hex());
+        if !remote_m_keys.contains(&expected) {
+            return Err(SyncError::RemoteRollbackDetected(expected));
         }
     }
 
-    // 2. Pull missing member frames from remote.
-    let mut local_m_set = BTreeSet::new();
-    let local_m = store.read_member_frames()?;
-    for f in &local_m {
-        local_m_set.insert(f.hash()?);
+    let remote_d_keys: BTreeSet<String> = remote.list(&d_prefix)?.into_iter().collect();
+    for anchored in &anchor.data_hashes {
+        let expected = format!("{d_prefix}{}.nyx", anchored.to_hex());
+        if !remote_d_keys.contains(&expected) {
+            return Err(SyncError::RemoteRollbackDetected(expected));
+        }
     }
+
+    // 2. Pull & push member frames addressed by exact wire-byte BLAKE3 hash.
+    let local_m = store.read_member_frames()?;
+    let mut local_m_hashes: BTreeSet<FrameHash> = local_m.iter().map(SignedFrame::hash).collect();
+    let mut known_m_wire: BTreeSet<FrameHash> = anchor.member_hashes.iter().copied().collect();
 
     for key in &remote_m_keys {
-        let Some(hex_h) = key.strip_prefix(&m_prefix).and_then(|s| s.strip_suffix(".nyx")) else {
+        let Some(expected_wire_hash) = parse_key_hash(key, &m_prefix) else {
             continue;
         };
-        if let Ok(bytes) = hex::decode(hex_h) {
-            if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                let fh = FrameHash(arr);
-                if !local_m_set.contains(&fh) {
-                    if let Some(raw) = remote.get(key)? {
-                        let f = SignedFrame::from_bytes(&raw)?;
-                        let actual = f.verify()?;
-                        if actual == fh {
-                            store.append_member_frame(&f)?;
-                            local_m_set.insert(fh);
-                            report.pulled_members += 1;
-                        }
-                    }
-                }
-            }
+        if known_m_wire.contains(&expected_wire_hash) {
+            continue;
         }
+        let Some(raw) = remote.get(key)? else {
+            continue;
+        };
+        if FrameHash(hash_32(&raw)) != expected_wire_hash {
+            report.quarantined_objects += 1;
+            continue;
+        }
+        let Ok(f) = SignedFrame::from_bytes(&raw) else {
+            report.quarantined_objects += 1;
+            continue;
+        };
+        let Ok((fh, payload)) = f.verify_and_decode() else {
+            report.quarantined_objects += 1;
+            continue;
+        };
+        if !matches!(payload.body, nyx_core::frame::FrameBody::Member(_)) {
+            report.quarantined_objects += 1;
+            continue;
+        }
+        let is_pinned_genesis = VaultId::from_genesis_hash(fh) == vid;
+        if payload.vault_id != vid && !is_pinned_genesis {
+            report.quarantined_objects += 1;
+            continue;
+        }
+        if local_m_hashes.insert(fh) {
+            store.append_member_frame(&f)?;
+            report.pulled_members += 1;
+        }
+        known_m_wire.insert(expected_wire_hash);
     }
 
-    // 3. Push local member frames missing from remote.
     for f in &local_m {
-        let h = f.hash()?;
-        let key = format!("{m_prefix}{}.nyx", h.to_hex());
+        let wire = f.to_bytes()?;
+        let wire_hash = FrameHash(hash_32(&wire));
+        let key = format!("{m_prefix}{}.nyx", wire_hash.to_hex());
         if !remote_m_keys.contains(&key) {
-            if remote.put_if_absent(&key, &f.to_bytes()?)? {
+            if remote.put_if_absent(&key, &wire)? {
                 report.pushed_members += 1;
             }
         }
+        known_m_wire.insert(wire_hash);
     }
 
-    // Update rollback anchor with all verified member hashes now known to be on remote.
-    anchor_member_hashes.extend(local_m_set.iter().copied());
-
-    // 4. Sync encrypted data frames.
-    let remote_d_keys: BTreeSet<String> = remote.list(&d_prefix)?.into_iter().collect();
+    // 3. Pull & push encrypted data frames addressed by exact wire-byte BLAKE3 hash.
     let local_d = store.read_data_frames()?;
-    let mut local_d_set = BTreeSet::new();
-    for f in &local_d {
-        local_d_set.insert(f.hash()?);
-    }
+    let mut local_d_hashes: BTreeSet<FrameHash> = local_d.iter().map(SignedFrame::hash).collect();
+    let mut known_d_wire: BTreeSet<FrameHash> = anchor.data_hashes.iter().copied().collect();
 
     for key in &remote_d_keys {
-        let Some(hex_h) = key.strip_prefix(&d_prefix).and_then(|s| s.strip_suffix(".nyx")) else {
+        let Some(expected_wire_hash) = parse_key_hash(key, &d_prefix) else {
             continue;
         };
-        if let Ok(bytes) = hex::decode(hex_h) {
-            if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                let fh = FrameHash(arr);
-                if !local_d_set.contains(&fh) {
-                    if let Some(raw) = remote.get(key)? {
-                        let f = SignedFrame::from_bytes(&raw)?;
-                        let actual = f.verify()?;
-                        if actual == fh {
-                            store.append_data_frame(&f)?;
-                            local_d_set.insert(fh);
-                            report.pulled_data += 1;
-                        }
-                    }
-                }
-            }
+        if known_d_wire.contains(&expected_wire_hash) {
+            continue;
         }
+        let Some(raw) = remote.get(key)? else {
+            continue;
+        };
+        if FrameHash(hash_32(&raw)) != expected_wire_hash {
+            report.quarantined_objects += 1;
+            continue;
+        }
+        let Ok(f) = SignedFrame::from_bytes(&raw) else {
+            report.quarantined_objects += 1;
+            continue;
+        };
+        let Ok((fh, payload)) = f.verify_and_decode() else {
+            report.quarantined_objects += 1;
+            continue;
+        };
+        if payload.vault_id != vid || !matches!(payload.body, nyx_core::frame::FrameBody::Data(_)) {
+            report.quarantined_objects += 1;
+            continue;
+        }
+        if local_d_hashes.insert(fh) {
+            store.append_data_frame(&f)?;
+            report.pulled_data += 1;
+        }
+        known_d_wire.insert(expected_wire_hash);
     }
 
     for f in &local_d {
-        let h = f.hash()?;
-        let key = format!("{d_prefix}{}.nyx", h.to_hex());
+        let wire = f.to_bytes()?;
+        let wire_hash = FrameHash(hash_32(&wire));
+        let key = format!("{d_prefix}{}.nyx", wire_hash.to_hex());
         if !remote_d_keys.contains(&key) {
-            if remote.put_if_absent(&key, &f.to_bytes()?)? {
+            if remote.put_if_absent(&key, &wire)? {
                 report.pushed_data += 1;
             }
         }
+        known_d_wire.insert(wire_hash);
     }
 
+    anchor.member_hashes = known_m_wire.into_iter().collect();
+    anchor.data_hashes = known_d_wire.into_iter().collect();
+
     Ok(report)
+}
+
+fn parse_key_hash(key: &str, prefix: &str) -> Option<FrameHash> {
+    let hex_h = key.strip_prefix(prefix)?.strip_suffix(".nyx")?;
+    let bytes = hex::decode(hex_h).ok()?;
+    let arr: [u8; 32] = bytes.as_slice().try_into().ok()?;
+    Some(FrameHash(arr))
 }

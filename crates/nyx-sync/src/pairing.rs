@@ -1,14 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! 5-word SPAKE2 device pairing protocol (`nyx/pair/1`).
-//!
-//! - Single-use 5-word BIP-39 code (55 bits), 5-minute TTL.
-//! - Burns immediately on a single failed PAKE confirmation (`2^-55` online guess chance).
-//! - Streams verified vault welcome bundle encrypted under the SPAKE2 session key.
+//! 5-word SPAKE2 device pairing protocol (`nyx/pair/2`):
+//! - Role & step-counter bound AEAD AAD prevents message reflection attacks
+//! - Chunked streaming Welcome delivery handles arbitrarily large vaults (H11)
+//! - Never wraps epoch keys to `BrokerOnly` devices (H1)
 
 use crate::{Result, SyncError};
 use nyx_core::frame::{
-    EpochBundle, FrameBody, MemberOp, MemberRole, SignedFrame, VaultId, sign_join_consent, wrap_aad,
+    FrameBody, MemberOp, MemberRole, SignedFrame, VaultId, sign_join_consent, wrap_aad,
 };
 use nyx_core::membership::MembershipState;
 use nyx_crypto::aead::{open, seal};
@@ -20,7 +19,12 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PAIRING_TTL: Duration = Duration::from_secs(300);
-const PAIRING_AAD: &[u8] = b"nyx/v1/pairing-payload";
+const MAX_PAIR_WIRE: usize = 16 * 1024 * 1024;
+const CHUNK_TARGET_BYTES: usize = 4 * 1024 * 1024;
+
+fn pairing_aad(sender: &str, step: u32) -> Vec<u8> {
+    format!("nyx/v2/pairing:{sender}:step-{step}").into_bytes()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PairingWire {
@@ -51,6 +55,18 @@ struct ConsentReply {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+enum WelcomeChunk {
+    Meta {
+        vault_id: VaultId,
+        vault_name: String,
+        role: MemberRole,
+    },
+    Members(Vec<SignedFrame>),
+    Data(Vec<SignedFrame>),
+    End,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WelcomeBundle {
     pub vault_id: VaultId,
     pub vault_name: String,
@@ -72,7 +88,7 @@ async fn recv_cbor<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(r: &mut R
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len > 32 * 1024 * 1024 {
+    if len > MAX_PAIR_WIRE {
         return Err(SyncError::Codec("pairing frame too large".into()));
     }
     let mut buf = vec![0u8; len];
@@ -80,7 +96,6 @@ async fn recv_cbor<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(r: &mut R
     ciborium::from_reader(buf.as_slice()).map_err(|e| SyncError::Codec(e.to_string()))
 }
 
-/// Active pairing offer held by a joining device; burns after first attempt or 5 minutes.
 pub struct PairingOffer {
     pub code: String,
     created_at: Instant,
@@ -100,8 +115,6 @@ impl PairingOffer {
         !self.consumed && self.created_at.elapsed() < PAIRING_TTL
     }
 
-    /// Execute the joiner (initiator) side of pairing over `stream`.
-    /// Verifies the received membership DAG & signatures in memory before returning `WelcomeBundle`.
     pub async fn run_joiner<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         stream: &mut S,
@@ -112,7 +125,6 @@ impl PairingOffer {
         if !self.is_valid() {
             return Err(SyncError::PairingBurned);
         }
-        // Single-use: burn immediately on first attempt.
         self.consumed = true;
 
         let (state, msg_a) = Spake2State::start(
@@ -135,54 +147,100 @@ impl PairingOffer {
         let peer_confirm: ConfirmWire = recv_cbor(stream).await?;
         session.verify_peer_confirm(Spake2Role::Responder, &peer_confirm.tag)?;
 
-        // Send encrypted JoinRequest
+        // Step 1 (joiner -> approver): JoinRequest
         let req = JoinRequest {
             member: joiner.public_bundle(),
             device_name,
         };
         let mut req_raw = Vec::new();
         ciborium::into_writer(&req, &mut req_raw).map_err(|e| SyncError::Codec(e.to_string()))?;
-        let sealed_req = seal(&session.shared_key, PAIRING_AAD, &req_raw)?;
-        send_cbor(stream, &sealed_req).await?;
+        send_cbor(
+            stream,
+            &seal(&session.shared_key, &pairing_aad("joiner", 1), &req_raw)?,
+        )
+        .await?;
 
-        // Receive ConsentChallenge and sign explicit join consent
+        // Step 2 (approver -> joiner): ConsentChallenge
         let sealed_ch: Vec<u8> = recv_cbor(stream).await?;
-        let ch_pt = open(&session.shared_key, PAIRING_AAD, &sealed_ch)?;
+        let ch_pt = open(&session.shared_key, &pairing_aad("approver", 2), &sealed_ch)?;
         let ch: ConsentChallenge =
             ciborium::from_reader(ch_pt.as_slice()).map_err(|e| SyncError::Codec(e.to_string()))?;
 
+        // Step 3 (joiner -> approver): ConsentReply
         let consent = sign_join_consent(joiner, ch.vault_id, ch.role);
         let reply = ConsentReply {
             join_consent: consent,
         };
         let mut rep_raw = Vec::new();
         ciborium::into_writer(&reply, &mut rep_raw).map_err(|e| SyncError::Codec(e.to_string()))?;
-        let sealed_rep = seal(&session.shared_key, PAIRING_AAD, &rep_raw)?;
-        send_cbor(stream, &sealed_rep).await?;
+        send_cbor(
+            stream,
+            &seal(&session.shared_key, &pairing_aad("joiner", 3), &rep_raw)?,
+        )
+        .await?;
 
-        // Receive WelcomeBundle and verify every frame in memory before touching disk!
-        let sealed_welcome: Vec<u8> = recv_cbor(stream).await?;
-        let welcome_pt = open(&session.shared_key, PAIRING_AAD, &sealed_welcome)?;
-        let welcome: WelcomeBundle = ciborium::from_reader(welcome_pt.as_slice())
-            .map_err(|e| SyncError::Codec(e.to_string()))?;
+        // Step 4+ (approver -> joiner): Chunked Welcome stream
+        let mut step = 4u32;
+        let mut vault_id = ch.vault_id;
+        let mut vault_name = ch.vault_name;
+        let mut admitted_role = ch.role;
+        let mut member_frames = Vec::new();
+        let mut data_frames = Vec::new();
 
-        let membership = MembershipState::resolve(&welcome.member_frames)?;
+        loop {
+            let sealed_chunk: Vec<u8> = recv_cbor(stream).await?;
+            let chunk_pt = open(
+                &session.shared_key,
+                &pairing_aad("approver", step),
+                &sealed_chunk,
+            )?;
+            step += 1;
+            let chunk: WelcomeChunk = ciborium::from_reader(chunk_pt.as_slice())
+                .map_err(|e| SyncError::Codec(e.to_string()))?;
+            match chunk {
+                WelcomeChunk::Meta {
+                    vault_id: vid,
+                    vault_name: vn,
+                    role,
+                } => {
+                    vault_id = vid;
+                    vault_name = vn;
+                    admitted_role = role;
+                }
+                WelcomeChunk::Members(m) => member_frames.extend(m),
+                WelcomeChunk::Data(d) => data_frames.extend(d),
+                WelcomeChunk::End => break,
+            }
+        }
+
+        // Verify pinned genesis, admission, and epoch key wrap in memory before returning!
+        let membership = MembershipState::resolve_for_vault(Some(vault_id), &member_frames)?;
         if !membership.is_active_member(joiner.sign_id()) {
             return Err(SyncError::Rejected(
                 "welcome bundle does not admit this device".into(),
             ));
         }
-        let keys = membership.derive_epoch_keys(joiner.kem_secret());
-        if !keys.contains_key(&membership.current_epoch) {
-            return Err(SyncError::Rejected(
-                "welcome bundle did not wrap current epoch key to this device".into(),
-            ));
+        if admitted_role.can_read_raw_secrets() {
+            let keys = membership.derive_epoch_keys(joiner.kem_secret());
+            if !keys.contains_key(&membership.current_epoch_id) {
+                return Err(SyncError::Rejected(
+                    "welcome bundle did not wrap current epoch key to this device".into(),
+                ));
+            }
         }
-        for df in &welcome.data_frames {
-            let _ = df.verify()?;
+        for df in &data_frames {
+            let (_, p) = df.verify_and_decode()?;
+            if p.vault_id != vault_id {
+                return Err(SyncError::Rejected("data frame vault mismatch".into()));
+            }
         }
 
-        Ok(welcome)
+        Ok(WelcomeBundle {
+            vault_id,
+            vault_name,
+            member_frames,
+            data_frames,
+        })
     }
 }
 
@@ -192,8 +250,6 @@ impl Default for PairingOffer {
     }
 }
 
-/// Execute the approver (existing Owner device) side of 5-word SPAKE2 pairing.
-/// Appends the signed `MemberOp::Add` (with PQ hybrid rewrap of the current epoch key) to `store`.
 pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     raw_code: &str,
@@ -224,25 +280,22 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await?;
 
-    // Receive JoinRequest
+    // Step 1: JoinRequest
     let sealed_req: Vec<u8> = recv_cbor(stream).await?;
-    let req_pt = open(&session.shared_key, PAIRING_AAD, &sealed_req)?;
+    let req_pt = open(&session.shared_key, &pairing_aad("joiner", 1), &sealed_req)?;
     let req: JoinRequest =
         ciborium::from_reader(req_pt.as_slice()).map_err(|e| SyncError::Codec(e.to_string()))?;
 
+    let vid = store.vault_id();
     let member_frames = store.read_member_frames()?;
-    let membership = MembershipState::resolve(&member_frames)?;
+    let membership = MembershipState::resolve_for_vault(Some(vid), &member_frames)?;
     let my_keys = membership.derive_epoch_keys(approver.kem_secret());
-    let cur_ep = membership.current_epoch;
+    let cur_ep_id = membership.current_epoch_id;
     let cur_key = my_keys
-        .get(&cur_ep)
+        .get(&cur_ep_id)
         .ok_or_else(|| SyncError::Rejected("approver missing current epoch key".into()))?;
-    let cur_bundle = membership
-        .epoch_bundles
-        .get(&cur_ep)
-        .ok_or_else(|| SyncError::Rejected("missing current epoch bundle".into()))?;
 
-    // Send ConsentChallenge
+    // Step 2: ConsentChallenge
     let ch = ConsentChallenge {
         vault_id: membership.vault_id,
         vault_name: membership.vault_name.clone(),
@@ -250,29 +303,40 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let mut ch_raw = Vec::new();
     ciborium::into_writer(&ch, &mut ch_raw).map_err(|e| SyncError::Codec(e.to_string()))?;
-    send_cbor(stream, &seal(&session.shared_key, PAIRING_AAD, &ch_raw)?).await?;
+    send_cbor(
+        stream,
+        &seal(&session.shared_key, &pairing_aad("approver", 2), &ch_raw)?,
+    )
+    .await?;
 
-    // Receive ConsentReply
+    // Step 3: ConsentReply
     let sealed_rep: Vec<u8> = recv_cbor(stream).await?;
-    let rep_pt = open(&session.shared_key, PAIRING_AAD, &sealed_rep)?;
+    let rep_pt = open(&session.shared_key, &pairing_aad("joiner", 3), &sealed_rep)?;
     let rep: ConsentReply =
         ciborium::from_reader(rep_pt.as_slice()).map_err(|e| SyncError::Codec(e.to_string()))?;
 
-    // Idempotent check: if already added on a prior interrupted join, skip duplicate Add.
     if !membership.is_active_member(req.member.sign_key) {
-        let aad = wrap_aad(membership.vault_id, cur_ep, &cur_bundle.commit);
-        let rewrap = hybrid_seal(&req.member.kem_key, &aad, cur_key.as_slice())?;
+        // H1: Never wrap epoch key to BrokerOnly devices!
+        let rewrap = if role.can_read_raw_secrets() {
+            let aad = wrap_aad(cur_ep_id);
+            Some((
+                cur_ep_id,
+                hybrid_seal(&req.member.kem_key, &aad, cur_key.as_slice())?,
+            ))
+        } else {
+            None
+        };
         let add_frame = SignedFrame::sign_device(
             approver,
             membership.vault_id,
-            membership.next_seq(approver.sign_id()),
+            membership.next_seq(approver.sign_id())?,
             membership.heads.iter().copied().collect(),
             FrameBody::Member(MemberOp::Add {
                 member: req.member.clone(),
                 role,
                 device_name: req.device_name.clone(),
                 join_consent: rep.join_consent,
-                rewrap: Some((cur_ep, cur_bundle.commit, rewrap)),
+                rewrap,
             }),
         )?;
         store.append_member_frame(&add_frame)?;
@@ -280,18 +344,61 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
 
     let updated_members = store.read_member_frames()?;
     let data_frames = store.read_data_frames()?;
-    let welcome = WelcomeBundle {
-        vault_id: membership.vault_id,
-        vault_name: membership.vault_name,
-        member_frames: updated_members,
-        data_frames,
-    };
-    let mut w_raw = Vec::new();
-    ciborium::into_writer(&welcome, &mut w_raw).map_err(|e| SyncError::Codec(e.to_string()))?;
-    send_cbor(stream, &seal(&session.shared_key, PAIRING_AAD, &w_raw)?).await?;
 
-    // Keep EpochBundle referenced cleanly
-    let _ = EpochBundle::compute_commit(membership.vault_id, cur_ep, cur_key);
+    // Step 4+: Stream Welcome in bounded chunks (H11)
+    let mut step = 4u32;
+    let send_chunk = |chunk: &WelcomeChunk, s_num: u32| -> Result<Vec<u8>> {
+        let mut raw = Vec::new();
+        ciborium::into_writer(chunk, &mut raw).map_err(|e| SyncError::Codec(e.to_string()))?;
+        Ok(seal(
+            &session.shared_key,
+            &pairing_aad("approver", s_num),
+            &raw,
+        )?)
+    };
+
+    send_cbor(
+        stream,
+        &send_chunk(
+            &WelcomeChunk::Meta {
+                vault_id: membership.vault_id,
+                vault_name: membership.vault_name,
+                role,
+            },
+            step,
+        )?,
+    )
+    .await?;
+    step += 1;
+
+    for chunk in chunk_frames(&updated_members) {
+        send_cbor(stream, &send_chunk(&WelcomeChunk::Members(chunk), step)?).await?;
+        step += 1;
+    }
+    for chunk in chunk_frames(&data_frames) {
+        send_cbor(stream, &send_chunk(&WelcomeChunk::Data(chunk), step)?).await?;
+        step += 1;
+    }
+    send_cbor(stream, &send_chunk(&WelcomeChunk::End, step)?).await?;
 
     Ok((req.member, req.device_name))
+}
+
+fn chunk_frames(frames: &[SignedFrame]) -> Vec<Vec<SignedFrame>> {
+    let mut chunks = Vec::new();
+    let mut cur = Vec::new();
+    let mut cur_bytes = 0usize;
+    for f in frames {
+        let est = f.raw_payload.len() + f.signature.len() + 64;
+        if !cur.is_empty() && cur_bytes + est > CHUNK_TARGET_BYTES {
+            chunks.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur.push(f.clone());
+        cur_bytes += est;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
 }

@@ -1,16 +1,21 @@
 #![forbid(unsafe_code)]
 
-//! Background Unix-socket daemon holding unlocked device keys in page-locked RAM,
-//! enforcing `SO_PEERCRED` + `TaintTable` isolation, auto-lock, and encrypted activity auditing.
+//! Hardened background Unix-socket daemon (fixes C5, H1, H9 + Medium/Low):
+//! - Fail-closed `SO_PEERCRED` peer PID enforcement on every connection
+//! - `RunTaint` & `RunUntaint` derive `(pid, start_time)` strictly from `SO_PEERCRED`
+//! - Broker audit entries require the unexposed `audit_token` issued by `RunTaint`
+//! - Background timer task proactively wipes unlocked keys on idle timeout
+//! - Bounded IPC line reading (`<= 256 KiB`)
+//! - Enforces `BrokerOnly` role restriction in `ResolveRefs`
 
 use crate::proto::{
     DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, FieldHistoryEntry, ItemDetail,
     ItemSummary, ResolvedSecret, VaultSummary,
 };
 use anyhow::{Context, Result};
-use nyx_broker::proc_guard::{ProcId, TaintTable, proc_exe_name};
+use nyx_broker::proc_guard::{TaintTable, proc_exe_name, proc_id_for_pid};
 use nyx_core::fold::{SecretRef, VaultView};
-use nyx_core::frame::{EpochBundle, FrameBody, MemberOp, SignedFrame, VaultId};
+use nyx_core::frame::{SignedFrame, VaultId};
 use nyx_core::health::audit_items;
 use nyx_core::item::{DataOp, FieldValue, ItemId, ItemKind};
 use nyx_core::membership::MembershipState;
@@ -22,13 +27,16 @@ use nyx_store::activity::{ActivityKind, ActivityLog, ActivityRow};
 use nyx_store::device::{DeviceStatePayload, DeviceStore};
 use nyx_store::vault_store::VaultStore;
 use nyx_sync::remote::{DirObjectStore, sync_with_remote};
-use std::collections::{BTreeMap, BTreeSet};
+use rand_core::{OsRng, RngCore};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
+
+const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
 
 struct UnlockedSession {
     device_root: LockedSecret<32>,
@@ -76,6 +84,7 @@ impl DaemonInner {
                     target: target.into(),
                     detail: detail.into(),
                     outcome: outcome.into(),
+                    prev_hash: [0u8; 32],
                 });
             }
         }
@@ -97,7 +106,9 @@ impl DaemonInner {
                     }
                 }
                 for (vid, vname) in &s.state.vault_names {
-                    if vname.eq_ignore_ascii_case(q) || vid.to_hex().starts_with(&q.to_ascii_lowercase()) {
+                    if vname.eq_ignore_ascii_case(q)
+                        || vid.to_hex().starts_with(&q.to_ascii_lowercase())
+                    {
                         return Ok(*vid);
                     }
                 }
@@ -113,12 +124,12 @@ impl DaemonInner {
         let Some(ref s) = self.session else {
             return Err(err_resp("locked", "vault is locked"));
         };
-        let store = VaultStore::open(&self.data_dir, vid)
-            .map_err(|e| err_resp("store", &e.to_string()))?;
+        let store =
+            VaultStore::open(&self.data_dir, vid).map_err(|e| err_resp("store", &e.to_string()))?;
         let mf = store
             .read_member_frames()
             .map_err(|e| err_resp("store", &e.to_string()))?;
-        let membership = MembershipState::resolve(&mf)
+        let membership = MembershipState::resolve_for_vault(Some(vid), &mf)
             .map_err(|e| err_resp("core", &e.to_string()))?;
         let keys = membership.derive_epoch_keys(s.identity.kem_secret());
         let df = store
@@ -144,25 +155,28 @@ impl DaemonInner {
         }
         let role = membership.role_of(s.identity.sign_id());
         if !role.is_some_and(|r| r.can_write_items()) {
-            return Err(err_resp("forbidden", "device role cannot modify vault items"));
+            return Err(err_resp(
+                "forbidden",
+                "device role cannot modify vault items",
+            ));
         }
-        let cur_ep = membership.current_epoch;
+        let cur_ep_id = membership.current_epoch_id;
         let ep_key = keys
-            .get(&cur_ep)
+            .get(&cur_ep_id)
             .ok_or_else(|| err_resp("missing-key", "missing current epoch key"))?;
 
-        let mut clock = view.clock;
-        let next_seq = clock.0.get(&s.identity.sign_id()).copied().unwrap_or(0) + 1;
-        clock.tick(s.identity.sign_id(), next_seq);
+        let next_seq = view
+            .next_seq(s.identity.sign_id())
+            .map_err(|e| err_resp("core", &e.to_string()))?;
 
         let frame = SignedFrame::sign_data_ops(
             &s.identity,
             vid,
             next_seq,
             view.heads.into_iter().collect(),
-            cur_ep,
+            membership.heads.iter().copied().collect(),
+            cur_ep_id,
             ep_key,
-            clock,
             ops,
         )
         .map_err(|e| err_resp("core", &e.to_string()))?;
@@ -177,7 +191,6 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join("daemon.sock")
 }
 
-/// Run the Nyx Unix-socket daemon until stopped.
 pub async fn run_daemon(data_dir: PathBuf) -> Result<()> {
     nyx_broker::proc_guard::harden_current_process();
     let device_store = DeviceStore::new(&data_dir)?;
@@ -200,6 +213,21 @@ pub async fn run_daemon(data_dir: PathBuf) -> Result<()> {
         taint: TaintTable::default(),
     }));
     let shutdown = Arc::new(Notify::new());
+
+    // Proactive background auto-lock timer task (Medium fix: wipes keys even with zero incoming requests!)
+    let timer_state = state.clone();
+    let timer_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                _ = timer_shutdown.notified() => break,
+                _ = interval.tick() => {
+                    timer_state.lock().await.check_idle_lock();
+                }
+            }
+        }
+    });
 
     loop {
         tokio::select! {
@@ -224,23 +252,51 @@ async fn handle_client(
     state: Arc<Mutex<DaemonInner>>,
     shutdown: Arc<Notify>,
 ) -> Result<()> {
-    let caller_pid = stream.peer_cred().ok().and_then(|c| c.pid()).map(|p| p as u32);
+    // Fail CLOSED if SO_PEERCRED cannot identify the peer PID!
+    let Some(caller_pid) = stream
+        .peer_cred()
+        .ok()
+        .and_then(|c| c.pid())
+        .and_then(|p| u32::try_from(p).ok())
+    else {
+        return Ok(());
+    };
+
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
 
-    while reader.read_line(&mut line).await? > 0 {
-        let trimmed = line.trim();
+    loop {
+        // Bounded line read (`MAX_IPC_LINE_BYTES`) prevents unbounded memory DoS.
+        let mut buf = Vec::new();
+        let n = (&mut reader)
+            .take((MAX_IPC_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_IPC_LINE_BYTES {
+            let resp = err_resp("too-large", "IPC request exceeds 256 KiB limit");
+            send_resp(&mut write_half, &resp).await?;
+            break;
+        }
+        let trimmed = match std::str::from_utf8(&buf) {
+            Ok(s) => s.trim(),
+            Err(_) => {
+                let resp = err_resp("bad-request", "invalid UTF-8");
+                send_resp(&mut write_half, &resp).await?;
+                continue;
+            }
+        };
         if trimmed.is_empty() {
-            line.clear();
             continue;
         }
+
         let req: DaemonRequest = match serde_json::from_str(trimmed) {
             Ok(r) => r,
             Err(e) => {
                 let resp = err_resp("bad-request", &e.to_string());
                 send_resp(&mut write_half, &resp).await?;
-                line.clear();
                 continue;
             }
         };
@@ -248,7 +304,6 @@ async fn handle_client(
         let should_stop = matches!(req, DaemonRequest::Stop);
         let resp = dispatch_request(&state, req, caller_pid).await;
         send_resp(&mut write_half, &resp).await?;
-        line.clear();
 
         if should_stop {
             shutdown.notify_waiters();
@@ -269,27 +324,24 @@ async fn send_resp(w: &mut tokio::net::unix::OwnedWriteHalf, resp: &DaemonRespon
 async fn dispatch_request(
     state: &Arc<Mutex<DaemonInner>>,
     req: DaemonRequest,
-    caller_pid: Option<u32>,
+    caller_pid: u32,
 ) -> DaemonResponse {
     let mut inner = state.lock().await;
     inner.check_idle_lock();
 
-    // Enforce process-tree taint: descendants of `nyx run` may ONLY call `Status`, `RunUntaint`, or `RecordBrokerAudit`.
+    // Enforce process-tree taint: descendants of `nyx run` may ONLY call `Status`,
+    // `RunUntaint` (which strictly checks `SO_PEERCRED == root`), or authenticated `RecordBrokerAudit`!
     let allowed_while_tainted = matches!(
         req,
         DaemonRequest::Status
             | DaemonRequest::RunUntaint { .. }
             | DaemonRequest::RecordBrokerAudit { .. }
     );
-    if !allowed_while_tainted {
-        if let Some(pid) = caller_pid {
-            if inner.taint.is_tainted(pid) {
-                return err_resp(
-                    "forbidden",
-                    "process is running inside `nyx run` taint boundary and cannot access daemon secrets",
-                );
-            }
-        }
+    if !allowed_while_tainted && inner.taint.is_tainted(caller_pid) {
+        return err_resp(
+            "forbidden",
+            "process is running inside `nyx run` taint boundary and cannot access daemon secrets",
+        );
     }
 
     match req {
@@ -332,7 +384,7 @@ async fn dispatch_request(
                     });
                     inner.log_activity(
                         ActivityKind::Unlock,
-                        caller_pid,
+                        Some(caller_pid),
                         None,
                         "device",
                         "passphrase unlock",
@@ -346,7 +398,14 @@ async fn dispatch_request(
             }
         }
         DaemonRequest::Lock => {
-            inner.log_activity(ActivityKind::Lock, caller_pid, None, "device", "explicit lock", "ok");
+            inner.log_activity(
+                ActivityKind::Lock,
+                Some(caller_pid),
+                None,
+                "device",
+                "explicit lock",
+                "ok",
+            );
             inner.session = None;
             DaemonResponse::Ok {
                 message: Some("locked".into()),
@@ -372,7 +431,7 @@ async fn dispatch_request(
                         name,
                         is_default: default_vid == Some(vid),
                         item_count: v.live_items().len(),
-                        current_epoch: m.current_epoch,
+                        current_epoch: m.current_epoch(),
                         member_count: m.active_members.len(),
                     });
                 }
@@ -390,35 +449,18 @@ async fn dispatch_request(
                 return err_resp("locked", "vault is locked");
             };
             s.last_active = Instant::now();
-            let vid = VaultId::random();
             let rec = RecoveryRoot::generate();
             let mnemonic = match rec.to_mnemonic() {
                 Ok(m) => m,
                 Err(e) => return err_resp("crypto", &e.to_string()),
             };
-            let (ep0, _) = match EpochBundle::mint(
-                vid,
-                0,
-                &[s.identity.kem_secret().public(), rec.kem_secret().public()],
-                None,
+            let (create, vid, _) = match SignedFrame::create_vault(
+                &s.identity,
+                &rec,
+                name.clone(),
+                s.state.device_name.clone(),
             ) {
                 Ok(v) => v,
-                Err(e) => return err_resp("crypto", &e.to_string()),
-            };
-            let create = match SignedFrame::sign_device(
-                &s.identity,
-                vid,
-                1,
-                vec![],
-                FrameBody::Member(MemberOp::Create {
-                    vault_name: name.clone(),
-                    creator: s.identity.public_bundle(),
-                    creator_name: s.state.device_name.clone(),
-                    recovery: rec.public_bundle(),
-                    initial_epoch: ep0,
-                }),
-            ) {
-                Ok(f) => f,
                 Err(e) => return err_resp("core", &e.to_string()),
             };
             let store = match VaultStore::open(data_dir, vid) {
@@ -454,7 +496,10 @@ async fn dispatch_request(
             };
             match VaultStore::open(&inner.data_dir, vid).and_then(|s| s.compact()) {
                 Ok((generation, digest)) => DaemonResponse::Ok {
-                    message: Some(format!("compacted to gen-{generation}.pack ({})", hex::encode(&digest[..8]))),
+                    message: Some(format!(
+                        "compacted to gen-{generation}.pack ({})",
+                        hex::encode(&digest[..8])
+                    )),
                 },
                 Err(e) => err_resp("store", &e.to_string()),
             }
@@ -543,10 +588,15 @@ async fn dispatch_request(
             if let Some(ref mut s) = inner.session {
                 s.last_active = Instant::now();
             }
-            let (_, _, view) = match inner.load_vault(vid) {
+            let (_, membership, view) = match inner.load_vault(vid) {
                 Ok(v) => v,
                 Err(r) => return r,
             };
+            // H1: Enforce role check in daemon before revealing raw secrets!
+            let my_id = inner.session.as_ref().unwrap().identity.sign_id();
+            if reveal && !membership.role_of(my_id).is_some_and(|r| r.can_read_raw_secrets()) {
+                return err_resp("forbidden", "device role cannot reveal raw secrets");
+            }
             let item = match view.find_item(&query) {
                 Ok(i) => i,
                 Err(e) => return err_resp("not-found", &e.to_string()),
@@ -567,7 +617,7 @@ async fn dispatch_request(
             if reveal {
                 inner.log_activity(
                     ActivityKind::ResolveRead,
-                    caller_pid,
+                    Some(caller_pid),
                     Some(view.vault_name.clone()),
                     item.display_label(),
                     "show --reveal",
@@ -602,7 +652,10 @@ async fn dispatch_request(
             };
             let mut ops = Vec::new();
             if let Some(t) = title {
-                ops.push(DataOp::SetTitle { id: item.id, title: t });
+                ops.push(DataOp::SetTitle {
+                    id: item.id,
+                    title: t,
+                });
             }
             if let Some(fav) = favorite {
                 ops.push(DataOp::SetFavorite {
@@ -754,6 +807,10 @@ async fn dispatch_request(
             DaemonResponse::Health { report }
         }
         DaemonRequest::ResolveRefs { refs, purpose } => {
+            let Some(ref s) = inner.session else {
+                return err_resp("locked", "vault is locked");
+            };
+            let my_id = s.identity.sign_id();
             let mut secrets = Vec::with_capacity(refs.len());
             let kind = match purpose.as_str() {
                 "run" => ActivityKind::ResolveRun,
@@ -769,10 +826,17 @@ async fn dispatch_request(
                     Ok(v) => v,
                     Err(r) => return r,
                 };
-                let (_, _, view) = match inner.load_vault(vid) {
+                let (_, membership, view) = match inner.load_vault(vid) {
                     Ok(v) => v,
                     Err(r) => return r,
                 };
+                // H1: Enforce role check in daemon before resolving raw secrets!
+                if !membership
+                    .role_of(my_id)
+                    .is_some_and(|r| r.can_read_raw_secrets())
+                {
+                    return err_resp("forbidden", "device role cannot resolve raw vault secrets");
+                }
                 let item = match view.find_item(&parsed.item) {
                     Ok(i) => i,
                     Err(e) => return err_resp("not-found", &e.to_string()),
@@ -798,12 +862,14 @@ async fn dispatch_request(
                 } else {
                     match fv.as_str() {
                         Some(s) => s.to_string(),
-                        None => return err_resp("binary-field", "binary field cannot resolve as text"),
+                        None => {
+                            return err_resp("binary-field", "binary field cannot resolve as text");
+                        }
                     }
                 };
                 inner.log_activity(
                     kind.clone(),
-                    caller_pid,
+                    Some(caller_pid),
                     Some(view.vault_name.clone()),
                     format!("{}/{}", item.display_label(), parsed.field),
                     format!("purpose={purpose}"),
@@ -819,22 +885,31 @@ async fn dispatch_request(
             }
             DaemonResponse::Resolved { secrets }
         }
-        DaemonRequest::RunTaint {
-            run_id,
-            pid,
-            start_time,
-        } => {
-            inner.taint.register(run_id, ProcId { pid, start_time });
-            DaemonResponse::Ok {
-                message: Some("tainted".into()),
+        // C5: Derive (pid, start_time) strictly from SO_PEERCRED — client cannot supply PID 1 or spoof another process!
+        DaemonRequest::RunTaint => {
+            let Some(root) = proc_id_for_pid(caller_pid) else {
+                return err_resp("taint-error", "could not inspect caller process identity");
+            };
+            let mut id_b = [0u8; 16];
+            let mut tok_b = [0u8; 16];
+            OsRng.fill_bytes(&mut id_b);
+            OsRng.fill_bytes(&mut tok_b);
+            let run_id = hex::encode(id_b);
+            let audit_token = hex::encode(tok_b);
+            inner
+                .taint
+                .register(run_id.clone(), root, audit_token.clone());
+            DaemonResponse::Tainted {
+                run_id,
+                audit_token,
             }
         }
-        DaemonRequest::RunUntaint {
-            run_id,
-            pid,
-            start_time,
-        } => {
-            if inner.taint.unregister(&run_id, ProcId { pid, start_time }) {
+        // C5: Authenticate untaint strictly via SO_PEERCRED matching the exact registering (pid, start_time)!
+        DaemonRequest::RunUntaint { run_id } => {
+            let Some(caller_proc) = proc_id_for_pid(caller_pid) else {
+                return err_resp("forbidden", "could not verify caller identity");
+            };
+            if inner.taint.unregister(&run_id, caller_proc) {
                 DaemonResponse::Ok {
                     message: Some("untainted".into()),
                 }
@@ -842,7 +917,9 @@ async fn dispatch_request(
                 err_resp("forbidden", "caller does not own taint run id")
             }
         }
+        // Medium fix: Require valid unexposed `audit_token` so tainted children cannot forge audit rows!
         DaemonRequest::RecordBrokerAudit {
+            audit_token,
             route_alias,
             method,
             path,
@@ -851,6 +928,9 @@ async fn dispatch_request(
             redacted_count,
             outcome,
         } => {
+            if !inner.taint.verify_audit_token(&audit_token) {
+                return err_resp("forbidden", "invalid broker audit token");
+            }
             let kind = if outcome.contains("deny") {
                 ActivityKind::BrokerPolicyDeny
             } else {
@@ -858,7 +938,7 @@ async fn dispatch_request(
             };
             inner.log_activity(
                 kind,
-                caller_pid,
+                Some(caller_pid),
                 None,
                 format!("{route_alias} {method} {path}"),
                 format!("status={status} latency_ms={latency_ms} redacted={redacted_count}"),
@@ -871,9 +951,9 @@ async fn dispatch_request(
                 return err_resp("locked", "vault is locked");
             };
             match ActivityLog::open(inner.device_store.device_dir(), &s.device_root)
-                .and_then(|l| l.read_recent(limit))
+                .and_then(|l| l.read_recent_checked(limit))
             {
-                Ok(rows) => DaemonResponse::Activity { rows },
+                Ok((rows, chain_gaps)) => DaemonResponse::Activity { rows, chain_gaps },
                 Err(e) => err_resp("store", &e.to_string()),
             }
         }
@@ -898,17 +978,17 @@ async fn dispatch_request(
             let Some(s) = session.as_mut() else {
                 return err_resp("locked", "vault is locked");
             };
-            let mut anchor: BTreeSet<_> = s
+            // H9: Per-remote, per-vault rollback anchor!
+            let anchor_key = (remote_dir.clone(), vid);
+            let mut anchor = s
                 .state
-                .rollback_anchors
-                .get(&vid)
-                .map(|(_, hs)| hs.iter().copied().collect())
+                .remote_anchors
+                .get(&anchor_key)
+                .cloned()
                 .unwrap_or_default();
             match sync_with_remote(&store, &mut remote, &mut anchor) {
                 Ok(rep) => {
-                    s.state
-                        .rollback_anchors
-                        .insert(vid, (0, anchor.into_iter().collect()));
+                    s.state.remote_anchors.insert(anchor_key, anchor);
                     if let Ok(new_gen) = device_store.save_state(
                         s.state_gen,
                         s.passphrase_slot.clone(),
@@ -922,6 +1002,7 @@ async fn dispatch_request(
                         pulled_members: rep.pulled_members,
                         pushed_data: rep.pushed_data,
                         pulled_data: rep.pulled_data,
+                        quarantined_objects: rep.quarantined_objects,
                     }
                 }
                 Err(e) => err_resp("sync-error", &e.to_string()),

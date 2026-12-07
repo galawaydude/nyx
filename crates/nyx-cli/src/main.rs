@@ -10,10 +10,10 @@ use crate::proto::{DaemonRequest, DaemonResponse};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nyx_broker::http_broker::{BrokerRoute, RouteAuth, generate_placeholder, start_broker};
-use nyx_broker::policy::{RoutePolicy, redact_bytes};
+use nyx_broker::policy::{RoutePolicy, build_secret_patterns, redact_with_patterns};
 use nyx_broker::proc_guard::current_proc_id;
 use nyx_core::fold::SecretRef;
-use nyx_core::frame::{EpochBundle, FrameBody, MemberOp, SignedFrame, VaultId};
+use nyx_core::frame::SignedFrame;
 use nyx_core::health::generate_password;
 use nyx_crypto::kdf::Argon2Config;
 use nyx_crypto::keys::RecoveryRoot;
@@ -30,7 +30,7 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use zeroize::Zeroizing;
@@ -52,7 +52,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new device & hybrid PQ vault (prints 24-word recovery kit)
     Init {
         #[arg(long, default_value = "default-device")]
         device: String,
@@ -60,45 +59,35 @@ enum Commands {
         vault: String,
         #[arg(long)]
         passphrase_stdin: bool,
-        /// Optional Shamir M/N threshold split (e.g. `3/5`) of the recovery root
         #[arg(long)]
         shamir: Option<String>,
-        /// Use fast Argon2id parameters (testing only)
         #[arg(long, hide = true)]
         fast_kdf: bool,
     },
-    /// Run the background Unix-socket daemon in the foreground
     Daemon,
-    /// Show daemon & vault lock status
     Status {
         #[arg(long)]
         json: bool,
     },
-    /// Unlock the vault in the daemon
     Unlock {
         #[arg(long)]
         passphrase_stdin: bool,
     },
-    /// Lock the vault immediately (wipes all keys from daemon RAM)
     Lock,
-    /// Stop the running daemon
     Stop,
-    /// Manage vaults
     Vault {
         #[command(subcommand)]
         sub: VaultCmd,
     },
-    /// Add a new item to a vault
     Add {
         title: String,
         #[arg(long, default_value = "login")]
         kind: String,
         #[arg(long)]
         vault: Option<String>,
-        /// Field entries as KEY=VALUE (repeatable)
+        /// Field entries as KEY=VALUE (use KEY=- to read from stdin)
         #[arg(short = 'f', long = "field")]
         fields: Vec<String>,
-        /// Tags (repeatable, hierarchical like Work/AWS)
         #[arg(short = 't', long = "tag")]
         tags: Vec<String>,
         #[arg(long)]
@@ -108,7 +97,6 @@ enum Commands {
         #[arg(long)]
         rotate_days: Option<u32>,
     },
-    /// List/search vault items (metadata only)
     List {
         query: Option<String>,
         #[arg(long)]
@@ -118,7 +106,6 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Show item details (secrets masked unless --reveal)
     Show {
         query: String,
         #[arg(long)]
@@ -128,7 +115,6 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Edit an existing item's fields or title
     Edit {
         query: String,
         #[arg(long)]
@@ -140,47 +126,39 @@ enum Commands {
         #[arg(long)]
         favorite: Option<bool>,
     },
-    /// Soft-delete an item (moves to Recently Deleted)
     Rm {
         query: String,
         #[arg(long)]
         vault: Option<String>,
     },
-    /// Restore a soft-deleted item
     Restore {
         query: String,
         #[arg(long)]
         vault: Option<String>,
     },
-    /// Show field version history for an item
     History {
         query: String,
         #[arg(long)]
         vault: Option<String>,
     },
-    /// Compute live RFC 6238 TOTP code for an item
     Code {
         query: String,
         #[arg(long)]
         vault: Option<String>,
     },
-    /// Generate a cryptographically unbiased high-entropy password
     Gen {
         #[arg(short = 'l', long, default_value_t = 24)]
         length: usize,
         #[arg(long)]
         no_symbols: bool,
     },
-    /// Run offline password health audit (strength, reuse, missing 2FA, expiration, rotation)
     Health {
         #[arg(long)]
         vault: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Resolve and print a single `nyx://[vault/]item/field` reference
     Read { reference: String },
-    /// Render a template replacing `{{ nyx://... }}` references (writes 0600 atomically)
     Inject {
         #[arg(short = 'i', long)]
         input: Option<PathBuf>,
@@ -189,65 +167,50 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Run a command inside a process-tainted sandbox with secret injection & optional zero-trust HTTP/TLS broker
     Run {
-        /// Environment bindings as NAME=nyx://... (repeatable)
         #[arg(long = "env")]
         envs: Vec<String>,
-        /// Optional .env template file with NAME=nyx://... lines
         #[arg(long)]
         env_file: Option<PathBuf>,
-        /// Enable zero-trust loopback secret broker (child only sees placeholders, never real secrets!)
         #[arg(long)]
         broker: bool,
-        /// Enable ephemeral loopback TLS CA for HTTPS-only clients (sets SSL_CERT_FILE / NODE_EXTRA_CA_CERTS)
         #[arg(long)]
         tls: bool,
-        /// Broker routes: ALIAS=UPSTREAM[,bearer=REF|header=NAME:REF,env=VAR,base-env=VAR,method=M,prefix=P,graphql-ro=true,jsonrpc=M]
         #[arg(long = "route")]
         routes: Vec<String>,
-        /// Disable stdout/stderr secret masking (keeps direct TTY)
         #[arg(long)]
         no_mask: bool,
-        /// Command and arguments after `--`
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Persistent one-time secret/file sharing (survives daemon restarts)
     Send {
         #[command(subcommand)]
         sub: SendCmd,
     },
-    /// Open a `nyx-send-1:` ticket
     Receive {
         ticket: String,
         #[arg(long)]
         passphrase: Option<String>,
     },
-    /// Post-quantum reverse secret requests (anyone encrypts a secret directly to you)
     Request {
         #[command(subcommand)]
         sub: RequestCmd,
     },
-    /// Shamir M-of-N recovery root split & combine utilities
     Recovery {
         #[command(subcommand)]
         sub: RecoveryCmd,
     },
-    /// Sync a vault with a blind remote object directory (rollback-protected)
     Sync {
         remote_dir: PathBuf,
         #[arg(long)]
         vault: Option<String>,
     },
-    /// View encrypted audit & broker request activity log
     Activity {
         #[arg(long, default_value_t = 25)]
         limit: usize,
         #[arg(long)]
         json: bool,
     },
-    /// Run metadata-only Model Context Protocol (MCP) server over stdio
     Mcp,
 }
 
@@ -263,9 +226,7 @@ enum VaultCmd {
 
 #[derive(Subcommand)]
 enum SendCmd {
-    /// Create a persisted sealed one-time share
     Create {
-        /// Secret text value (or omit and use --file)
         value: Option<String>,
         #[arg(long)]
         file: Option<PathBuf>,
@@ -280,44 +241,37 @@ enum SendCmd {
         #[arg(long)]
         passphrase: Option<String>,
     },
-    /// List persisted shares
     Ls,
-    /// Revoke a share immediately
     Revoke { id: String },
 }
 
 #[derive(Subcommand)]
 enum RequestCmd {
-    /// Generate a PQ reverse secret request token (`nyx-req-1:...`)
     Create {
         #[arg(long)]
         title: String,
         #[arg(long, default_value_t = 3600)]
         ttl: u64,
     },
-    /// Fulfill someone's reverse request token (requires NO Nyx vault!)
     Fulfill {
         token: String,
         value: String,
         #[arg(long, default_value = "secret")]
         name: String,
     },
-    /// Decrypt a `nyx-sub-1:` submission using your saved local request key
     Open { submission: String },
 }
 
 #[derive(Subcommand)]
 enum RecoveryCmd {
-    /// Split a 24-word BIP-39 recovery mnemonic into M-of-N Shamir shards
     Split {
         #[arg(short = 'm', long, default_value_t = 3)]
         threshold: u8,
         #[arg(short = 'n', long, default_value_t = 5)]
         shares: u8,
         #[arg(long)]
-        mnemonic: String,
+        mnemonic: Option<String>,
     },
-    /// Recombine M Shamir shards back into the 24-word recovery mnemonic
     Combine {
         #[arg(required = true)]
         shards: Vec<String>,
@@ -427,7 +381,10 @@ async fn main() -> Result<()> {
         } => {
             let ds = DeviceStore::new(&data_dir)?;
             if ds.is_initialized() {
-                bail!("nyx device is already initialized at {}", data_dir.display());
+                bail!(
+                    "nyx device is already initialized at {}",
+                    data_dir.display()
+                );
             }
             let pw = read_passphrase(passphrase_stdin, "Create master passphrase: ")?;
             if pw.len() < 8 {
@@ -440,28 +397,10 @@ async fn main() -> Result<()> {
             };
             let (root, identity, mut state) = ds.init(device.clone(), pw.as_bytes(), kdf)?;
 
-            let vid = VaultId::random();
             let rec = RecoveryRoot::generate();
             let mnemonic = rec.to_mnemonic()?;
-            let (ep0, _) = EpochBundle::mint(
-                vid,
-                0,
-                &[identity.kem_secret().public(), rec.kem_secret().public()],
-                None,
-            )?;
-            let create = SignedFrame::sign_device(
-                &identity,
-                vid,
-                1,
-                vec![],
-                FrameBody::Member(MemberOp::Create {
-                    vault_name: vault.clone(),
-                    creator: identity.public_bundle(),
-                    creator_name: device.clone(),
-                    recovery: rec.public_bundle(),
-                    initial_epoch: ep0,
-                }),
-            )?;
+            let (create, vid, _) =
+                SignedFrame::create_vault(&identity, &rec, vault.clone(), device.clone())?;
             let vs = VaultStore::open(&data_dir, vid)?;
             vs.append_member_frame(&create)?;
 
@@ -470,9 +409,15 @@ async fn main() -> Result<()> {
             let (_, _, _, generation, slot) = ds.unlock(pw.as_bytes())?;
             ds.save_state(generation, slot, &root, &state)?;
 
-            println!("Initialized Nyx device '{device}' ({})", identity.sign_id().short_hex());
+            println!(
+                "Initialized Nyx device '{device}' ({})",
+                identity.sign_id().short_hex()
+            );
             println!("Created hybrid PQ vault '{vault}' ({})", vid.short_hex());
-            println!("\n24-WORD RECOVERY KIT (store offline; never transmitted):\n  {}", *mnemonic);
+            println!(
+                "\n24-WORD RECOVERY KIT (store offline; never transmitted):\n  {}",
+                *mnemonic
+            );
 
             if let Some(spec) = shamir {
                 let (m_str, n_str) = spec
@@ -502,7 +447,10 @@ async fn main() -> Result<()> {
             {
                 println!("nyx daemon v{protocol_version}");
                 println!("  initialized: {initialized}");
-                println!("  state:       {}", if unlocked { "UNLOCKED" } else { "LOCKED" });
+                println!(
+                    "  state:       {}",
+                    if unlocked { "UNLOCKED" } else { "LOCKED" }
+                );
                 if let Some(name) = device_name {
                     println!("  device:      {name} ({})", device_id.unwrap_or_default());
                     println!("  vaults:      {vault_count}");
@@ -584,10 +532,15 @@ async fn main() -> Result<()> {
         } => {
             let mut field_map = BTreeMap::new();
             for kv in fields {
-                let (k, v) = kv
-                    .split_once('=')
-                    .context("fields must be KEY=VALUE")?;
-                field_map.insert(k.to_string(), v.to_string());
+                let (k, v) = kv.split_once('=').context("fields must be KEY=VALUE")?;
+                let val = if v == "-" {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s.trim_end_matches(&['\r', '\n'][..]).to_string()
+                } else {
+                    v.to_string()
+                };
+                field_map.insert(k.to_string(), val);
             }
             let resp = send_daemon_request(
                 &data_dir,
@@ -876,9 +829,16 @@ async fn main() -> Result<()> {
                 } => {
                     let mut entries = Vec::new();
                     if let Some(v) = value {
+                        let actual = if v == "-" {
+                            let mut s = String::new();
+                            std::io::stdin().read_to_string(&mut s)?;
+                            s.trim_end_matches(&['\r', '\n'][..]).to_string()
+                        } else {
+                            v
+                        };
                         entries.push(SendEntry::Text {
                             name: "secret".into(),
-                            value: v,
+                            value: actual,
                         });
                     }
                     if let Some(p) = file {
@@ -893,7 +853,7 @@ async fn main() -> Result<()> {
                         });
                     }
                     if entries.is_empty() {
-                        bail!("provide a secret value or --file");
+                        bail!("provide a secret value (or `-` for stdin) or --file");
                     }
                     let bundle = SendBundle {
                         title,
@@ -931,7 +891,7 @@ async fn main() -> Result<()> {
                 }
                 SendCmd::Revoke { id } => {
                     store.revoke(&id)?;
-                    println!("Revoked share {id}");
+                    println!("Revoked and purged share {id}");
                 }
             }
         }
@@ -958,9 +918,14 @@ async fn main() -> Result<()> {
             nyx_store::ensure_private_dir(&req_dir)?;
             match sub {
                 RequestCmd::Create { title, ttl } => {
-                    let (tok, seed) = create_reverse_request(title, daemon::now_unix() + ttl);
+                    let expires = daemon::now_unix().saturating_add(ttl);
+                    let (tok, seed) = create_reverse_request(title, expires);
                     let seed_path = req_dir.join(format!("{}.seed", tok.request_id));
-                    std::fs::write(&seed_path, seed.as_slice())?;
+                    // Store `expires(u64 LE) || seed(32)` at mode 0600
+                    let mut rec = Vec::with_capacity(40);
+                    rec.extend_from_slice(&expires.to_le_bytes());
+                    rec.extend_from_slice(seed.as_slice());
+                    std::fs::write(&seed_path, &rec)?;
                     nyx_store::restrict_file_mode(&seed_path)?;
                     println!("Reverse PQ secret request created (id={}):", tok.request_id);
                     println!("  {}", tok.encode()?);
@@ -978,13 +943,27 @@ async fn main() -> Result<()> {
                 }
                 RequestCmd::Open { submission } => {
                     let sub = ReverseSubmission::decode(&submission)?;
+                    if sub.request_id.is_empty()
+                        || sub.request_id.len() > 32
+                        || !sub.request_id.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        bail!("invalid request_id in submission");
+                    }
                     let seed_path = req_dir.join(format!("{}.seed", sub.request_id));
-                    let raw_seed = std::fs::read(&seed_path)
+                    let raw = std::fs::read(&seed_path)
                         .context("matching request private key not found locally")?;
-                    let seed: [u8; 32] = raw_seed
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("corrupt request seed"))?;
+                    if raw.len() != 40 {
+                        bail!("corrupt request key file");
+                    }
+                    let expires = u64::from_le_bytes(raw[..8].try_into().unwrap());
+                    if daemon::now_unix() > expires {
+                        let _ = std::fs::remove_file(&seed_path);
+                        bail!("reverse secret request has expired");
+                    }
+                    let seed: [u8; 32] = raw[8..40].try_into().unwrap();
                     let bundle = open_reverse_submission(&sub, &seed)?;
+                    // Delete ephemeral request key immediately on open!
+                    let _ = std::fs::remove_file(&seed_path);
                     for entry in bundle.entries {
                         if let SendEntry::Text { name, value } = entry {
                             println!("{name}\t{value}");
@@ -999,7 +978,11 @@ async fn main() -> Result<()> {
                 shares,
                 mnemonic,
             } => {
-                let root = RecoveryRoot::from_mnemonic(&mnemonic)?;
+                let phrase = match mnemonic {
+                    Some(m) => Zeroizing::new(m),
+                    None => read_passphrase(false, "Enter 24-word recovery mnemonic: ")?,
+                };
+                let root = RecoveryRoot::from_mnemonic(&phrase)?;
                 let shards = split_secret(root.entropy_bytes(), threshold, shares)?;
                 for s in shards {
                     println!("{}", s.encode());
@@ -1035,9 +1018,10 @@ async fn main() -> Result<()> {
                     pulled_members,
                     pushed_data,
                     pulled_data,
+                    quarantined_objects,
                 } => {
                     println!(
-                        "Sync complete: members (+{pushed_members} / -{pulled_members}), data (+{pushed_data} / -{pulled_data})"
+                        "Sync complete: members (+{pushed_members} / -{pulled_members}), data (+{pushed_data} / -{pulled_data}), quarantined={quarantined_objects}"
                     );
                 }
                 other => print_ok_or_err(other)?,
@@ -1048,7 +1032,10 @@ async fn main() -> Result<()> {
                 send_daemon_request(&data_dir, &DaemonRequest::Activity { limit }, true).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
-            } else if let DaemonResponse::Activity { rows } = resp {
+            } else if let DaemonResponse::Activity { rows, chain_gaps } = resp {
+                if chain_gaps > 0 {
+                    eprintln!("WARNING: detected {chain_gaps} activity log hash-chain gaps!");
+                }
                 for r in rows {
                     println!(
                         "{}  {:?}  pid={:?}  {}  [{}] {}",
@@ -1080,7 +1067,6 @@ async fn run_sandboxed_command(
 ) -> Result<()> {
     nyx_broker::proc_guard::harden_current_process();
 
-    // 1. Collect env vars & nyx:// references to resolve.
     let mut env_pairs: BTreeMap<String, String> = BTreeMap::new();
     if let Some(path) = env_file {
         let raw = std::fs::read_to_string(path)?;
@@ -1108,7 +1094,6 @@ async fn run_sandboxed_command(
         }
     }
 
-    // Parse broker routes & collect their nyx:// secret references too.
     let parsed_routes = parse_route_specs(&route_specs)?;
     for pr in &parsed_routes {
         if SecretRef::is_ref(&pr.secret_ref) {
@@ -1140,25 +1125,19 @@ async fn run_sandboxed_command(
         }
     }
 
-    // 2. Register process-tree taint BEFORE spawning child so child never has an untainted instant!
-    let mut run_id_bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut run_id_bytes);
-    let run_id = hex::encode(run_id_bytes);
-    let my_proc = current_proc_id();
-    if let Some(p) = my_proc {
-        let _ = send_daemon_request(
-            data_dir,
-            &DaemonRequest::RunTaint {
-                run_id: run_id.clone(),
-                pid: p.pid,
-                start_time: p.start_time,
-            },
-            true,
-        )
-        .await?;
-    }
+    // C5: Register process-tree taint strictly via SO_PEERCRED & FAIL CLOSED if registration fails!
+    let (run_id, audit_token) =
+        match send_daemon_request(data_dir, &DaemonRequest::RunTaint, true).await? {
+            DaemonResponse::Tainted {
+                run_id,
+                audit_token,
+            } => (run_id, audit_token),
+            DaemonResponse::Error { code, message } => {
+                bail!("failed to establish taint boundary ({code}): {message}")
+            }
+            _ => bail!("unexpected daemon response during taint registration"),
+        };
 
-    // 3. Optionally spin up zero-trust HTTP / Ephemeral TLS broker.
     let mut child_env: BTreeMap<String, String> = BTreeMap::new();
     let mut mask_secrets: Vec<Zeroizing<String>> = Vec::new();
 
@@ -1171,7 +1150,7 @@ async fn run_sandboxed_command(
         }
     }
 
-    let mut _ca_temp_path: Option<PathBuf> = None;
+    let mut ca_temp_path: Option<PathBuf> = None;
     let running_broker = if enable_broker && !parsed_routes.is_empty() {
         let mut broker_routes = Vec::new();
         let mut route_env_exports = Vec::new();
@@ -1203,12 +1182,15 @@ async fn run_sandboxed_command(
         }
 
         let audit_dir = data_dir.to_path_buf();
+        let audit_tok = audit_token.clone();
         let audit_cb = Arc::new(move |ev: nyx_broker::http_broker::BrokerAuditEvent| {
             let d = audit_dir.clone();
+            let tok = audit_tok.clone();
             tokio::spawn(async move {
                 let _ = send_daemon_request(
                     &d,
                     &DaemonRequest::RecordBrokerAudit {
+                        audit_token: tok,
                         route_alias: ev.route_alias,
                         method: ev.method,
                         path: ev.path,
@@ -1223,19 +1205,36 @@ async fn run_sandboxed_command(
             });
         });
 
-        let rb = start_broker(broker_routes, enable_tls, Some(audit_cb)).await?;
+        let rb = start_broker(broker_routes, enable_tls, current_proc_id(), Some(audit_cb)).await?;
         let base_url = rb.base_url();
         child_env.insert("NYX_BROKER_URL".into(), base_url.clone());
 
         if let Some(ref pem) = rb.ca_pem {
-            let ca_path = std::env::temp_dir().join(format!("nyx-broker-ca-{run_id}.pem"));
-            std::fs::write(&ca_path, pem)?;
+            // C5: Independent random filename (NEVER contains run_id!)
+            // Medium: Append ephemeral CA onto system trust bundle so non-broker HTTPS still works!
+            let mut rand_name = [0u8; 16];
+            OsRng.fill_bytes(&mut rand_name);
+            let ca_path = std::env::temp_dir().join(format!("nyx-ca-{}.pem", hex::encode(rand_name)));
+            let mut combined = String::new();
+            for sys_bundle in [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/cert.pem",
+            ] {
+                if let Ok(existing) = std::fs::read_to_string(sys_bundle) {
+                    combined.push_str(&existing);
+                    combined.push('\n');
+                    break;
+                }
+            }
+            combined.push_str(pem);
+            std::fs::write(&ca_path, combined)?;
             nyx_store::restrict_file_mode(&ca_path)?;
             let ca_str = ca_path.to_string_lossy().into_owned();
             child_env.insert("SSL_CERT_FILE".into(), ca_str.clone());
             child_env.insert("NODE_EXTRA_CA_CERTS".into(), ca_str.clone());
             child_env.insert("REQUESTS_CA_BUNDLE".into(), ca_str);
-            _ca_temp_path = Some(ca_path);
+            ca_temp_path = Some(ca_path);
         }
 
         for (alias, env_var, base_env_var, placeholder) in route_env_exports {
@@ -1251,7 +1250,6 @@ async fn run_sandboxed_command(
         None
     };
 
-    // 4. Spawn child command and optionally redact secrets from stdout/stderr.
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
     for (k, v) in &child_env {
@@ -1264,54 +1262,71 @@ async fn run_sandboxed_command(
     } else {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().context("spawn command")?;
-        let mut out = child.stdout.take().unwrap();
-        let mut err = child.stderr.take().unwrap();
-        let s1 = mask_secrets.clone();
-        let s2 = mask_secrets;
+        let out = child.stdout.take().unwrap();
+        let err = child.stderr.take().unwrap();
+        let patterns = Arc::new(build_secret_patterns(&mask_secrets));
+        let p1 = patterns.clone();
+        let p2 = patterns;
 
+        // Streaming redaction with holdback window (no unbounded read_to_end OOM!)
         let t_out = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf).await;
-            let (clean, _) = redact_bytes(&buf, &s1, false);
-            let mut stdout = tokio::io::stdout();
-            let _ = stdout.write_all(&clean).await;
-            let _ = stdout.flush().await;
+            let _ = stream_redact(out, tokio::io::stdout(), &p1).await;
         });
         let t_err = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf).await;
-            let (clean, _) = redact_bytes(&buf, &s2, false);
-            let mut stderr = tokio::io::stderr();
-            let _ = stderr.write_all(&clean).await;
-            let _ = stderr.flush().await;
+            let _ = stream_redact(err, tokio::io::stderr(), &p2).await;
         });
         let status = child.wait().await?;
         let _ = tokio::join!(t_out, t_err);
         status.code().unwrap_or(1)
     };
 
-    // 5. Teardown broker, temp CA file, and untaint our process.
     if let Some(rb) = running_broker {
         rb.shutdown();
     }
-    if let Some(p) = _ca_temp_path {
+    if let Some(p) = ca_temp_path {
         let _ = std::fs::remove_file(p);
     }
-    if let Some(p) = my_proc {
-        let _ = send_daemon_request(
-            data_dir,
-            &DaemonRequest::RunUntaint {
-                run_id,
-                pid: p.pid,
-                start_time: p.start_time,
-            },
-            false,
-        )
-        .await;
-    }
+    let _ = send_daemon_request(data_dir, &DaemonRequest::RunUntaint { run_id }, false).await;
 
     if exit_code != 0 {
         std::process::exit(exit_code);
+    }
+    Ok(())
+}
+
+/// Stream `reader` -> `writer` incrementally while holding back at most `max_pattern_len` trailing
+/// bytes so secrets split across chunk boundaries are redacted without buffering entire output.
+async fn stream_redact<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut reader: R,
+    mut writer: W,
+    patterns: &[Vec<u8>],
+) -> Result<()> {
+    let holdback = patterns.iter().map(Vec::len).max().unwrap_or(0);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            if !pending.is_empty() {
+                let (clean, _) = redact_with_patterns(&pending, patterns, false);
+                writer.write_all(&clean).await?;
+                writer.flush().await?;
+            }
+            break;
+        }
+        pending.extend_from_slice(&chunk[..n]);
+        if pending.len() > holdback {
+            let (clean, _) = redact_with_patterns(&pending, patterns, false);
+            if clean.len() > holdback {
+                let emit_len = clean.len() - holdback;
+                writer.write_all(&clean[..emit_len]).await?;
+                writer.flush().await?;
+                pending = clean[emit_len..].to_vec();
+            } else {
+                pending = clean;
+            }
+        }
     }
     Ok(())
 }
@@ -1359,6 +1374,7 @@ fn parse_route_specs(specs: &[String]) -> Result<Vec<ParsedRouteSpec>> {
                 "glob" => policy.allowed_globs.push(v.to_string()),
                 "graphql-ro" => policy.graphql_read_only = v == "true" || v == "1",
                 "graphql-op" => policy.graphql_operations.push(v.to_string()),
+                "graphql-hash" => policy.graphql_hashes.push(v.to_string()),
                 "jsonrpc" => policy.jsonrpc_methods.push(v.to_string()),
                 "max-requests" => policy.max_requests = Some(v.parse()?),
                 other => bail!("unknown route key: {other}"),

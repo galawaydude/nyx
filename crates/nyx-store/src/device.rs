@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! Local device state: Argon2id-wrapped 256-bit device root, alternating create-only
-//! `state-<gen>.sealed` files (never overwritten in place), and per-vault rollback anchors.
+//! Local device state: Argon2id-wrapped 256-bit device root, generation-bound AEAD AAD,
+//! newest-to-oldest crash fallback, directory fsync, and per-remote rollback anchors.
 
-use crate::{Result, StoreError, ensure_private_dir, restrict_file_mode};
+use crate::lock::FileLock;
+use crate::{Result, StoreError, ensure_private_dir, fsync_dir, restrict_file_mode};
 use nyx_core::frame::{FrameHash, VaultId};
 use nyx_crypto::aead::{open, seal};
-use nyx_crypto::kdf::{Argon2Config, PassphraseSealed, derive_key_parts, open_with_passphrase, seal_with_passphrase};
-use nyx_crypto::keys::DeviceIdentity;
+use nyx_crypto::kdf::{
+    Argon2Config, PassphraseSealed, derive_key_parts, open_with_passphrase, seal_with_passphrase,
+};
+use nyx_crypto::keys::{DeviceIdentity, KeyId};
 use nyx_crypto::mem::LockedSecret;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,8 +18,13 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const STATE_AAD: &[u8] = b"nyx/v1/device-state";
-const ROOT_AAD: &[u8] = b"nyx/v1/device-root-wrap";
+const ROOT_AAD: &[u8] = b"nyx/v2/device-root-wrap";
+
+fn state_aad(generation: u64) -> Vec<u8> {
+    let mut a = b"nyx/v2/device-state:".to_vec();
+    a.extend_from_slice(&generation.to_le_bytes());
+    a
+}
 
 /// Outer cleartext envelope holding unlock slots and sealed device payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +35,14 @@ pub struct SealedDeviceFile {
     pub sealed_payload: Vec<u8>,
 }
 
+/// Per-remote, per-vault rollback & withholding anchor (H9).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteAnchor {
+    pub member_hashes: Vec<FrameHash>,
+    pub data_hashes: Vec<FrameHash>,
+    pub device_max_seq: BTreeMap<KeyId, u64>,
+}
+
 /// Sensitive device state encrypted under the 256-bit `device_root`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceStatePayload {
@@ -34,9 +50,8 @@ pub struct DeviceStatePayload {
     pub device_seed: [u8; 32],
     pub default_vault: Option<VaultId>,
     pub vault_names: BTreeMap<VaultId, String>,
-    /// Per-vault highest known epoch / head anchor to detect remote rollback attacks.
-    pub rollback_anchors: BTreeMap<VaultId, (u64, Vec<FrameHash>)>,
-    /// Vault names approved for silent brokering (AI agents still never see raw values).
+    /// Keyed by `(remote_id, vault_id)` so multiple remotes never trigger false rollback alarms (H9).
+    pub remote_anchors: BTreeMap<(String, VaultId), RemoteAnchor>,
     pub auto_approve_vaults: Vec<String>,
     pub unlock_timeout_secs: u64,
 }
@@ -66,17 +81,21 @@ impl DeviceStore {
         &self.device_dir
     }
 
-    pub fn is_initialized(&self) -> bool {
-        self.latest_state_file().ok().flatten().is_some()
+    fn lock(&self) -> Result<FileLock> {
+        FileLock::acquire_exclusive(&self.device_dir.join("LOCK"))
     }
 
-    /// Initialize a brand-new device with a random 256-bit device root wrapped under `passphrase`.
+    pub fn is_initialized(&self) -> bool {
+        self.list_state_files().ok().is_some_and(|v| !v.is_empty())
+    }
+
     pub fn init(
         &self,
         device_name: String,
         passphrase: &[u8],
         argon2: Argon2Config,
     ) -> Result<(LockedSecret<32>, DeviceIdentity, DeviceStatePayload)> {
+        let _guard = self.lock()?;
         let device_root = LockedSecret::<32>::random();
         let identity = DeviceIdentity::generate();
         let payload = DeviceStatePayload {
@@ -84,41 +103,85 @@ impl DeviceStore {
             device_seed: *identity.seed_bytes(),
             default_vault: None,
             vault_names: BTreeMap::new(),
-            rollback_anchors: BTreeMap::new(),
+            remote_anchors: BTreeMap::new(),
             auto_approve_vaults: Vec::new(),
             unlock_timeout_secs: 900,
         };
-        let passphrase_slot = seal_with_passphrase(passphrase, ROOT_AAD, device_root.as_bytes(), argon2)?;
+        let passphrase_slot =
+            seal_with_passphrase(passphrase, ROOT_AAD, device_root.as_bytes(), argon2)?;
         self.write_new_generation(1, passphrase_slot, &device_root, &payload)?;
         Ok((device_root, identity, payload))
     }
 
-    /// Unlock the device using its master passphrase, returning the page-locked device root and decrypted state.
+    /// Unlock the device trying `state-<gen>.sealed` newest-to-oldest so a torn newest write
+    /// falls back cleanly to the last intact committed generation.
     pub fn unlock(
         &self,
         passphrase: &[u8],
     ) -> Result<(LockedSecret<32>, DeviceIdentity, DeviceStatePayload, u64, PassphraseSealed)> {
-        let Some((generation, path)) = self.latest_state_file()? else {
+        let mut files = self.list_state_files()?;
+        if files.is_empty() {
             return Err(StoreError::NotInitialized);
-        };
-        let raw = std::fs::read(&path)?;
-        let file: SealedDeviceFile =
-            ciborium::from_reader(raw.as_slice()).map_err(|e| StoreError::Codec(e.to_string()))?;
-        let root_vec = open_with_passphrase(passphrase, ROOT_AAD, &file.passphrase_slot)?;
-        let root_arr: [u8; 32] = root_vec
-            .as_slice()
-            .try_into()
-            .map_err(|_| StoreError::Codec("invalid device root length".into()))?;
-        let device_root = LockedSecret::new(root_arr);
-        let state_key = derive_key_parts("nyx/v1/device-state-key", &[device_root.as_bytes()]);
-        let pt = open(&state_key, STATE_AAD, &file.sealed_payload)?;
-        let payload: DeviceStatePayload =
-            ciborium::from_reader(pt.as_slice()).map_err(|e| StoreError::Codec(e.to_string()))?;
-        let identity = DeviceIdentity::from_seed(payload.device_seed);
-        Ok((device_root, identity, payload, generation, file.passphrase_slot))
+        }
+        files.reverse();
+        let mut last_err: Option<StoreError> = None;
+
+        for (expected_gen, path) in files {
+            let raw = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    continue;
+                }
+            };
+            let file: SealedDeviceFile = match ciborium::from_reader(raw.as_slice()) {
+                Ok(f) => f,
+                Err(e) => {
+                    last_err = Some(StoreError::Codec(e.to_string()));
+                    continue;
+                }
+            };
+            if file.generation != expected_gen {
+                last_err = Some(StoreError::Codec("state generation mismatch".into()));
+                continue;
+            }
+            let root_vec = match open_with_passphrase(passphrase, ROOT_AAD, &file.passphrase_slot) {
+                Ok(v) => v,
+                Err(e) => {
+                    // Wrong passphrase on an intact file fails immediately rather than falling back.
+                    return Err(e.into());
+                }
+            };
+            let root_arr: [u8; 32] = root_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::Codec("invalid device root length".into()))?;
+            let device_root = LockedSecret::new(root_arr);
+            let state_key = derive_key_parts("nyx/v2/device-state-key", &[device_root.as_bytes()]);
+            let aad = state_aad(file.generation);
+            match open(&state_key, &aad, &file.sealed_payload) {
+                Ok(pt) => {
+                    let payload: DeviceStatePayload = ciborium::from_reader(pt.as_slice())
+                        .map_err(|e| StoreError::Codec(e.to_string()))?;
+                    let identity = DeviceIdentity::from_seed(payload.device_seed);
+                    return Ok((
+                        device_root,
+                        identity,
+                        payload,
+                        expected_gen,
+                        file.passphrase_slot,
+                    ));
+                }
+                Err(e) => {
+                    last_err = Some(e.into());
+                    continue;
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(StoreError::NotInitialized))
     }
 
-    /// Persist updated device state into a brand-new `state-<gen+1>.sealed` file before removing old generations.
     pub fn save_state(
         &self,
         prev_gen: u64,
@@ -126,14 +189,17 @@ impl DeviceStore {
         device_root: &LockedSecret<32>,
         payload: &DeviceStatePayload,
     ) -> Result<u64> {
-        let next_gen = prev_gen + 1;
+        let _guard = self.lock()?;
+        let next_gen = prev_gen
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Codec("state generation overflow".into()))?;
         self.write_new_generation(next_gen, passphrase_slot, device_root, payload)?;
-        // Clean up older generations strictly after new generation is fsynced.
         for (g, p) in self.list_state_files()? {
             if g < next_gen {
                 let _ = std::fs::remove_file(p);
             }
         }
+        fsync_dir(&self.device_dir)?;
         Ok(next_gen)
     }
 
@@ -146,23 +212,26 @@ impl DeviceStore {
     ) -> Result<()> {
         let mut pt = Vec::new();
         ciborium::into_writer(payload, &mut pt).map_err(|e| StoreError::Codec(e.to_string()))?;
-        let state_key = derive_key_parts("nyx/v1/device-state-key", &[device_root.as_bytes()]);
-        let sealed_payload = seal(&state_key, STATE_AAD, &pt)?;
+        let state_key = derive_key_parts("nyx/v2/device-state-key", &[device_root.as_bytes()]);
+        let aad = state_aad(generation);
+        let sealed_payload = seal(&state_key, &aad, &pt)?;
 
         let file = SealedDeviceFile {
-            version: 1,
+            version: 2,
             generation,
             passphrase_slot,
             sealed_payload,
         };
         let mut encoded = Vec::new();
-        ciborium::into_writer(&file, &mut encoded).map_err(|e| StoreError::Codec(e.to_string()))?;
+        ciborium::into_writer(&file, &mut encoded)
+            .map_err(|e| StoreError::Codec(e.to_string()))?;
 
         let path = self.device_dir.join(format!("state-{generation}.sealed"));
         let mut f = OpenOptions::new().create_new(true).write(true).open(&path)?;
         f.write_all(&encoded)?;
         f.sync_all()?;
         restrict_file_mode(&path)?;
+        fsync_dir(&self.device_dir)?;
         Ok(())
     }
 
@@ -172,7 +241,10 @@ impl DeviceStore {
             let entry = entry?;
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if let Some(rest) = s.strip_prefix("state-").and_then(|r| r.strip_suffix(".sealed")) {
+            if let Some(rest) = s
+                .strip_prefix("state-")
+                .and_then(|r| r.strip_suffix(".sealed"))
+            {
                 if let Ok(generation) = rest.parse::<u64>() {
                     out.push((generation, entry.path()));
                 }
@@ -180,9 +252,5 @@ impl DeviceStore {
         }
         out.sort_by_key(|(g, _)| *g);
         Ok(out)
-    }
-
-    fn latest_state_file(&self) -> Result<Option<(u64, PathBuf)>> {
-        Ok(self.list_state_files()?.into_iter().last())
     }
 }

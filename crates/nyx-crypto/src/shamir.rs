@@ -59,7 +59,7 @@ impl RecoveryShare {
         let index = raw[1];
         let threshold = raw[2];
         let total = raw[3];
-        if index == 0 || threshold < 2 || total < threshold {
+        if index == 0 || threshold < 2 || total < threshold || index > total {
             return Err(CryptoError::Shamir("invalid shard parameters".into()));
         }
         let mut secret_id = [0u8; 8];
@@ -102,8 +102,10 @@ impl RecoveryShare {
 
 /// Split `secret` into `total` shares with reconstruction threshold `threshold`.
 pub fn split_secret(secret: &[u8], threshold: u8, total: u8) -> Result<Vec<RecoveryShare>> {
-    if secret.is_empty() {
-        return Err(CryptoError::Shamir("secret cannot be empty".into()));
+    if secret.len() != 32 {
+        return Err(CryptoError::Shamir(
+            "Shamir recovery requires a high-entropy 32-byte secret".into(),
+        ));
     }
     if threshold < 2 {
         return Err(CryptoError::Shamir("threshold must be at least 2".into()));
@@ -178,7 +180,7 @@ pub fn combine_shares(shares: &[RecoveryShare]) -> Result<Zeroizing<Vec<u8>>> {
         {
             return Err(CryptoError::Shamir("shares belong to different secrets or parameters".into()));
         }
-        if s.index == 0 || !seen_x.insert(s.index) {
+        if s.index == 0 || s.index > s.total || !seen_x.insert(s.index) {
             return Err(CryptoError::Shamir(format!("duplicate or invalid share index {}", s.index)));
         }
         if active.len() < threshold {

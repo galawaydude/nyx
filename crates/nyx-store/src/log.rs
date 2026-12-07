@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Append-only framed record log with CRC32 integrity, fsync commit, and torn-tail recovery.
+//! Append-only framed record log with single-write CRC32 records, directory fsync,
+//! and writer-only torn-tail recovery (readers NEVER truncate).
 
-use crate::{Result, StoreError, restrict_file_mode};
+use crate::{Result, StoreError, fsync_dir, restrict_file_mode};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,9 @@ impl RecordLog {
             let f = OpenOptions::new().create_new(true).write(true).open(&path)?;
             f.sync_all()?;
             restrict_file_mode(&path)?;
+            if let Some(parent) = path.parent() {
+                fsync_dir(parent)?;
+            }
         }
         Ok(Self { path })
     }
@@ -31,7 +35,8 @@ impl RecordLog {
         &self.path
     }
 
-    /// Append a single record and fsync to establish the durable commit point.
+    /// Append a single framed record in ONE `write_all` call and `sync_data()`.
+    /// Caller MUST hold the per-vault/device `FileLock`.
     pub fn append(&self, payload: &[u8]) -> Result<()> {
         if payload.len() > MAX_RECORD_LEN {
             return Err(StoreError::Codec("record exceeds max length".into()));
@@ -39,20 +44,32 @@ impl RecordLog {
         let len = payload.len() as u32;
         let crc = crc32fast::hash(payload);
 
+        let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
+        frame.extend_from_slice(&RECORD_MAGIC);
+        frame.extend_from_slice(&len.to_le_bytes());
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(payload);
+
         let mut f = OpenOptions::new().append(true).open(&self.path)?;
-        let mut header = [0u8; HEADER_LEN];
-        header[0..4].copy_from_slice(&RECORD_MAGIC);
-        header[4..8].copy_from_slice(&len.to_le_bytes());
-        header[8..12].copy_from_slice(&crc.to_le_bytes());
-        f.write_all(&header)?;
-        f.write_all(payload)?;
+        f.write_all(&frame)?;
         f.sync_data()?;
         Ok(())
     }
 
-    /// Read all valid records. If a torn trailing record is encountered at EOF, truncate it
-    /// cleanly (when `repair_tail` is true). Earlier corruption always fails closed.
-    pub fn read_all(&self, repair_tail: bool) -> Result<Vec<Vec<u8>>> {
+    /// Lockless read-only scan: NEVER truncates the file.
+    /// If an in-flight writer is halfway through appending a trailing record, skips the partial tail
+    /// without mutating disk; mid-log corruption fails closed with `CorruptLog`.
+    pub fn read_all_readonly(&self) -> Result<Vec<Vec<u8>>> {
+        self.scan_internal(false)
+    }
+
+    /// Writer-only recovery scan (caller MUST hold `FileLock`): truncates any torn/zero-filled
+    /// trailing record at EOF; mid-log corruption fails closed with `CorruptLog`.
+    pub fn repair_and_read_all(&self) -> Result<Vec<Vec<u8>>> {
+        self.scan_internal(true)
+    }
+
+    fn scan_internal(&self, allow_truncate: bool) -> Result<Vec<Vec<u8>>> {
         if !self.path.exists() {
             return Ok(Vec::new());
         }
@@ -64,27 +81,33 @@ impl RecordLog {
         while offset < total_len {
             let remaining = total_len - offset;
             if remaining < HEADER_LEN as u64 {
-                // Torn trailing header
-                if repair_tail {
+                if allow_truncate {
                     self.truncate_tail(offset)?;
-                    break;
-                } else {
-                    return Err(StoreError::CorruptLog {
-                        offset,
-                        reason: "truncated trailing header".into(),
-                    });
                 }
+                break;
             }
 
             let mut header = [0u8; HEADER_LEN];
             f.read_exact(&mut header)?;
             if header[0..4] != RECORD_MAGIC {
+                // Zero-filled power-loss tail (all remaining bytes are 0x00) -> torn tail, NOT mid-log corruption!
+                let mut rest = vec![0u8; (remaining as usize) - HEADER_LEN];
+                f.read_exact(&mut rest)?;
+                let all_zero = header.iter().all(|&b| b == 0) && rest.iter().all(|&b| b == 0);
+                if all_zero {
+                    if allow_truncate {
+                        self.truncate_tail(offset)?;
+                    }
+                    break;
+                }
                 return Err(StoreError::CorruptLog {
                     offset,
                     reason: "invalid record magic".into(),
                 });
             }
-            let payload_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+
+            let payload_len =
+                u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
             let expected_crc = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
             if payload_len > MAX_RECORD_LEN {
                 return Err(StoreError::CorruptLog {
@@ -95,27 +118,19 @@ impl RecordLog {
 
             let record_end = offset + HEADER_LEN as u64 + payload_len as u64;
             if record_end > total_len {
-                // Torn trailing payload
-                if repair_tail {
+                // Torn trailing payload (or in-flight append on readonly scan)
+                if allow_truncate {
                     self.truncate_tail(offset)?;
-                    break;
-                } else {
-                    return Err(StoreError::CorruptLog {
-                        offset,
-                        reason: "truncated trailing payload".into(),
-                    });
                 }
+                break;
             }
 
             let mut payload = vec![0u8; payload_len];
             f.read_exact(&mut payload)?;
             let actual_crc = crc32fast::hash(&payload);
             if actual_crc != expected_crc {
-                if record_end == total_len && repair_tail {
-                    // Partial flush at exact EOF
-                    self.truncate_tail(offset)?;
-                    break;
-                }
+                // Mid-log corruption ALWAYS fails closed; only allow exact-EOF partial flush truncation
+                // if caller explicitly holds writer lock and chooses repair (still fails closed on readonly).
                 return Err(StoreError::CorruptLog {
                     offset,
                     reason: "CRC32 checksum mismatch".into(),

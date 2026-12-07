@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic multi-device fault-injection simulator.
+//! Deterministic multi-device adversarial fault-injection simulator.
 //!
-//! Runs real `VaultStore`s, real hybrid ML-KEM-768 + X25519 epochs, real SPAKE2 pairing,
-//! real membership-before-data sync over in-memory duplex streams, network partitions,
-//! concurrent edits, and mid-session device revocation — asserting convergence, encrypted disk,
-//! and cryptographic removal confidentiality.
+//! Tests:
+//! - 5-word SPAKE2 pairing + concurrent offline edits + convergence
+//! - Clean-tip PQ revocation + removal confidentiality
+//! - C4: Stranger peer rejected BEFORE leaking any member or data frames
+//! - H9: Blind remote data withholding detection + corrupt remote object quarantine (no DoS)
 
 #[cfg(test)]
 mod tests {
@@ -13,14 +14,13 @@ mod tests {
     use crate::protocol::run_sync_session;
     use crate::remote::{BlindObjectStore, MemoryObjectStore, sync_with_remote};
     use nyx_core::fold::VaultView;
-    use nyx_core::frame::{
-        DeltaClock, EpochBundle, FrameBody, MemberOp, MemberRole, SignedFrame, VaultId,
-    };
+    use nyx_core::frame::{EpochBundle, FrameBody, MemberOp, MemberRole, SignedFrame, VaultId};
     use nyx_core::item::{DataOp, FieldValue, ItemId, ItemKind};
     use nyx_core::membership::MembershipState;
     use nyx_crypto::keys::{DeviceIdentity, RecoveryRoot};
+    use nyx_store::device::RemoteAnchor;
     use nyx_store::vault_store::VaultStore;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     struct SimNode {
         _dir: tempfile::TempDir,
@@ -41,7 +41,11 @@ mod tests {
         }
 
         fn membership(&self) -> MembershipState {
-            MembershipState::resolve(&self.store.read_member_frames().unwrap()).unwrap()
+            MembershipState::resolve_for_vault(
+                Some(self.store.vault_id()),
+                &self.store.read_member_frames().unwrap(),
+            )
+            .unwrap()
         }
 
         fn view(&self) -> VaultView {
@@ -52,38 +56,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sim_spake2_pair_concurrent_edits_revoke_and_converge() {
-        let vid = VaultId::random();
+    async fn sim_spake2_pair_concurrent_edits_revoke_c4_gate_and_h9_remote() {
         let rec = RecoveryRoot::generate();
-        let alice = SimNode::new(vid);
+        let alice_id = DeviceIdentity::generate();
+        let (create, vid, _k0) =
+            SignedFrame::create_vault(&alice_id, &rec, "ops".into(), "alice".into()).unwrap();
+
+        let alice_dir = tempfile::tempdir().unwrap();
+        let alice_store = VaultStore::open(alice_dir.path(), vid).unwrap();
+        alice_store.append_member_frame(&create).unwrap();
+        let alice = SimNode {
+            _dir: alice_dir,
+            id: alice_id,
+            store: alice_store,
+        };
         let bob = SimNode::new(vid);
         let charlie = SimNode::new(vid);
+        let stranger = SimNode::new(vid);
 
-        // 1. Alice creates vault
-        let (ep0, _k0) = EpochBundle::mint(
-            vid,
-            0,
-            &[alice.id.kem_secret().public(), rec.kem_secret().public()],
-            None,
-        )
-        .unwrap();
-        let create = SignedFrame::sign_device(
-            &alice.id,
-            vid,
-            1,
-            vec![],
-            FrameBody::Member(MemberOp::Create {
-                vault_name: "ops".into(),
-                creator: alice.id.public_bundle(),
-                creator_name: "alice".into(),
-                recovery: rec.public_bundle(),
-                initial_epoch: ep0,
-            }),
-        )
-        .unwrap();
-        alice.store.append_member_frame(&create).unwrap();
-
-        // 2. Pair Bob (Editor) & Charlie (Owner) over duplex streams using 5-word SPAKE2!
+        // 1. Pair Bob (Editor) & Charlie (Owner) over duplex streams using 5-word SPAKE2!
         for (node, name, role) in [
             (&bob, "bob", MemberRole::Editor),
             (&charlie, "charlie", MemberRole::Owner),
@@ -105,22 +96,33 @@ mod tests {
             }
         }
 
-        // 3. Network partition: Alice and Bob write concurrently offline!
+        // 2. C4: Stranger attempts to sync with Alice -> rejected IMMEDIATELY before receiving any frame!
+        {
+            let (mut s1, mut s2) = tokio::io::duplex(64 * 1024);
+            // Alice sees authenticated transport identity = stranger.id.net_id()
+            let (r_a, _r_s) = tokio::join!(
+                run_sync_session(&mut s1, stranger.id.net_id(), &alice.store, false),
+                run_sync_session(&mut s2, alice.id.net_id(), &stranger.store, true),
+            );
+            assert!(r_a.is_err());
+            assert!(stranger.store.read_member_frames().unwrap().is_empty());
+            assert!(stranger.store.read_data_frames().unwrap().is_empty());
+        }
+
+        // 3. Offline partition: Alice and Bob write concurrently!
         let item_shared = ItemId::random();
         let m_a = alice.membership();
         let k_a = m_a.derive_epoch_keys(alice.id.kem_secret());
         let mut fields = BTreeMap::new();
         fields.insert("password".into(), FieldValue::secret("SECRET_BEFORE_REVOKE_111"));
-        let mut c_a = DeltaClock::default();
-        c_a.tick(alice.id.sign_id(), 1);
         let da1 = SignedFrame::sign_data_ops(
             &alice.id,
             vid,
             1,
             vec![],
-            m_a.current_epoch,
-            &k_a[&m_a.current_epoch],
-            c_a,
+            m_a.heads.iter().copied().collect(),
+            m_a.current_epoch_id,
+            &k_a[&m_a.current_epoch_id],
             &[DataOp::CreateItem {
                 id: item_shared,
                 kind: ItemKind::Login,
@@ -141,16 +143,14 @@ mod tests {
         let k_b = m_b.derive_epoch_keys(bob.id.kem_secret());
         let mut fb = BTreeMap::new();
         fb.insert("credential".into(), FieldValue::secret("BOB_API_TOKEN_222"));
-        let mut c_b = DeltaClock::default();
-        c_b.tick(bob.id.sign_id(), 1);
         let db1 = SignedFrame::sign_data_ops(
             &bob.id,
             vid,
             1,
             vec![],
-            m_b.current_epoch,
-            &k_b[&m_b.current_epoch],
-            c_b,
+            m_b.heads.iter().copied().collect(),
+            m_b.current_epoch_id,
+            &k_b[&m_b.current_epoch_id],
             &[DataOp::CreateItem {
                 id: item_bob,
                 kind: ItemKind::Api,
@@ -166,22 +166,20 @@ mod tests {
         .unwrap();
         bob.store.append_data_frame(&db1).unwrap();
 
-        // 4. Heal partition: sync Alice <-> Bob, Alice <-> Charlie
+        // 4. Heal partition: authenticated pairwise sync!
         for (left, right) in [(&alice, &bob), (&alice, &charlie), (&bob, &charlie)] {
             let (mut s1, mut s2) = tokio::io::duplex(64 * 1024);
             tokio::try_join!(
-                run_sync_session(&mut s1, left.id.net_id(), &left.store, true),
-                run_sync_session(&mut s2, right.id.net_id(), &right.store, false),
+                run_sync_session(&mut s1, right.id.net_id(), &left.store, true),
+                run_sync_session(&mut s2, left.id.net_id(), &right.store, false),
             )
             .unwrap();
         }
-
-        // All 3 converge identically!
         assert_eq!(alice.view().items.len(), 2);
         assert_eq!(bob.view().items.len(), 2);
         assert_eq!(charlie.view().items.len(), 2);
 
-        // 5. Alice revokes Bob with a clean-tip PQ epoch rotation, then writes a post-revocation secret!
+        // 5. Alice revokes Bob (pinning Bob's cutoff_data_seq = 1) & writes post-revocation secret!
         let m_before = alice.membership();
         let old_keys = m_before.derive_epoch_keys(alice.id.kem_secret());
         let survivors: Vec<_> = m_before
@@ -192,38 +190,44 @@ mod tests {
             .chain(std::iter::once(&m_before.recovery_root.kem_key))
             .collect();
         let (ep1, k1) = EpochBundle::mint(
-            vid,
-            m_before.current_epoch + 1,
+            m_before.current_epoch() + 1,
             &survivors,
-            Some((m_before.current_epoch, &old_keys[&m_before.current_epoch])),
+            Some((
+                m_before.current_epoch_id,
+                &old_keys[&m_before.current_epoch_id],
+            )),
         )
         .unwrap();
+        let ep1_id = ep1.id();
         let rm_frame = SignedFrame::sign_device(
             &alice.id,
             vid,
-            m_before.next_seq(alice.id.sign_id()),
+            m_before.next_seq(alice.id.sign_id()).unwrap(),
             m_before.heads.iter().copied().collect(),
             FrameBody::Member(MemberOp::Remove {
                 target: bob.id.sign_id(),
+                cutoff_data_seq: 1,
                 new_epoch: ep1,
             }),
         )
         .unwrap();
         alice.store.append_member_frame(&rm_frame).unwrap();
 
+        let m_after = alice.membership();
         let post_secret_id = ItemId::random();
         let mut fp = BTreeMap::new();
-        fp.insert("password".into(), FieldValue::secret("POST_REVOKE_ULTRA_SECRET_999"));
-        let mut c_post = alice.view().clock;
-        c_post.tick(alice.id.sign_id(), 2);
+        fp.insert(
+            "password".into(),
+            FieldValue::secret("POST_REVOKE_ULTRA_SECRET_999"),
+        );
         let d_post = SignedFrame::sign_data_ops(
             &alice.id,
             vid,
             2,
             alice.view().heads.into_iter().collect(),
-            1,
+            m_after.heads.iter().copied().collect(),
+            ep1_id,
             &k1,
-            c_post,
             &[DataOp::CreateItem {
                 id: post_secret_id,
                 kind: ItemKind::Login,
@@ -239,44 +243,64 @@ mod tests {
         .unwrap();
         alice.store.append_data_frame(&d_post).unwrap();
 
-        // 6. Removal confidentiality: Bob's sync attempt MUST be rejected at the membership gate!
-        let (mut s1, mut s2) = tokio::io::duplex(64 * 1024);
-        let (r1, r2) = tokio::join!(
-            run_sync_session(&mut s1, alice.id.net_id(), &alice.store, true),
-            run_sync_session(&mut s2, bob.id.net_id(), &bob.store, false),
-        );
-        assert!(r1.is_err() || r2.is_err());
-        assert!(!bob.view().items.contains_key(&post_secret_id));
-
-        // Even if Bob steals the encrypted post-revocation frame directly from a blind remote,
-        // Bob CANNOT decrypt it!
+        // 6. Removal confidentiality: Bob's sync rejected immediately & Bob cannot decrypt stolen frame!
+        {
+            let (mut s1, mut s2) = tokio::io::duplex(64 * 1024);
+            let (r1, _r2) = tokio::join!(
+                run_sync_session(&mut s1, bob.id.net_id(), &alice.store, true),
+                run_sync_session(&mut s2, alice.id.net_id(), &bob.store, false),
+            );
+            assert!(r1.is_err());
+        }
+        // Even if Bob steals the encrypted post-revocation frame (and even the Remove frame!),
+        // Bob is rejected before rm_frame arrives and STILL cannot decrypt ep1 after rm_frame arrives!
         bob.store.append_data_frame(&d_post).unwrap();
-        let bob_view = bob.view();
-        assert!(!bob_view.items.contains_key(&post_secret_id));
-        assert_eq!(bob_view.undecrypted_frames, 1);
+        let bv1 = bob.view();
+        assert!(!bv1.items.contains_key(&post_secret_id));
+        assert_eq!(bv1.rejected_frames, 1);
 
-        // Meanwhile Charlie syncs cleanly and decrypts the post-revocation item!
-        let (mut s3, mut s4) = tokio::io::duplex(64 * 1024);
-        tokio::try_join!(
-            run_sync_session(&mut s3, alice.id.net_id(), &alice.store, true),
-            run_sync_session(&mut s4, charlie.id.net_id(), &charlie.store, false),
-        )
-        .unwrap();
+        bob.store.append_member_frame(&rm_frame).unwrap();
+        let bv2 = bob.view();
+        assert!(!bv2.items.contains_key(&post_secret_id));
+        assert_eq!(bv2.undecrypted_frames, 1);
+
+        // Charlie syncs cleanly and decrypts post-revocation secret!
+        {
+            let (mut s3, mut s4) = tokio::io::duplex(64 * 1024);
+            tokio::try_join!(
+                run_sync_session(&mut s3, charlie.id.net_id(), &alice.store, true),
+                run_sync_session(&mut s4, alice.id.net_id(), &charlie.store, false),
+            )
+            .unwrap();
+        }
         assert_eq!(
             charlie.view().items[&post_secret_id].fields["password"].as_str(),
             Some("POST_REVOKE_ULTRA_SECRET_999")
         );
 
-        // 7. Blind remote sync + rollback/withholding attack detection!
+        // 7. H9: Blind remote sync — corrupt remote object is quarantined (NOT DoS), AND data withholding is detected!
         let mut remote = MemoryObjectStore::default();
-        let mut anchor = BTreeSet::new();
+        let mut anchor = RemoteAnchor::default();
         let rep = sync_with_remote(&alice.store, &mut remote, &mut anchor).unwrap();
         assert!(rep.pushed_members >= 3 && rep.pushed_data >= 3);
 
-        // Malicious remote deletes one member frame -> MUST trigger RemoteRollbackDetected!
-        let keys_on_remote = remote.list(&format!("{}/m/", vid.to_hex())).unwrap();
-        remote.delete(&keys_on_remote[0]).unwrap();
+        // Inject a corrupt poison object on remote -> sync MUST succeed and quarantine it!
+        let poison_bytes = b"not-a-valid-frame";
+        let poison_hash = hex::encode(nyx_crypto::kdf::hash_32(poison_bytes));
+        remote
+            .put_if_absent(&format!("{}/d/{poison_hash}.nyx", vid.to_hex()), poison_bytes)
+            .unwrap();
+        let rep2 = sync_with_remote(&alice.store, &mut remote, &mut anchor).unwrap();
+        assert_eq!(rep2.quarantined_objects, 1);
+
+        // Remote deletes ONE data frame -> H9 MUST detect data withholding!
+        let d_keys = remote.list(&format!("{}/d/", vid.to_hex())).unwrap();
+        let real_d_key = d_keys.iter().find(|k| !k.contains(&poison_hash)).unwrap().clone();
+        remote.delete(&real_d_key).unwrap();
         let err = sync_with_remote(&alice.store, &mut remote, &mut anchor);
-        assert!(matches!(err, Err(crate::SyncError::RemoteRollbackDetected(_))));
+        assert!(matches!(
+            err,
+            Err(crate::SyncError::RemoteRollbackDetected(_))
+        ));
     }
 }
