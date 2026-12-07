@@ -56,24 +56,26 @@ broker for developers, CI pipelines, and AI agents.
 
 ## 3. Canonical Frames & Causal CRDT (`nyx-core`)
 
-- **`NYX1` Signed Frames**: Canonical CBOR payload + Ed25519 signature over domain-separated BLAKE3 hash.
-- **Membership DAG**: `Create`, `Add(role, consent)`, `Remove`, `SetRole`, `RotateEpoch`, `Rewrap`, `RotateRecovery`.
-  - Equivocation detection: two distinct frames at the same `(author, seq)` emit an immutable `FraudProof`
-    that quarantines the author and parks conflicting writes.
-  - Removed public keys can never be re-added (prevents delegation revival).
-- **Clockless Causal Folding**:
-  - Data ops carry causal `DeltaClock` vectors — zero wall-clock or HLC timestamps in merge ordering.
-  - Tie-breaking is total and deterministic over `(author, seq, frame_hash, op_index)`.
-  - Tags use an add-wins Observed-Remove Set (`OR-Set`); field edits preserve full encrypted version history.
+- **Exact Wire-Bytes `NYX1` Signed Frames (`version = 2`)**: Signatures and `FrameHash` bind exact `raw_payload` CBOR bytes (`#[serde(deny_unknown_fields)]`), with strict Ed25519 verification (`verify_strict`).
+- **Pinned Genesis (`VaultId`)**: `VaultId` is the first 16 bytes of the genesis `Create` frame's BLAKE3 hash; any alternate `Create` frame is rejected deterministically.
+- **Membership DAG**: `Create`, `Add(role, consent)`, `SetRole`, `Remove(cutoff_data_seq, new_epoch)`, `RotateEpoch`, `Rewrap`, `RotateRecovery` (recovery-root only), `ClearFraud` (recovery-root only).
+  - Removal supremacy resolves concurrent/backdated removals by `(tier, seniority, KeyId)` before cutting off non-ancestor frames of removed authors.
+  - Strict epoch monotonicity (`new_epoch.epoch == parent_epoch + 1`) and `EpochId(epoch, commit)` keying with post-resolution clean-tip verification (`needs_rotation` parks writes if concurrent removals leave a removed key wrapped).
+  - `BrokerOnly` devices are excluded from epoch key wraps and blocked from raw secret resolution.
+  - Member-scoped equivocation detection voids only frames at `seq >= fork_seq` so strangers cannot freeze vaults and prior `Remove`s are never retroactively voided.
+- **DAG-Causal Folding**:
+  - Data frames bind `member_heads` in AEAD AAD and are authorized as-of their causal membership frontier + pinned `cutoff_data_seq`.
+  - Causality is derived strictly from verified `parents: Vec<FrameHash>` (no untrusted embedded clocks or wall clocks); LWW registers resolve via maximal causal frontier + ONE strict total order `(frame_hash, op_index)`.
 
 ## 4. Crash-Safe Append-Only Storage (`nyx-store`)
 
 Invariants:
-1. **Create-only / Append-only / Delete-only** — log and pack files are never overwritten or renamed in place.
-2. **Fsync commit point** — every appended framed record (`magic + len + crc32c + payload`) is fsynced before ack.
-3. **Torn-tail recovery** — a partial trailing record on reopen is safely truncated; mid-file corruption fails closed (`CorruptLog`).
-4. **Lockless readers** — checkpoint packs (`gen-<n>.pack`) are immutable; readers never block writers.
-5. **Write-before-delete compaction** — new checkpoint pack is written and fsynced before reclaiming old WAL segments.
+1. **Per-vault exclusive `flock` for writers** — lockless readers never truncate logs.
+2. **Single-write CRC32 records + fsync + directory fsync** — every record is written in one syscall and synced alongside directory metadata.
+3. **Writer-only torn-tail & zero-tail recovery** — truncated or zero-filled power-loss suffixes are trimmed on writer open; mid-log corruption fails closed (`CorruptLog`).
+4. **Fail-closed checkpoint packs** — immutable `gen-<n>.pack` snapshots fail closed on corruption unless an older verified pack + WALs exist.
+5. **Generation-bound AEAD device state** — binds `generation` in AEAD AAD and falls back newest-to-oldest across `state-<gen>.sealed` on torn newest state files.
+6. **Hash-chained encrypted activity log** — detects missing or tampered audit entries explicitly.
 
 ## 5. Sync, SPAKE2 Pairing & Deterministic Simulation (`nyx-sync`)
 
