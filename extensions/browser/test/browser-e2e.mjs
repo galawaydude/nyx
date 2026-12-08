@@ -58,6 +58,7 @@ function readBody(req) {
   });
 }
 
+let otherPort = 0;
 const server = createServer(async (req, res) => {
   const host = (req.headers.host || "").split(":")[0];
   const url = new URL(req.url, "http://x");
@@ -81,6 +82,15 @@ const server = createServer(async (req, res) => {
       );
     }
     if (url.pathname === "/forgot") return send(page("Reset", `<h1 id="reset">Reset your password</h1>`));
+    if (url.pathname === "/link-login") {
+      return send(
+        page(
+          "Sign in",
+          `<input id="email" type="text" name="username" placeholder="Username"><input id="pw" type="password">
+           <a id="go" class="btn" href="/home">Log In</a>`,
+        ),
+      );
+    }
     if (url.pathname === "/change" && req.method === "GET") {
       return send(
         page(
@@ -94,6 +104,23 @@ const server = createServer(async (req, res) => {
       );
     }
     if (url.pathname === "/change") return redirect("/home");
+  }
+  if (host === "school.localhost") {
+    const signedIn = /(?:^|; )school=1/.test(req.headers.cookie || "");
+    if (url.pathname === "/authenticate") {
+      if (signedIn) return send(welcome);
+      return send(page("Sign in", `<iframe id="frame" src="/frame-login" style="width:600px;height:300px;border:0"></iframe>`));
+    }
+    if (url.pathname === "/frame-login" && req.method === "GET") return send(loginForm("/frame-login"));
+    if (url.pathname === "/frame-login") {
+      const b = await readBody(req);
+      if (b.get("password") !== "school-right-pw") return send(loginForm("/frame-login", "Wrong password"));
+      res.setHeader("set-cookie", "school=1; Path=/");
+      return send(page("Signing in", "", "window.parent.location.reload()"));
+    }
+    if (url.pathname === "/embeds-other-site") {
+      return send(page("Embed", `<iframe id="frame" src="http://school.localhost:${otherPort}/frame-login" style="width:600px;height:300px;border:0"></iframe>`));
+    }
   }
   if (host === "accounts.localhost") {
     if (url.pathname === "/identifier" && req.method === "GET") {
@@ -197,6 +224,18 @@ async function type(selector, text) {
   await cdp.send("Input.insertText", { text }, session);
 }
 
+async function typeInFrame(selector, text) {
+  await evaluate(`document.querySelector("#frame").contentDocument.querySelector(${JSON.stringify(selector)}).focus()`);
+  await cdp.send("Input.insertText", { text }, session);
+}
+
+async function clickInFrame(selector) {
+  const box = await evaluate(
+    `(() => { const f = document.querySelector("#frame").getBoundingClientRect(); const r = document.querySelector("#frame").contentDocument.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [f.x + r.x + r.width / 2, f.y + r.y + r.height / 2]; })()`,
+  );
+  await clickAt(box[0], box[1]);
+}
+
 async function barNodes() {
   const { root: doc } = await cdp.send("DOM.getDocument", { depth: -1, pierce: true }, session);
   const found = [];
@@ -252,6 +291,10 @@ async function main() {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
   const at = (host, path) => `http://${host}:${port}${path}`;
+  const other = createServer((req, res) => server.emit("request", req, res));
+  await new Promise((r) => other.listen(0, "127.0.0.1", r));
+  otherPort = other.address().port;
+  other.unref();
 
   browser = spawn(
     chromiumBin,
@@ -400,6 +443,62 @@ async function main() {
     await until("reset page", async () => (await evaluate("location.pathname")) === "/forgot");
     await sleep(1500);
     assert.equal(await bar(), null);
+  });
+
+  await scenario("a login button that is really a link still offers to save", async () => {
+    await navigate(at("forum.localhost", "/link-login"));
+    await type("#email", "linker");
+    await type("#pw", "link-pw");
+    await click("#go");
+    await until("welcome page", async () => (await evaluate("location.pathname")) === "/home");
+    const b = await until("save bar", bar);
+    assert.match(b.title, /linker/);
+    await clickBar("Not now");
+    await until("bar closes", async () => !(await bar()));
+  });
+
+  await scenario("a login form inside a same-site frame is caught, ignoring the failed try", async () => {
+    await navigate(at("school.localhost", "/authenticate"));
+    await until("login frame", async () => evaluate(`!!document.querySelector("#frame").contentDocument?.querySelector("#pw")`));
+    await typeInFrame("#email", "student@example.com");
+    await typeInFrame("#pw", "school-wrong-pw");
+    await clickInFrame("#go");
+    await until("error in frame", async () => evaluate(`!!document.querySelector("#frame").contentDocument?.querySelector("#err")`));
+    await sleep(1500);
+    assert.equal(await bar(), null);
+    await typeInFrame("#email", "student@example.com");
+    await typeInFrame("#pw", "school-right-pw");
+    await clickInFrame("#go");
+    await until("signed in", async () => evaluate(`!!document.querySelector("#home")`));
+    const b = await until("save bar", bar);
+    assert.match(b.title, /student@example\.com/);
+    await clickBar("Save");
+    await until("saved", async () => logins().some((i) => i.title === "school.localhost"));
+    const s = JSON.stringify(secretOf("school.localhost"));
+    assert.ok(s.includes("school-right-pw") && !s.includes("school-wrong-pw"));
+  });
+
+  await scenario("a login inside a frame from another origin is ignored", async () => {
+    await navigate(at("school.localhost", "/embeds-other-site"));
+    await until("other-site frame", async () => {
+      const ready = await cdp.send("Page.getFrameTree", {}, session);
+      return (ready.frameTree.childFrames || []).length > 0;
+    });
+    await sleep(800);
+    const before = logins().length;
+    const { frameTree } = await cdp.send("Page.getFrameTree", {}, session);
+    const child = frameTree.childFrames[0].frame.id;
+    const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: child, worldName: "e2e" }, session);
+    const inFrame = (expression) => cdp.send("Runtime.evaluate", { expression, contextId: executionContextId, returnByValue: true }, session);
+    await inFrame(`document.querySelector("#email").focus()`);
+    await cdp.send("Input.insertText", { text: "embedded@example.com" }, session);
+    await inFrame(`document.querySelector("#pw").focus()`);
+    await cdp.send("Input.insertText", { text: "embedded-pw" }, session);
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, session);
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, session);
+    await sleep(2000);
+    assert.equal(await bar(), null);
+    assert.equal(logins().length, before);
   });
 
   await scenario("Not now dismisses without saving", async () => {

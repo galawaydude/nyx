@@ -125,7 +125,7 @@ async function evaluateOffer(tabId, offer) {
   return offer;
 }
 
-async function captureLogin(tabId, origin, msg) {
+async function captureLogin(tabId, origin, msg, frameId) {
   if (typeof msg.password !== "string" || msg.password.length === 0 || msg.password.length > 4096) {
     return { ok: false, error: { code: "bad-request", message: "bad password" } };
   }
@@ -135,6 +135,7 @@ async function captureLogin(tabId, origin, msg) {
   const offer = {
     id: newOfferId(),
     origin,
+    frameId,
     kind,
     username: merged.username,
     password: msg.password,
@@ -153,7 +154,7 @@ async function captureLogin(tabId, origin, msg) {
   if (!evaluated) return { ok: true, result: { offer: null } };
   rememberedUsernames.delete(tabId);
   api.tabs
-    .sendMessage(tabId, { type: "nyx-save-offer", offer: offerView(evaluated), samePage: true }, { frameId: 0 })
+    .sendMessage(tabId, { type: "nyx-save-offer", offer: offerView(evaluated), samePage: true }, { frameId })
     .catch(() => {});
   return { ok: true, result: { offer: offerView(evaluated) } };
 }
@@ -190,25 +191,49 @@ async function activeTab() {
   return tab || null;
 }
 
+const FRAME_TYPES = new Set(["capture", "remember-username", "frame-hello", "save-bar-relay"]);
+const MAX_FRAMES_PER_TAB = 16;
+const loginFrames = new Map();
+
+function rememberFrame(tabId, frameId) {
+  const frames = loginFrames.get(tabId) || [];
+  const next = frames.filter((f) => f !== frameId);
+  next.push(frameId);
+  loginFrames.set(tabId, next.slice(-MAX_FRAMES_PER_TAB));
+}
+
+async function deliverFill(tabId, frameId, message) {
+  try {
+    const r = await api.tabs.sendMessage(tabId, message, { frameId });
+    return !!(r && r.filled);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function frameReady(tabId, frameId, origin) {
+  try {
+    const r = await api.tabs.sendMessage(tabId, { type: "nyx-fill-probe", origin }, { frameId });
+    return !!(r && r.ready);
+  } catch (_) {
+    return false;
+  }
+}
+
 async function fillTab(tab, itemId) {
   const origin = tab && L.webOrigin(tab.url || "");
   if (!origin) return { ok: false, error: { code: "bad-origin", message: "This page cannot be filled" } };
   const reply = await call({ type: "fill", origin, item_id: itemId });
   if (!reply.ok) return reply;
   const r = reply.result;
-  try {
-    const delivered = await api.tabs.sendMessage(
-      tab.id,
-      { type: "nyx-fill", origin, username: r.username || null, password: r.password || null, totp: r.totp || null },
-      { frameId: 0 },
-    );
-    if (!delivered || !delivered.filled) {
-      return { ok: false, error: { code: "no-form", message: "No login form found on this page" } };
+  const message = { type: "nyx-fill", origin, username: r.username || null, password: r.password || null, totp: r.totp || null };
+  if (await deliverFill(tab.id, 0, message)) return { ok: true, result: { filled: true } };
+  for (const frameId of [...(loginFrames.get(tab.id) || [])].reverse()) {
+    if ((await frameReady(tab.id, frameId, origin)) && (await deliverFill(tab.id, frameId, message))) {
+      return { ok: true, result: { filled: true } };
     }
-  } catch (_) {
-    return { ok: false, error: { code: "no-form", message: "The page is not ready to be filled" } };
   }
-  return { ok: true, result: { filled: true } };
+  return { ok: false, error: { code: "no-form", message: "No login form found on this page" } };
 }
 
 async function popupState() {
@@ -291,7 +316,21 @@ async function handleContent(msg, sender, origin) {
       );
     }
     case "capture":
-      return captureLogin(sender.tab.id, origin, msg);
+      return captureLogin(sender.tab.id, origin, msg, sender.frameId);
+    case "frame-hello":
+      if (sender.frameId === 0) return { ok: false, error: { code: "bad-request", message: "not a frame" } };
+      rememberFrame(sender.tab.id, sender.frameId);
+      return { ok: true, result: { known: true } };
+    case "save-bar-relay": {
+      const offer = liveOffer(sender.tab.id);
+      if (!offer || offer.id !== msg.offerId || offer.frameId !== sender.frameId || offer.outcome === "pending") {
+        return { ok: false, error: { code: "expired", message: "This login is no longer waiting to be saved" } };
+      }
+      api.tabs
+        .sendMessage(sender.tab.id, { type: "nyx-save-offer", offer: offerView(offer), show: true }, { frameId: 0 })
+        .catch(() => {});
+      return { ok: true, result: { relayed: true } };
+    }
     case "remember-username": {
       if (typeof msg.username !== "string" || !msg.username.trim() || msg.username.length > 1024) {
         return { ok: false, error: { code: "bad-request", message: "bad username" } };
@@ -333,7 +372,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (L.isPopupSender(sender, api.runtime.id, POPUP_URL)) {
     work = handlePopup(msg);
   } else {
-    const origin = L.senderOrigin(sender, api.runtime.id);
+    const origin =
+      msg && FRAME_TYPES.has(msg.type)
+        ? L.frameOrigin(sender, api.runtime.id)
+        : L.senderOrigin(sender, api.runtime.id);
     if (!origin) {
       sendResponse({ ok: false, error: { code: "bad-origin", message: "sender rejected" } });
       return false;
@@ -347,6 +389,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 api.tabs.onRemoved.addListener((tabId) => {
   saveOffers.delete(tabId);
   rememberedUsernames.delete(tabId);
+  loginFrames.delete(tabId);
 });
 
 api.commands.onCommand.addListener(async (command) => {

@@ -272,11 +272,18 @@ webauthn-shim.js  --"nyx-req:"JSON-->  content.js  --runtime.sendMessage-->  bac
   - **Decisions.** Save, Not now and Never must quote the current offer id. Never adds the origin to
     `DeviceStatePayload.never_save_origins` (encrypted device state, capped at 2000). The extension can only add to
     that list; `nyx browser never-save list|add|remove` manages it.
+  - **Frames.** The content script runs in every frame, but a subframe only acts when it is same-origin with the top
+    page; the background re-checks this with `NyxLib.frameOrigin` (frame URL against the tab URL). Such frames can
+    send `capture`, `remember-username`, `frame-hello` and `save-bar-relay` only. The capturing frame watches for a
+    failed login and then asks the background to show the bar in the top frame; the offer must name that frame.
+    Fill tries the top frame first, then frames that said `frame-hello`, each of which must first answer a
+    password-free `nyx-fill-probe` for the tab's origin.
   - **Older daemons.** A daemon that rejects `save-check` falls back to `match-logins` by username.
   - **Tests.** `test/browser-e2e.mjs` drives headless Chromium with the unpacked extension against local test sites
-    (classic, failed then successful, two-step, form-less, change password, unchanged, forgot-link, Not now). CI runs
+    (classic, failed then successful, two-step, form-less, link button, change password, unchanged, forgot-link,
+    same-origin login frame, cross-origin frame ignored, Not now). CI runs
     it with Chrome for Testing.
-- **Known limitations**: logins inside cross-origin iframes are not filled. With several discoverable passkeys for
+- **Known limitations**: logins inside cross-origin iframes are neither captured nor filled. With several discoverable passkeys for
   one RP and no `allowCredentials`, the first is used.
 
 ## 13. Release Checklist

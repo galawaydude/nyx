@@ -78,6 +78,16 @@
     return fromUrl;
   }
 
+  function frameOrigin(sender, runtimeId) {
+    if (!sender || sender.id !== runtimeId || !sender.tab || !Number.isInteger(sender.frameId)) return null;
+    if (sender.frameId === 0) return senderOrigin(sender, runtimeId);
+    const fromUrl = typeof sender.url === "string" ? webOrigin(sender.url) : null;
+    if (!fromUrl) return null;
+    if (typeof sender.origin === "string" && sender.origin !== fromUrl) return null;
+    const top = typeof sender.tab.url === "string" ? webOrigin(sender.tab.url) : null;
+    return top === fromUrl ? fromUrl : null;
+  }
+
   function isPopupSender(sender, runtimeId, popupUrl) {
     return !!sender && sender.id === runtimeId && !sender.tab && sender.url === popupUrl;
   }
@@ -346,6 +356,7 @@
     isB64url,
     webOrigin,
     senderOrigin,
+    frameOrigin,
     isPopupSender,
     clientDataJSON,
     prepareCreate,

@@ -59,6 +59,7 @@ function harness() {
   const timers = [];
   let now = 1_000_000;
   let uuid = 0;
+  const frames = { respond: () => ({}) };
   const port = {
     onMessage: { addListener: (fn) => (port.deliver = fn) },
     onDisconnect: { addListener: () => {} },
@@ -85,7 +86,7 @@ function harness() {
       query: async () => [],
       sendMessage: async (tabId, msg, opts) => {
         tabMessages.push(JSON.parse(JSON.stringify({ tabId, msg, opts })));
-        return {};
+        return frames.respond(tabId, msg, opts);
       },
       onRemoved: { addListener: (fn) => listeners.removed.push(fn) },
       onUpdated: { addListener: () => {} },
@@ -129,7 +130,14 @@ function harness() {
     }
   };
   const flush = () => new Promise((r) => setImmediate(r));
-  return { nyx, hostRequests, tabMessages, badges, listeners, page, send, advance, flush };
+  const frame = (tabId, topUrl, frameId, url) => ({
+    id: RID,
+    tab: { id: tabId, url: topUrl },
+    frameId,
+    url,
+    origin: new URL(url).origin,
+  });
+  return { nyx, hostRequests, tabMessages, badges, listeners, page, frame, frames, send, advance, flush, chrome };
 }
 
 const LOGIN = "https://github.com/login";
@@ -246,11 +254,16 @@ test("decisions need the current offer id and a known action", async () => {
   assert.equal(h.nyx.logins.length, 0);
 });
 
-test("content from subframes or non-web pages is rejected", async () => {
+test("content from other-site frames, spoofed senders or non-web pages is rejected", async () => {
   const h = harness();
-  const frame = { ...h.page(11, LOGIN), frameId: 2 };
+  const frame = h.frame(11, "https://news.example/", 2, LOGIN);
   const r = await h.send({ type: "capture", kind: "login", username: "me", password: "pw" }, frame);
   assert.equal(r.error.code, "bad-origin");
+  const sameSite = h.frame(11, LOGIN, 2, LOGIN + "/frame");
+  assert.equal((await h.send({ type: "save-bar-state" }, sameSite)).error.code, "bad-origin");
+  assert.equal((await h.send({ type: "save-bar-decision", offerId: "x", action: "save" }, sameSite)).error.code, "bad-origin");
+  assert.equal((await h.send({ type: "passkey-get", rpId: "github.com" }, sameSite)).error.code, "bad-origin");
+  assert.equal((await h.send({ type: "frame-hello" }, h.page(11, LOGIN))).error.code, "bad-request");
   const spoof = { ...h.page(11, LOGIN), origin: "https://evil.example" };
   assert.equal((await h.send({ type: "capture", kind: "login", username: "me", password: "pw" }, spoof)).error.code, "bad-origin");
   assert.equal(h.hostRequests.length, 0);
@@ -322,4 +335,56 @@ test("the popup sees the offer and can choose Never", async () => {
   const r = await h.send({ type: "popup-save", tabId: 19, offerId: cap.result.offer.id, action: "never" }, popup);
   assert.equal(r.result.done, "never");
   assert.ok(h.nyx.never.has("https://github.com"));
+});
+
+test("a login inside a same-site frame is offered, and the frame asks the page to show the card", async () => {
+  const h = harness();
+  const top = "https://www.goclasses.in/s/authenticate";
+  const frame = h.frame(21, top, 7, "https://www.goclasses.in/t/public/login");
+  const r = await h.send({ type: "capture", kind: "login", username: "student@example.com", password: "pw-1" }, frame);
+  assert.equal(r.result.offer.origin, "https://www.goclasses.in");
+  assert.equal(r.result.offer.username, "student@example.com");
+  const notice = h.tabMessages.find((m) => m.msg.type === "nyx-save-offer");
+  assert.deepEqual(notice.opts, { frameId: 7 });
+  const id = r.result.offer.id;
+  assert.equal((await h.send({ type: "save-bar-relay", offerId: id }, h.frame(21, top, 8, frame.url))).error.code, "expired");
+  assert.equal((await h.send({ type: "save-bar-relay", offerId: "other" }, frame)).error.code, "expired");
+  assert.equal((await h.send({ type: "save-bar-relay", offerId: id }, frame)).result.relayed, true);
+  await h.flush();
+  const shown = h.tabMessages.filter((m) => m.msg.type === "nyx-save-offer").pop();
+  assert.deepEqual(shown.opts, { frameId: 0 });
+  assert.equal(shown.msg.show, true);
+  assert.equal(shown.msg.offer.id, id);
+  assert.equal(JSON.stringify(shown).includes("pw-1"), false);
+  const pageAfter = await h.send({ type: "save-bar-state" }, h.page(21, top));
+  const done = await h.send({ type: "save-bar-decision", offerId: pageAfter.result.offer.id, action: "save" }, h.page(21, top));
+  assert.equal(done.result.done, "saved");
+  assert.equal(h.nyx.logins[0].origin, "https://www.goclasses.in");
+});
+
+test("filling reaches a same-site login frame only after it confirms its origin", async () => {
+  const h = harness();
+  const top = "https://www.goclasses.in/s/authenticate";
+  h.nyx.logins.push({ id: "g1", origin: "https://www.goclasses.in", username: "student@example.com", password: "pw-1" });
+  h.nyx.respond = ((orig) => (req) =>
+    req.type === "fill" ? { ok: true, result: { username: "student@example.com", password: "pw-1", totp: null } } : orig(req))(h.nyx.respond);
+  for (const id of [3, 5]) await h.send({ type: "frame-hello" }, h.frame(31, top, id, "https://www.goclasses.in/t/public/login"));
+  h.frames.respond = (tabId, msg, opts) => {
+    if (opts.frameId === 0) return { filled: false };
+    if (msg.type === "nyx-fill-probe") return { ready: opts.frameId === 3 };
+    if (msg.type === "nyx-fill") return { filled: true };
+    return {};
+  };
+  h.chrome.tabs.query = async () => [{ id: 31, url: top }];
+  const r = await h.send({ type: "popup-fill", tabId: 31, itemId: "g1" }, { id: RID, url: `chrome-extension://${RID}/popup.html` });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const passwordTo = h.tabMessages.filter((m) => m.msg.type === "nyx-fill").map((m) => m.opts.frameId);
+  assert.deepEqual(passwordTo, [0, 3]);
+  const probed = h.tabMessages.filter((m) => m.msg.type === "nyx-fill-probe");
+  assert.ok(probed.every((m) => !JSON.stringify(m).includes("pw-1")));
+  h.listeners.removed.forEach((fn) => fn(31));
+  h.tabMessages.length = 0;
+  const again = await h.send({ type: "popup-fill", tabId: 31, itemId: "g1" }, { id: RID, url: `chrome-extension://${RID}/popup.html` });
+  assert.equal(again.error.code, "no-form");
+  assert.deepEqual(h.tabMessages.map((m) => m.opts.frameId), [0]);
 });

@@ -1,7 +1,14 @@
 "use strict";
 
 (() => {
-  if (window !== window.top) return;
+  const isTop = window === window.top;
+  if (!isTop) {
+    let sameSite = false;
+    try {
+      sameSite = window.top.location.origin === location.origin;
+    } catch (_) {}
+    if (!sameSite) return;
+  }
   const api = globalThis.browser ?? globalThis.chrome;
   const L = globalThis.NyxLib;
   if (!api || !L) return;
@@ -77,7 +84,7 @@
   }
 
   window.addEventListener("message", async (event) => {
-    if (event.source !== window || typeof event.data !== "string" || !event.data.startsWith(L.REQ_PREFIX)) return;
+    if (!isTop || event.source !== window || typeof event.data !== "string" || !event.data.startsWith(L.REQ_PREFIX)) return;
     let msg;
     try {
       msg = JSON.parse(event.data.slice(L.REQ_PREFIX.length));
@@ -242,7 +249,7 @@
     (e) => {
       if (!e.isTrusted || !(e.target instanceof Element)) return;
       const el = e.target.closest(
-        "button, input[type=submit], input[type=button], input[type=image], [role=button], a[href^='#'], a:not([href])",
+        "button, input[type=submit], input[type=button], input[type=image], [role=button], a",
       );
       if (!el) return;
       const info = buttonInfo(el);
@@ -260,8 +267,20 @@
     true,
   );
 
+  function emptyVisiblePasswordIn(doc) {
+    return Array.from(doc.querySelectorAll("input[type=password]")).some((el) => !el.value && visible(el));
+  }
+
   function hasEmptyVisiblePassword() {
-    return Array.from(document.querySelectorAll("input[type=password]")).some((el) => !el.value && visible(el));
+    if (emptyVisiblePasswordIn(document)) return true;
+    for (const frame of document.querySelectorAll("iframe")) {
+      let doc = null;
+      try {
+        doc = frame.contentDocument;
+      } catch (_) {}
+      if (doc && visible(frame) && emptyVisiblePasswordIn(doc)) return true;
+    }
+    return false;
   }
 
   function capturedState() {
@@ -278,13 +297,18 @@
     watchTimer = null;
   }
 
+  function present(view) {
+    if (isTop) showBar(view);
+    else send({ type: "save-bar-relay", offerId: view.id });
+  }
+
   function watchSamePage(view) {
     stopWatching();
     let ticks = 0;
     const tick = () => {
       watchTimer = null;
       const d = L.barDecision(Object.assign({ kind: view.kind, samePage: true }, capturedState()));
-      if (d === "show") showBar(view);
+      if (d === "show") present(view);
       else if (d === "wait" && ++ticks < 60) watchTimer = setTimeout(tick, 500);
     };
     watchTimer = setTimeout(tick, 400);
@@ -449,19 +473,35 @@
 
   api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!sender || sender.id !== api.runtime.id || sender.tab || !msg) return false;
+    if (msg.type === "nyx-fill-probe") {
+      sendResponse({ ready: msg.origin === location.origin && hasLoginField() });
+      return false;
+    }
     if (msg.type === "nyx-fill") {
       sendResponse({ filled: fill(msg) });
       return false;
     }
     if (msg.type === "nyx-save-offer" && msg.offer && typeof msg.offer.id === "string") {
-      if (!bar || bar.offerId !== msg.offer.id) watchSamePage(msg.offer);
+      if (isTop && msg.show) {
+        if (!bar || bar.offerId !== msg.offer.id) showBar(msg.offer);
+      } else if (!bar || bar.offerId !== msg.offer.id) watchSamePage(msg.offer);
     }
     return false;
   });
 
+  function hasLoginField() {
+    const pick = L.pickLoginFields(scanFields().fields);
+    return pick.password !== null || pick.username !== null || pick.otp !== null;
+  }
+
   function whenReady(fn) {
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", fn, { once: true });
     else fn();
+  }
+
+  if (!isTop) {
+    whenReady(() => send({ type: "frame-hello" }));
+    return;
   }
 
   whenReady(() =>

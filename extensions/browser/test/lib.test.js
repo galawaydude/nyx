@@ -42,6 +42,23 @@ test("sender origin comes only from top-frame web content scripts of this extens
   assert.equal(L.isPopupSender({ id: RID, url: "chrome-extension://x/other.html" }, RID, "chrome-extension://x/popup.html"), false);
 });
 
+test("frames count only when they are web pages on the same origin as their tab", () => {
+  const tab = { id: 1, url: "https://www.goclasses.in/s/authenticate" };
+  const frame = { id: RID, tab, frameId: 4, url: "https://www.goclasses.in/t/public/login", origin: "https://www.goclasses.in" };
+  assert.equal(L.frameOrigin(frame, RID), "https://www.goclasses.in");
+  assert.equal(L.frameOrigin({ ...frame, origin: undefined }, RID), "https://www.goclasses.in");
+  assert.equal(L.frameOrigin({ ...frame, url: "https://accounts.example/login", origin: undefined }, RID), null);
+  assert.equal(L.frameOrigin({ ...frame, origin: "https://evil.example" }, RID), null);
+  assert.equal(L.frameOrigin({ ...frame, tab: { id: 1, url: "https://evil.example/" } }, RID), null);
+  assert.equal(L.frameOrigin({ ...frame, tab: { id: 1 } }, RID), null);
+  assert.equal(L.frameOrigin({ ...frame, url: "about:blank", origin: "null" }, RID), null);
+  assert.equal(L.frameOrigin({ ...frame, frameId: undefined }, RID), null);
+  assert.equal(L.frameOrigin({ ...frame, id: "other" }, RID), null);
+  const top = { id: RID, tab, frameId: 0, url: tab.url, origin: "https://www.goclasses.in" };
+  assert.equal(L.frameOrigin(top, RID), "https://www.goclasses.in");
+  assert.equal(L.senderOrigin(frame, RID), null);
+});
+
 test("clientDataJSON is canonical and refuses bad input", () => {
   const j = L.clientDataJSON("webauthn.get", chal, "https://example.com");
   assert.equal(j, `{"type":"webauthn.get","challenge":"${chal}","origin":"https://example.com","crossOrigin":false}`);
