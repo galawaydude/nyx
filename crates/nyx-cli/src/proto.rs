@@ -1059,6 +1059,8 @@ pub enum DaemonResponse {
         outcome: SaveCheckOutcome,
         item_id: Option<String>,
         username: Option<String>,
+        #[serde(default)]
+        site: Option<String>,
     },
     NeverSaveList {
         origins: Vec<String>,
@@ -1309,11 +1311,13 @@ impl fmt::Debug for DaemonResponse {
                 outcome,
                 item_id,
                 username,
+                site,
             } => f
                 .debug_struct("SaveCheck")
                 .field("outcome", outcome)
                 .field("item_id", item_id)
                 .field("username", username)
+                .field("site", site)
                 .finish(),
             Self::NeverSaveList { origins } => f
                 .debug_struct("NeverSaveList")

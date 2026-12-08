@@ -17,6 +17,7 @@ pub const FIREFOX_EXTENSION_ID: &str = "nyx-extension@nyx.invalid";
 pub const MAX_INBOUND_BYTES: usize = 64 * 1024;
 pub const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
 const MAX_ID_CHARS: usize = 64;
+const MAX_IN_FLIGHT: usize = 16;
 const MAX_TEXT_CHARS: usize = 256;
 const MAX_LIST_LEN: usize = 64;
 
@@ -38,6 +39,11 @@ pub enum HostRequest {
     Fill {
         origin: String,
         item_id: String,
+    },
+    Copy {
+        origin: String,
+        item_id: String,
+        field: CopyField,
     },
     Save {
         origin: String,
@@ -80,6 +86,26 @@ pub enum HostRequest {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CopyField {
+    Username,
+    Password,
+    Totp,
+}
+
+impl CopyField {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Username => "username",
+            Self::Password => "password",
+            Self::Totp => "totp",
+        }
+    }
+}
+
+const COPY_CLEAR_AFTER_SECS: u64 = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Status,
@@ -114,8 +140,8 @@ fn web_origin(raw: &str) -> Result<String, HostError> {
 }
 
 fn bounded(s: &str, max: usize, what: &str) -> Result<String, HostError> {
-    if s.chars().count() > max {
-        return Err(host_err("bad-request", &format!("{what} is too long")));
+    if s.len() > max {
+        return Err(host_err("too-long", &format!("{what} is too long")));
     }
     Ok(s.to_string())
 }
@@ -145,6 +171,13 @@ fn translate(req: &HostRequest) -> Result<(Kind, DaemonRequest), HostError> {
             },
         ),
         HostRequest::Fill { origin, item_id } => (
+            Kind::Fill,
+            DaemonRequest::FillCredential {
+                origin: web_origin(origin)?,
+                item_id: bounded(item_id, MAX_ID_CHARS, "item_id")?,
+            },
+        ),
+        HostRequest::Copy { origin, item_id, .. } => (
             Kind::Fill,
             DaemonRequest::FillCredential {
                 origin: web_origin(origin)?,
@@ -334,8 +367,9 @@ fn render(kind: Kind, resp: &DaemonResponse) -> Result<ResultOut<'_>, HostError>
                 outcome,
                 item_id,
                 username,
+                site,
             },
-        ) => json!({ "outcome": outcome.as_str(), "item_id": item_id, "username": username }),
+        ) => json!({ "outcome": outcome.as_str(), "item_id": item_id, "username": username, "site": site }),
         (Kind::NeverSave, DaemonResponse::Ok { .. }) => json!({ "never": true }),
         (Kind::PasskeyCandidates, DaemonResponse::PasskeyCandidates { candidates }) => {
             json!({ "candidates": candidates })
@@ -421,6 +455,34 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<Option<Zeroizing<Vec<u8>>>> {
     Ok(Some(buf))
 }
 
+pub enum Inbound {
+    Frame(Zeroizing<Vec<u8>>),
+    Oversized,
+}
+
+pub fn read_inbound<R: Read>(r: &mut R) -> Result<Option<Inbound>> {
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 {
+        return Ok(Some(Inbound::Oversized));
+    }
+    if len > MAX_INBOUND_BYTES {
+        let skipped = std::io::copy(&mut r.take(len as u64), &mut std::io::sink())?;
+        if skipped as usize != len {
+            bail!("truncated native message");
+        }
+        return Ok(Some(Inbound::Oversized));
+    }
+    let mut buf = Zeroizing::new(vec![0u8; len]);
+    r.read_exact(&mut buf).context("truncated native message")?;
+    Ok(Some(Inbound::Frame(buf)))
+}
+
 pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> Result<()> {
     let len = u32::try_from(payload.len()).context("native message too large")?;
     w.write_all(&len.to_le_bytes())?;
@@ -496,7 +558,53 @@ async fn handle_frame(data_dir: &Path, frame: &[u8]) -> Zeroizing<Vec<u8>> {
             );
         }
     };
+    if let HostRequest::Copy { field, .. } = &env.request {
+        return encode_reply(&env.id, copy_to_clipboard(data_dir, resp, *field).await);
+    }
     encode_reply(&env.id, render(kind, &resp))
+}
+
+async fn copy_to_clipboard(data_dir: &Path, resp: DaemonResponse, field: CopyField) -> Result<ResultOut<'static>, HostError> {
+    let credential = match resp {
+        DaemonResponse::Credential { credential } => credential,
+        DaemonResponse::Error { code, message } => return Err(host_err(&code, &message)),
+        _ => return Err(host_err("internal", "unexpected daemon response")),
+    };
+    let value = Zeroizing::new(match field {
+        CopyField::Username => credential.username.clone(),
+        CopyField::Password => credential.password.clone(),
+        CopyField::Totp => credential.totp.clone(),
+    });
+    let Some(value) = value.as_ref().filter(|v| !v.is_empty()).map(|v| Zeroizing::new(v.clone())) else {
+        return Err(host_err("not-found", &format!("this login has no {}", field.as_str())));
+    };
+    let env = crate::clipboard::ClipEnv::from_current_env();
+    let env_write = env.clone();
+    let hash = tokio::task::spawn_blocking(move || crate::clipboard::write_clipboard(value.as_bytes(), &env_write))
+        .await
+        .map_err(|_| host_err("internal", "clipboard task failed"))?
+        .map_err(|e| host_err("clipboard-unavailable", &e.to_string()))?;
+    if field != CopyField::Username {
+        let armed = send_daemon_request(
+            data_dir,
+            &DaemonRequest::ClipboardArmClear {
+                hash,
+                after_secs: COPY_CLEAR_AFTER_SECS,
+                env,
+                item_label: Some(credential.title.clone()),
+                field: Some(field.as_str().to_string()),
+            },
+            false,
+        )
+        .await;
+        if !matches!(armed, Ok(DaemonResponse::Ok { .. })) {
+            drop(tokio::task::spawn_blocking(move || {
+                crate::clipboard::clear_clipboard_if_hash_matches(&hash, &crate::clipboard::ClipEnv::from_current_env())
+            }));
+            return Err(host_err("clipboard-unavailable", "could not arm the clipboard clear timer"));
+        }
+    }
+    Ok(ResultOut::Value(json!({ "copied": field.as_str(), "clear_after_secs": COPY_CLEAR_AFTER_SECS })))
 }
 
 pub async fn run_native_host(
@@ -505,17 +613,41 @@ pub async fn run_native_host(
     browser_args: Vec<String>,
 ) -> Result<()> {
     verify_caller(&browser_args, &allowed)?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(MAX_IN_FLIGHT);
+    let writer = tokio::task::spawn_blocking(move || -> Result<()> {
+        while let Some(reply) = rx.blocking_recv() {
+            write_frame(&mut std::io::stdout().lock(), &reply)?;
+        }
+        Ok(())
+    });
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+    let data_dir = std::sync::Arc::new(data_dir);
     loop {
-        let frame = tokio::task::spawn_blocking(|| read_frame(&mut std::io::stdin().lock()))
+        let inbound = tokio::task::spawn_blocking(|| read_inbound(&mut std::io::stdin().lock()))
             .await
             .context("native host reader task failed")??;
-        let Some(frame) = frame else {
-            return Ok(());
+        let Some(inbound) = inbound else {
+            break;
         };
-        let reply = handle_frame(&data_dir, &frame).await;
-        drop(frame);
-        write_frame(&mut std::io::stdout().lock(), &reply)?;
+        let permit = permits.clone().acquire_owned().await.context("native host shutting down")?;
+        let tx = tx.clone();
+        let data_dir = data_dir.clone();
+        tokio::spawn(async move {
+            let reply = match inbound {
+                Inbound::Frame(frame) => handle_frame(&data_dir, &frame).await,
+                Inbound::Oversized => {
+                    encode_reply("", Err(host_err("too-large", "request exceeds native messaging limit")))
+                }
+            };
+            drop(permit);
+            drop(tx.send(reply).await);
+        });
+        if writer.is_finished() {
+            break;
+        }
     }
+    drop(tx);
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -715,6 +847,19 @@ mod tests {
 
         let mut partial_len = std::io::Cursor::new(vec![1u8, 0]);
         assert!(read_frame(&mut partial_len).unwrap().is_none());
+
+        let mut stream = ((MAX_INBOUND_BYTES + 5) as u32).to_le_bytes().to_vec();
+        stream.extend(std::iter::repeat_n(b'x', MAX_INBOUND_BYTES + 5));
+        stream.extend(frame(b"{\"b\":2}"));
+        let mut cur = std::io::Cursor::new(stream);
+        assert!(matches!(read_inbound(&mut cur).unwrap(), Some(Inbound::Oversized)));
+        match read_inbound(&mut cur).unwrap() {
+            Some(Inbound::Frame(f)) => assert_eq!(f.as_slice(), b"{\"b\":2}"),
+            _ => panic!("frame after an oversized one was not read"),
+        }
+        assert!(read_inbound(&mut cur).unwrap().is_none());
+        let mut zero = std::io::Cursor::new(0u32.to_le_bytes().to_vec());
+        assert!(matches!(read_inbound(&mut zero).unwrap(), Some(Inbound::Oversized)));
 
         let mut out = Vec::new();
         write_frame(&mut out, b"xyz").unwrap();

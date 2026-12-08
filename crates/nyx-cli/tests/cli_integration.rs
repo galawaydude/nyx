@@ -3284,9 +3284,15 @@ fn e2e_native_host_fill_save_and_boundaries() {
         drop(stdin.write_all(&oversized));
         drop(stdin.flush());
     }
-    assert!(host.recv().is_none(), "oversized frame must terminate the host");
-    let status = host.child.wait().unwrap();
-    assert!(!status.success());
+    let too_large = host.recv().expect("an oversized frame gets an error reply");
+    assert_eq!(too_large["error"]["code"], "too-large", "{too_large}");
+    let after = host.call("13", json!({"type": "status"}));
+    assert_eq!(after["ok"], true, "the host keeps serving after an oversized frame: {after}");
+    host.send_raw(json!({"id": "p1", "request": {"type": "status"}}).to_string().as_bytes());
+    host.send_raw(json!({"id": "p2", "request": {"type": "match-logins", "origin": "https://github.com"}}).to_string().as_bytes());
+    let mut ids: Vec<String> = (0..2).map(|_| host.recv().expect("pipelined reply")["id"].as_str().unwrap().to_string()).collect();
+    ids.sort();
+    assert_eq!(ids, ["p1", "p2"]);
 
     let mut rogue = NativeHostProc::spawn(&dir, CHROMIUM_EXTENSION_ID, "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/");
     let rogue_status = rogue.child.wait().unwrap();
@@ -3576,6 +3582,29 @@ fn e2e_native_host_save_check_and_never_save() {
     let first = check(&mut host, "c1", "https://shop.example/login", "Me@Example.com", "first-pw-1");
     assert_eq!(first["outcome"], "new");
     assert!(first["item_id"].is_null());
+    assert_eq!(first["site"], "shop.example");
+    let sub = check(&mut host, "c0", "https://accounts.shop.example.co.uk", "x", "y-pw");
+    assert_eq!(sub["site"], "example.co.uk", "site is the registrable domain");
+    let local = check(&mut host, "c00", "http://127.0.0.1:8080", "x", "y-pw");
+    assert_eq!(local["site"], "127.0.0.1");
+    let mut ids = Vec::new();
+    for (sid, origin, pw) in [("m1", "https://www.multi.example", "multi-a"), ("m2", "https://login.multi.example", "multi-b"), ("m3", "https://zz.multi.example", "multi-c")] {
+        let r = host.call(sid, json!({"type": "save", "origin": origin, "username": "Ünïcode@Multi", "password": pw}));
+        assert_eq!(r["ok"], true, "{r}");
+        ids.push(r["result"]["item_id"].as_str().unwrap().to_string());
+    }
+    let closest = check(&mut host, "m4", "https://login.multi.example/sign-in", "ünïcode@multi", "multi-new");
+    assert_eq!(closest["outcome"], "update");
+    assert_eq!(closest["item_id"], ids[1].as_str(), "the most specific match is updated: {closest}");
+    let no_totp = host.call("cp1", json!({"type": "copy", "origin": "https://login.multi.example", "item_id": ids[1], "field": "totp"}));
+    assert_eq!(no_totp["error"]["code"], "not-found", "{no_totp}");
+    let other_site = host.call("cp2", json!({"type": "copy", "origin": "https://evil.example", "item_id": ids[1], "field": "password"}));
+    assert_eq!(other_site["ok"], false, "copy is bound to the page origin: {other_site}");
+    assert!(!other_site.to_string().contains("multi-b"));
+    let bad_field = host.call("cp3", json!({"type": "copy", "origin": "https://login.multi.example", "item_id": ids[1], "field": "notes"}));
+    assert_eq!(bad_field["error"]["code"], "bad-request", "{bad_field}");
+    let too_long = host.call("cl", json!({"type": "save-check", "origin": "https://shop.example", "username": "é".repeat(600), "password": "pw"}));
+    assert_eq!(too_long["error"]["code"], "too-long", "{too_long}");
 
     let saved = host.call(
         "s1",
@@ -3636,9 +3665,14 @@ fn e2e_native_host_save_check_and_never_save() {
     assert_eq!(after.trim(), "https://news.example", "the never-save list persists across lock and unlock");
 
     run_nyx_ok(&dir, &["browser", "never-save", "add", "forum.example"], None, &[]);
+    run_nyx_ok(&dir, &["browser", "never-save", "add", "https://Pasted.Example:8443/login?next=/x"], None, &[]);
     run_nyx_ok(&dir, &["browser", "never-save", "remove", "news.example"], None, &[]);
+    for bad in ["me@forum.example", "mailto:me@forum.example", "ftp://forum.example"] {
+        let r = run_nyx(&dir, &["browser", "never-save", "add", bad], None, &[]);
+        assert!(!r.status.success(), "{bad} must be refused");
+    }
     let final_list = run_nyx_ok(&dir, &["browser", "never-save", "list"], None, &[]);
-    assert_eq!(final_list.trim(), "https://forum.example");
+    assert_eq!(final_list.trim(), "https://forum.example\nhttps://pasted.example:8443");
 
     let mut host = NativeHostProc::spawn(&dir, CHROMIUM_EXTENSION_ID, &caller);
     assert_eq!(check(&mut host, "c10", "https://news.example", "me", "pw-x")["outcome"], "new");
@@ -3648,4 +3682,16 @@ fn e2e_native_host_save_check_and_never_save() {
         json!({"type": "save-check", "origin": "https://shop.example", "username": "me", "password": "pw"}),
     );
     assert_eq!(locked_check["error"]["code"], "locked");
+}
+
+#[test]
+fn second_daemon_leaves_the_running_one_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("solo");
+    let (_daemon, _) = init_and_unlock_device(&dir, "solo", "main", &[]);
+    let second = run_nyx(&dir, &["daemon"], None, &[]);
+    assert!(second.status.success(), "{second:?}");
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already running"));
+    let status = run_nyx_ok(&dir, &["status"], None, &[]);
+    assert!(status.contains("UNLOCKED"), "the first daemon keeps serving: {status}");
 }

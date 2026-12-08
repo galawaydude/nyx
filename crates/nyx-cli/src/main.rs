@@ -477,13 +477,18 @@ enum NeverSaveCmd {
     Remove { site: String },
 }
 
-fn site_origin(site: &str) -> String {
+fn site_origin(site: &str) -> Result<String> {
     let t = site.trim();
-    if t.contains("://") {
-        t.to_string()
-    } else {
-        format!("https://{t}")
+    let raw = if t.contains("://") { t.to_string() } else { format!("https://{t}") };
+    let url = url::Url::parse(&raw).map_err(|_| anyhow::anyhow!("'{site}' is not a website address"))?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!("'{site}' is not a website address; use a form like example.com or https://login.example.com:8443");
     }
+    Ok(url.origin().ascii_serialization())
 }
 
 #[derive(Subcommand)]
@@ -2103,11 +2108,11 @@ async fn main() -> Result<()> {
                     let req = match sub {
                         NeverSaveCmd::List => DaemonRequest::NeverSaveList,
                         NeverSaveCmd::Add { site } => DaemonRequest::NeverSave {
-                            origin: site_origin(&site),
+                            origin: site_origin(&site)?,
                             never: true,
                         },
                         NeverSaveCmd::Remove { site } => DaemonRequest::NeverSave {
-                            origin: site_origin(&site),
+                            origin: site_origin(&site)?,
                             never: false,
                         },
                     };

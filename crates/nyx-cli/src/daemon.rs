@@ -317,6 +317,14 @@ impl DaemonInner {
         })
     }
 
+    fn can_write_items(&self, membership: &MembershipState) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            membership
+                .role_of(s.identity.sign_id())
+                .is_some_and(|r| r.can_write_items())
+        })
+    }
+
     fn notify_local_write(&self) {
         self.write_notify.notify_one();
     }
@@ -768,6 +776,10 @@ pub async fn run_daemon(
     nyx_broker::proc_guard::harden_current_process();
     cleanup_stale_tmp_dirs(&data_dir);
     let device_store = DeviceStore::new(&data_dir)?;
+    let Some(_instance) = nyx_store::lock::FileLock::try_acquire_exclusive(&data_dir.join("daemon.lock"))? else {
+        eprintln!("A nyx daemon is already running for {}.", data_dir.display());
+        return Ok(());
+    };
     let sock = socket_path(&data_dir);
     if sock.exists() {
         drop(std::fs::remove_file(&sock));
@@ -4320,10 +4332,7 @@ fn dispatch_sync_request(
             }
             let rp_id = rp_id.trim().to_ascii_lowercase();
             let vids: Vec<VaultId> = match inner.session {
-                Some(ref mut s) => {
-                    s.last_active = Instant::now();
-                    s.state.vault_names.keys().copied().collect()
-                }
+                Some(ref s) => s.state.vault_names.keys().copied().collect(),
                 None => return err_resp("locked", "vault is locked"),
             };
             let mut candidates = Vec::new();
@@ -4544,25 +4553,26 @@ fn dispatch_sync_request(
             let Some(page) = NormalizedOrigin::parse(&origin).filter(NormalizedOrigin::is_web) else {
                 return err_resp("bad-origin", "invalid web origin");
             };
+            let site = Some(page.registrable.clone().unwrap_or_else(|| page.host_label()));
             if password.is_empty() || password.len() > 4096 || username.len() > 1024 {
-                return err_resp("bad-request", "username or password is empty or too long");
+                return err_resp("too-long", "username or password is empty or too long");
             }
             let vids: Vec<VaultId> = match inner.session {
-                Some(ref mut s) => {
-                    s.last_active = Instant::now();
+                Some(ref s) => {
                     if s.state.never_save_origins.contains(&page.origin_string()) {
                         return DaemonResponse::SaveCheck {
                             outcome: SaveCheckOutcome::Never,
                             item_id: None,
                             username: None,
+                            site: site.clone(),
                         };
                     }
                     s.state.vault_names.keys().copied().collect()
                 }
                 None => return err_resp("locked", "vault is locked"),
             };
-            let wanted = username.trim();
-            let mut same_user: Option<(String, Option<String>)> = None;
+            let wanted = username.trim().to_lowercase();
+            let mut same_user: Option<(nyx_core::origin::MatchRule, String, Option<String>)> = None;
             let mut nameless: Vec<(String, Option<String>)> = Vec::new();
             for vid in vids {
                 let Ok((_, membership, view)) = inner.load_vault(vid) else {
@@ -4571,10 +4581,14 @@ fn dispatch_sync_request(
                 if !inner.can_read_raw(&membership) {
                     continue;
                 }
+                let writable = inner.can_write_items(&membership);
                 for item in view.live_items() {
-                    if item.kind != ItemKind::Login || best_login_match(item, &page).is_none() {
+                    if item.kind != ItemKind::Login {
                         continue;
                     }
+                    let Some(rule) = best_login_match(item, &page) else {
+                        continue;
+                    };
                     let saved_user = login_username(item);
                     let same_password = item
                         .fields
@@ -4583,34 +4597,43 @@ fn dispatch_sync_request(
                         .is_some_and(|p| nyx_crypto::mem::ct_eq(p.as_bytes(), password.as_bytes()));
                     let user_matches = saved_user
                         .as_deref()
-                        .is_some_and(|u| u.trim().eq_ignore_ascii_case(wanted));
-                    if wanted.is_empty() || user_matches {
-                        if same_password {
-                            return DaemonResponse::SaveCheck {
-                                outcome: SaveCheckOutcome::Unchanged,
-                                item_id: Some(item.id.to_hex()),
-                                username: saved_user,
-                            };
-                        }
-                        if wanted.is_empty() {
-                            nameless.push((item.id.to_hex(), saved_user));
-                        } else if same_user.is_none() {
-                            same_user = Some((item.id.to_hex(), saved_user));
-                        }
+                        .is_some_and(|u| u.trim().to_lowercase() == wanted);
+                    if !(wanted.is_empty() || user_matches) {
+                        continue;
+                    }
+                    if same_password {
+                        return DaemonResponse::SaveCheck {
+                            outcome: SaveCheckOutcome::Unchanged,
+                            item_id: Some(item.id.to_hex()),
+                            username: saved_user,
+                            site: site.clone(),
+                        };
+                    }
+                    if !writable {
+                        continue;
+                    }
+                    if wanted.is_empty() {
+                        nameless.push((item.id.to_hex(), saved_user));
+                    } else if same_user.as_ref().is_none_or(|(best, _, _)| rule < *best) {
+                        same_user = Some((rule, item.id.to_hex(), saved_user));
                     }
                 }
             }
-            let update = same_user.or_else(|| if nameless.len() == 1 { nameless.pop() } else { None });
+            let update = same_user
+                .map(|(_, id, user)| (id, user))
+                .or_else(|| if nameless.len() == 1 { nameless.pop() } else { None });
             match update {
                 Some((item_id, username)) => DaemonResponse::SaveCheck {
                     outcome: SaveCheckOutcome::Update,
                     item_id: Some(item_id),
                     username,
+                    site: site.clone(),
                 },
                 None => DaemonResponse::SaveCheck {
                     outcome: SaveCheckOutcome::New,
                     item_id: None,
                     username: None,
+                    site: site.clone(),
                 },
             }
         }
