@@ -356,7 +356,7 @@ impl VaultStore {
 
         let pack_path = self.dir.join(format!("gen-{next_gen}.pack"));
         let tmp_path = self.dir.join(format!("gen-{next_gen}.pack.tmp"));
-        let _ = std::fs::remove_file(&tmp_path);
+        drop(std::fs::remove_file(&tmp_path));
         let mut opts = OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
@@ -376,12 +376,12 @@ impl VaultStore {
 
         for (g, p) in self.list_packs()? {
             if g < next_gen {
-                let _ = std::fs::remove_file(p);
+                drop(std::fs::remove_file(p));
             }
         }
         for (g, p) in self.list_wals()? {
             if g < next_gen {
-                let _ = std::fs::remove_file(p);
+                drop(std::fs::remove_file(p));
             }
         }
         fsync_dir(&self.dir)?;
@@ -466,11 +466,10 @@ impl VaultStore {
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let s = entry.file_name().to_string_lossy().into_owned();
-            if let Some(rest) = s.strip_prefix("gen-").and_then(|r| r.strip_suffix(".pack")) {
-                if let Ok(generation) = rest.parse::<u64>() {
+            if let Some(rest) = s.strip_prefix("gen-").and_then(|r| r.strip_suffix(".pack"))
+                && let Ok(generation) = rest.parse::<u64>() {
                     out.push((generation, entry.path()));
                 }
-            }
         }
         out.sort_by_key(|(g, _)| *g);
         Ok(out)
@@ -481,11 +480,10 @@ impl VaultStore {
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let s = entry.file_name().to_string_lossy().into_owned();
-            if let Some(rest) = s.strip_prefix("wal-").and_then(|r| r.strip_suffix(".log")) {
-                if let Ok(generation) = rest.parse::<u64>() {
+            if let Some(rest) = s.strip_prefix("wal-").and_then(|r| r.strip_suffix(".log"))
+                && let Ok(generation) = rest.parse::<u64>() {
                     out.push((generation, entry.path()));
                 }
-            }
         }
         out.sort_by_key(|(g, _)| *g);
         Ok(out)
@@ -566,7 +564,7 @@ mod tests {
         let rec = RecoveryRoot::generate();
         let (create, vid, k0) =
             SignedFrame::create_vault(&dev, &rec, "main".into(), "arch-omarchy".into()).unwrap();
-        let m0 = MembershipState::resolve_for_vault(Some(vid), &[create.clone()]).unwrap();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&create)).unwrap();
 
         let vs = VaultStore::open(tmp.path(), vid).unwrap();
         vs.append_member_frame(&create).unwrap();
@@ -647,7 +645,7 @@ mod tests {
         let rec = RecoveryRoot::generate();
         let (create, vid, k0) =
             SignedFrame::create_vault(&dev, &rec, "staged".into(), "dev".into()).unwrap();
-        let m0 = MembershipState::resolve_for_vault(Some(vid), &[create.clone()]).unwrap();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&create)).unwrap();
         let d1 = SignedFrame::sign_data_ops(
             &dev,
             vid,

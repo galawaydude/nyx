@@ -3,18 +3,23 @@
 //! `nyx` — Post-quantum local-first vault & zero-trust secret broker CLI.
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
 use nyx_broker::http_broker::{BrokerRoute, RouteAuth, generate_placeholder, start_broker};
 use nyx_broker::policy::{RoutePolicy, build_secret_patterns, redact_with_patterns};
 use nyx_broker::proc_guard::{current_proc_id, enable_child_subreaper, terminate_all_descendants};
 use nyx_broker::ssh_agent::{BrokeredSshKey, SshSignAudit, start_ssh_agent};
+use nyx_cli::clipboard::{ClipEnv, write_clipboard};
+use nyx_cli::import::{ImportFormat, chunk_import_items, parse_import_file};
 use nyx_cli::{daemon, mcp, proto, send_daemon_request};
 use nyx_core::fold::SecretRef;
 use nyx_core::frame::SignedFrame;
-use nyx_core::health::generate_password;
+use nyx_core::health::{FindingKind, generate_password};
 use nyx_crypto::kdf::Argon2Config;
 use nyx_crypto::keys::RecoveryRoot;
 use nyx_crypto::shamir::{RecoveryShare, combine_shares, split_secret};
+use nyx_net::limits::NetLimits;
+use nyx_net::send_transport::dial_and_pickup;
 use nyx_send::{
     ReverseRequestToken, ReverseSubmission, SendBundle, SendEntry, SendStore, SendTicket,
     create_reverse_request, fulfill_reverse_request, open_bundle, open_reverse_submission,
@@ -157,8 +162,33 @@ enum Commands {
     Health {
         #[arg(long)]
         vault: Option<String>,
+        /// Opt-in Have I Been Pwned k-anonymity check (5-char SHA-1 prefixes only)
+        #[arg(long)]
+        hibp: bool,
         #[arg(long)]
         json: bool,
+    },
+    Copy {
+        query: String,
+        #[arg(long)]
+        vault: Option<String>,
+        #[arg(long, default_value = "password")]
+        field: String,
+        #[arg(long = "clear-after", default_value_t = 20)]
+        clear_after: u64,
+    },
+    Import {
+        /// Format: bitwarden, 1password-csv, keepassxc-csv, or env
+        format: String,
+        file: PathBuf,
+        #[arg(long)]
+        vault: Option<String>,
+        #[arg(short = 't', long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        resume: Option<String>,
     },
     Read { reference: String },
     Inject {
@@ -193,8 +223,6 @@ enum Commands {
     },
     Receive {
         ticket: String,
-        #[arg(long)]
-        passphrase: Option<String>,
     },
     Request {
         #[command(subcommand)]
@@ -226,6 +254,23 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    Approvals {
+        #[arg(long)]
+        json: bool,
+    },
+    Approve {
+        id: Option<String>,
+    },
+    Deny {
+        id: String,
+    },
+    Passkey {
+        #[command(subcommand)]
+        sub: PasskeyCmd,
+    },
+    Completions {
+        shell: String,
+    },
     Mcp,
 }
 
@@ -253,8 +298,12 @@ enum SendCmd {
         ttl: u64,
         #[arg(long, default_value_t = 1)]
         opens: u32,
+        /// Prompt for a passphrase to lock the share content key
         #[arg(long)]
-        passphrase: Option<String>,
+        passphrase: bool,
+        /// Serve share live over the daemon's sync/send TLS listener (`nyx/send/1`)
+        #[arg(long)]
+        serve: bool,
     },
     Ls,
     Revoke { id: String },
@@ -325,6 +374,8 @@ enum RemoteCmd {
     Add {
         name: String,
         url: String,
+        #[arg(long = "pin-sha256")]
+        pin_sha256: Option<String>,
         #[arg(long)]
         allow_insecure_loopback: bool,
         #[arg(long)]
@@ -343,6 +394,33 @@ enum SyncCmd {
     },
     Remote {
         target: String,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    Auto {
+        /// Action: on, off, or status
+        action: String,
+        #[arg(long)]
+        interval: Option<u32>,
+        #[arg(long = "remote")]
+        remotes: Vec<String>,
+        #[arg(long)]
+        no_peers: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PasskeyCmd {
+    List {
+        #[arg(long)]
+        vault: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Rm {
+        query: String,
         #[arg(long)]
         vault: Option<String>,
     },
@@ -379,16 +457,14 @@ enum RecoveryCmd {
 }
 
 fn default_data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("NYX_DATA_DIR") {
-        if !dir.is_empty() {
+    if let Ok(dir) = std::env::var("NYX_DATA_DIR")
+        && !dir.is_empty() {
             return PathBuf::from(dir);
         }
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.is_empty() {
             return PathBuf::from(xdg).join("nyx");
         }
-    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".local/share/nyx")
 }
@@ -399,7 +475,7 @@ fn read_secret_line(prompt: &str) -> Result<Zeroizing<String>> {
         return Ok(Zeroizing::new(pw));
     }
     eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
+    drop(std::io::stderr().flush());
     let mut line = Zeroizing::new(String::new());
     let n = std::io::stdin().lock().read_line(&mut line)?;
     if n == 0 {
@@ -412,7 +488,7 @@ fn read_secret_line(prompt: &str) -> Result<Zeroizing<String>> {
 
 fn read_prompt_line(prompt: &str) -> Result<String> {
     eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
+    drop(std::io::stderr().flush());
     let mut line = String::new();
     let n = std::io::stdin().lock().read_line(&mut line)?;
     if n == 0 {
@@ -422,14 +498,13 @@ fn read_prompt_line(prompt: &str) -> Result<String> {
 }
 
 fn read_passphrase(from_stdin: bool, prompt: &str) -> Result<Zeroizing<String>> {
-    if let Ok(env_pw) = std::env::var("NYX_PASSPHRASE") {
-        if !env_pw.is_empty() {
+    if let Ok(env_pw) = std::env::var("NYX_PASSPHRASE")
+        && !env_pw.is_empty() {
             return Ok(Zeroizing::new(env_pw));
         }
-    }
     let val = if from_stdin || !std::io::stdin().is_terminal() {
         eprint!("{prompt}");
-        let _ = std::io::stderr().flush();
+        drop(std::io::stderr().flush());
         let mut line = Zeroizing::new(String::new());
         let n = std::io::stdin().lock().read_line(&mut line)?;
         if n == 0 {
@@ -794,12 +869,33 @@ async fn main() -> Result<()> {
             let pw = generate_password(length, !no_symbols);
             println!("{}", *pw);
         }
-        Commands::Health { vault, json } => {
-            let resp =
-                send_daemon_request(&data_dir, &DaemonRequest::Health { vault }, true).await?;
+        Commands::Health { vault, hibp, json } => {
+            let req = if hibp {
+                let base_url_override = std::env::var("NYX_HIBP_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                DaemonRequest::HealthHibp {
+                    vault,
+                    base_url_override,
+                }
+            } else {
+                DaemonRequest::Health { vault }
+            };
+            let resp = send_daemon_request(&data_dir, &req, true).await?;
+            let mut has_pwned = false;
             if json {
+                if let DaemonResponse::Health { ref report } = resp {
+                    has_pwned = report
+                        .findings
+                        .iter()
+                        .any(|f| f.kind == FindingKind::PwnedPassword);
+                }
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else if let DaemonResponse::Health { report } = resp {
+                has_pwned = report
+                    .findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::PwnedPassword);
                 println!(
                     "Audited {} items — critical: {}, warnings: {}, info: {}",
                     report.total_items, report.critical, report.warnings, report.info
@@ -812,6 +908,142 @@ async fn main() -> Result<()> {
                 }
             } else {
                 print_ok_or_err(resp)?;
+            }
+            if has_pwned {
+                std::process::exit(3);
+            }
+        }
+        Commands::Copy {
+            query,
+            vault,
+            field,
+            clear_after,
+        } => {
+            let resp = send_daemon_request(
+                &data_dir,
+                &DaemonRequest::ItemGet {
+                    vault,
+                    query,
+                    reveal: true,
+                },
+                true,
+            )
+            .await?;
+            match resp {
+                DaemonResponse::Item { detail } => {
+                    let Some(val) = detail.fields.get(&field) else {
+                        eprintln!("Error: not-found: field '{field}' not present on '{}'", detail.summary.title);
+                        std::process::exit(7);
+                    };
+                    let secret = Zeroizing::new(val.clone());
+                    let env = ClipEnv::from_current_env();
+                    let hash = write_clipboard(secret.as_bytes(), &env)?;
+                    let arm_resp = send_daemon_request(
+                        &data_dir,
+                        &DaemonRequest::ClipboardArmClear {
+                            hash,
+                            after_secs: clear_after,
+                            env,
+                            item_label: Some(detail.summary.title.clone()),
+                            field: Some(field.clone()),
+                        },
+                        false,
+                    )
+                    .await?;
+                    if let DaemonResponse::Error { code, message } = arm_resp {
+                        eprintln!("Warning: clipboard clear timer failed ({code}: {message})");
+                    }
+                    println!(
+                        "Copied '{}' ({field}) to clipboard (auto-clear in {clear_after}s if unchanged).",
+                        detail.summary.title
+                    );
+                }
+                other => print_ok_or_err(other)?,
+            }
+        }
+        Commands::Import {
+            format,
+            file,
+            vault,
+            tags,
+            dry_run,
+            resume,
+        } => {
+            let Some(fmt) = ImportFormat::parse(&format) else {
+                bail!("unsupported import format '{format}'; expected bitwarden, 1password-csv, keepassxc-csv, or env");
+            };
+            let parsed = parse_import_file(fmt, &file, &tags)
+                .map_err(|e| anyhow::anyhow!("import failed: {e}"))?;
+            let rejected_count = parsed.rejected.len();
+
+            if dry_run {
+                let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+                for item in &parsed.items {
+                    *by_kind.entry(item.kind.as_str()).or_insert(0) += 1;
+                }
+                println!("Dry-run summary ({} items parsed, {rejected_count} rejected):", parsed.items.len());
+                for (k, count) in by_kind {
+                    println!("  {k}: {count}");
+                }
+                for err in &parsed.rejected {
+                    eprintln!("  rejected: {err}");
+                }
+                if rejected_count > 0 {
+                    std::process::exit(3);
+                }
+                return Ok(());
+            }
+
+            let import_id: [u8; 16] = match resume {
+                Some(ref hex_id) => {
+                    let bytes = hex::decode(hex_id.trim())
+                        .context("--resume ID must be 32 hex characters")?;
+                    bytes
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("--resume ID must be 32 hex characters (16 bytes)"))?
+                }
+                None => {
+                    let mut id = [0u8; 16];
+                    OsRng.fill_bytes(&mut id);
+                    id
+                }
+            };
+            println!("Import ID (use --resume {} if interrupted)", hex::encode(import_id));
+
+            let chunks = chunk_import_items(parsed.items);
+            let mut total_created = 0usize;
+            let mut total_skipped = 0usize;
+            for (start_index, chunk_items) in chunks {
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::ImportChunk {
+                        vault: vault.clone(),
+                        import_id,
+                        start_index,
+                        items: chunk_items,
+                    },
+                    true,
+                )
+                .await?;
+                match resp {
+                    DaemonResponse::ImportProgress { created, skipped } => {
+                        total_created += created;
+                        total_skipped += skipped;
+                    }
+                    other => print_ok_or_err(other)?,
+                }
+            }
+
+            for err in &parsed.rejected {
+                eprintln!("  rejected: {err}");
+            }
+            println!("Imported {total_created} item(s) ({total_skipped} skipped as existing, {rejected_count} rejected).");
+            println!(
+                "Security reminder: securely delete the plaintext export file '{}' now.",
+                file.display()
+            );
+            if rejected_count > 0 {
+                std::process::exit(3);
             }
         }
         Commands::Read { reference } => {
@@ -907,7 +1139,22 @@ async fn main() -> Result<()> {
                     ttl,
                     opens,
                     passphrase,
+                    serve,
                 } => {
+                    let serve_endpoint = if serve {
+                        let resp =
+                            send_daemon_request(&data_dir, &DaemonRequest::SendServeInfo, false)
+                                .await?;
+                        match resp {
+                            DaemonResponse::SendServeInfo { endpoint } => Some(endpoint),
+                            other => {
+                                print_ok_or_err(other)?;
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let mut entries = Vec::new();
                     if let Some(v) = value {
                         let actual = if v == "-" {
@@ -936,19 +1183,27 @@ async fn main() -> Result<()> {
                     if entries.is_empty() {
                         bail!("provide a secret value (or `-` for stdin) or --file");
                     }
+                    let pw_prompted = if passphrase {
+                        Some(read_secret_line("Share passphrase: ")?)
+                    } else {
+                        None
+                    };
                     let bundle = SendBundle {
                         title,
                         note,
                         entries,
                     };
-                    let (share, ticket) = store.create_share(
+                    let (share, mut ticket) = store.create_share(
                         &bundle,
                         daemon::now_unix(),
                         ttl,
                         opens,
-                        passphrase.as_deref().map(str::as_bytes),
+                        pw_prompted.as_ref().map(|s| s.as_bytes()),
                         Argon2Config::default(),
                     )?;
+                    if let Some(ep) = serve_endpoint {
+                        ticket.endpoint = Some(ep);
+                    }
                     println!("Share created: id={} opens={}", share.id, share.max_opens);
                     println!("Ticket:\n  {}", ticket.encode()?);
                 }
@@ -979,14 +1234,38 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Receive { ticket, passphrase } => {
-            let store = SendStore::open(data_dir.join("send"))?;
+        Commands::Receive { ticket } => {
             let t = SendTicket::decode(&ticket)?;
-            let sealed = store.pickup(&t.share_id, &t.access_secret, daemon::now_unix())?;
+            let local_attempt = SendStore::open(data_dir.join("send"))
+                .ok()
+                .and_then(|st| st.pickup(&t.share_id, &t.access_secret, daemon::now_unix()).ok());
+            let sealed = match local_attempt {
+                Some(b) => b,
+                None if t.endpoint.is_some() => match dial_and_pickup(&t, &NetLimits::default()).await {
+                    Ok(b) => b,
+                    Err(nyx_net::NetError::Rejected(msg)) => {
+                        eprintln!("Error: not-found: {msg}");
+                        std::process::exit(7);
+                    }
+                    Err(e) => {
+                        eprintln!("Error: remote-error: {e}");
+                        std::process::exit(8);
+                    }
+                },
+                None => {
+                    eprintln!("Error: not-found: share not found locally and ticket has no network endpoint");
+                    std::process::exit(7);
+                }
+            };
+            let pw = if sealed.passphrase_wrapped_key.is_some() {
+                Some(read_secret_line("Share passphrase: ")?)
+            } else {
+                None
+            };
             let bundle = open_bundle(
                 &sealed,
                 &t.content_key,
-                passphrase.as_deref().map(str::as_bytes),
+                pw.as_ref().map(|s| s.as_bytes()),
             )?;
             for entry in &bundle.entries {
                 match entry {
@@ -1044,14 +1323,14 @@ async fn main() -> Result<()> {
                     }
                     let expires = u64::from_le_bytes(raw[..8].try_into().unwrap());
                     if daemon::now_unix() > expires {
-                        let _ = std::fs::remove_file(&seed_path);
+                        drop(std::fs::remove_file(&seed_path));
                         bail!("reverse secret request has expired");
                     }
                     let seed = Zeroizing::new(<[u8; 32]>::try_from(&raw[8..40]).unwrap());
                     let bundle = open_reverse_submission(&sub, &seed)?;
                     // Delete ephemeral request key immediately on open (propagate errors)!
                     std::fs::remove_file(&seed_path)?;
-                    let _ = nyx_store::fsync_dir(&req_dir);
+                    drop(nyx_store::fsync_dir(&req_dir));
                     for entry in &bundle.entries {
                         if let SendEntry::Text { name, value } = entry {
                             println!("{name}\t{value}");
@@ -1090,7 +1369,7 @@ async fn main() -> Result<()> {
                             println!("  addr:        {a}");
                         }
                         println!("Waiting for joining device (Ctrl-C to cancel)...");
-                        let _ = std::io::stdout().flush();
+                        drop(std::io::stdout().flush());
 
                         tokio::select! {
                             res = send_daemon_request(&data_dir, &DaemonRequest::PairWait, false) => {
@@ -1100,17 +1379,17 @@ async fn main() -> Result<()> {
                                         sign_key,
                                         net_key,
                                     } => {
-                                        let _ = writeln!(
+                                        drop(writeln!(
                                             std::io::stdout(),
                                             "Paired device '{device_name}' (sign_key={sign_key}, net_key={net_key})"
-                                        );
+                                        ));
                                     }
                                     other => print_ok_or_err(other)?,
                                 }
                             }
                             _ = tokio::signal::ctrl_c() => {
-                                let _ = send_daemon_request(&data_dir, &DaemonRequest::PairCancel, false).await;
-                                let _ = writeln!(std::io::stdout(), "Pairing cancelled.");
+                                drop(send_daemon_request(&data_dir, &DaemonRequest::PairCancel, false).await);
+                                drop(writeln!(std::io::stdout(), "Pairing cancelled."));
                             }
                         }
                     }
@@ -1281,12 +1560,12 @@ async fn main() -> Result<()> {
                 }
                 println!("New 24-word recovery mnemonic (store offline; never transmitted):");
                 println!("{}", *new_mnemonic);
-                let _ = std::io::stdout().flush();
+                drop(std::io::stdout().flush());
 
                 for idx in [i1, i2] {
                     let prompt = format!("Retype word #{}: ", idx + 1);
                     println!("{prompt}");
-                    let _ = std::io::stdout().flush();
+                    drop(std::io::stdout().flush());
                     let entered = read_secret_line(&prompt)?;
                     if entered.trim() != words[idx] {
                         bail!("confirmation word #{} did not match", idx + 1);
@@ -1342,11 +1621,11 @@ async fn main() -> Result<()> {
                         fp.author, fp.seq, fp.frame_a, fp.frame_b
                     );
                 }
-                let _ = std::io::stdout().flush();
+                drop(std::io::stdout().flush());
 
                 let mnemonic = read_secret_line("Enter 24-word recovery mnemonic: ")?;
                 println!("Type 'yes' to clear these fraud proof(s):");
-                let _ = std::io::stdout().flush();
+                drop(std::io::stdout().flush());
 
                 let confirm = read_prompt_line("Confirm: ")?;
                 if !matches!(
@@ -1387,6 +1666,7 @@ async fn main() -> Result<()> {
             RemoteCmd::Add {
                 name,
                 url,
+                pin_sha256,
                 allow_insecure_loopback,
                 allow_private,
             } => {
@@ -1402,6 +1682,7 @@ async fn main() -> Result<()> {
                         token,
                         allow_insecure_loopback,
                         allow_private,
+                        tls_pin_sha256: pin_sha256,
                     },
                     true,
                 )
@@ -1436,6 +1717,72 @@ async fn main() -> Result<()> {
                 .await?;
                 handle_sync_report(resp)?;
             }
+            SyncCmd::Auto {
+                action,
+                interval,
+                remotes,
+                no_peers,
+                json,
+            } => match action.to_ascii_lowercase().as_str() {
+                "on" => {
+                    let resp = send_daemon_request(
+                        &data_dir,
+                        &DaemonRequest::SyncAutoConfig {
+                            enabled: Some(true),
+                            interval_secs: interval,
+                            peers: if no_peers { Some(false) } else { Some(true) },
+                            remotes: if remotes.is_empty() { None } else { Some(remotes) },
+                        },
+                        true,
+                    )
+                    .await?;
+                    print_ok_or_err(resp)?;
+                }
+                "off" => {
+                    let resp = send_daemon_request(
+                        &data_dir,
+                        &DaemonRequest::SyncAutoConfig {
+                            enabled: Some(false),
+                            interval_secs: interval,
+                            peers: None,
+                            remotes: None,
+                        },
+                        true,
+                    )
+                    .await?;
+                    print_ok_or_err(resp)?;
+                }
+                "status" => {
+                    let resp =
+                        send_daemon_request(&data_dir, &DaemonRequest::SyncStatus, true).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else if let DaemonResponse::AutoSyncStatus {
+                        enabled,
+                        interval_secs,
+                        per_target,
+                    } = resp
+                    {
+                        println!(
+                            "Auto-sync: {} (interval={}s)",
+                            if enabled { "enabled" } else { "disabled" },
+                            interval_secs
+                        );
+                        for t in per_target {
+                            println!(
+                                "  {:<28}  last_ok={:?}  next={:?}  err={}",
+                                t.target,
+                                t.last_ok_unix,
+                                t.next_attempt_unix,
+                                t.last_err.unwrap_or_else(|| "-".into())
+                            );
+                        }
+                    } else {
+                        print_ok_or_err(resp)?;
+                    }
+                }
+                other => bail!("unknown `nyx sync auto` action '{other}'; expected on, off, or status"),
+            },
         },
         Commands::Activity { limit, json } => {
             let resp =
@@ -1455,6 +1802,133 @@ async fn main() -> Result<()> {
             } else {
                 print_ok_or_err(resp)?;
             }
+        }
+        Commands::Approvals { json } => {
+            let resp =
+                send_daemon_request(&data_dir, &DaemonRequest::ApprovalList, true).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else if let DaemonResponse::Approvals { pending } = resp {
+                if pending.is_empty() {
+                    println!("No pending approval requests.");
+                } else {
+                    for p in pending {
+                        println!("{}  ({}s ago)  {}", p.id, p.age_secs, p.summary);
+                    }
+                }
+            } else {
+                print_ok_or_err(resp)?;
+            }
+        }
+        Commands::Approve { id } => {
+            let target_id = match id {
+                Some(explicit) => explicit,
+                None => {
+                    let resp =
+                        send_daemon_request(&data_dir, &DaemonRequest::ApprovalList, true).await?;
+                    let pending = match resp {
+                        DaemonResponse::Approvals { pending } => pending,
+                        other => {
+                            print_ok_or_err(other)?;
+                            return Ok(());
+                        }
+                    };
+                    if pending.is_empty() {
+                        println!("No pending approval requests.");
+                        return Ok(());
+                    }
+                    for (idx, p) in pending.iter().enumerate() {
+                        println!("[{}] {}  ({}s ago)  {}", idx + 1, p.id, p.age_secs, p.summary);
+                    }
+                    let pick = if pending.len() == 1 {
+                        0
+                    } else {
+                        let s = read_prompt_line("Select request number: ")?;
+                        let n: usize = s.trim().parse().context("invalid selection")?;
+                        if n == 0 || n > pending.len() {
+                            bail!("selection out of range");
+                        }
+                        n - 1
+                    };
+                    let confirm = read_prompt_line(&format!(
+                        "Approve '{}' ({})? [y/N]: ",
+                        pending[pick].summary, pending[pick].id
+                    ))?;
+                    if !matches!(confirm.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        drop(
+                            send_daemon_request(
+                                &data_dir,
+                                &DaemonRequest::ApprovalDecide {
+                                    id: pending[pick].id.clone(),
+                                    allow: false,
+                                },
+                                false,
+                            )
+                            .await,
+                        );
+                        println!("Denied.");
+                        return Ok(());
+                    }
+                    pending[pick].id.clone()
+                }
+            };
+            let resp = send_daemon_request(
+                &data_dir,
+                &DaemonRequest::ApprovalDecide {
+                    id: target_id,
+                    allow: true,
+                },
+                true,
+            )
+            .await?;
+            print_ok_or_err(resp)?;
+        }
+        Commands::Deny { id } => {
+            let resp = send_daemon_request(
+                &data_dir,
+                &DaemonRequest::ApprovalDecide { id, allow: false },
+                true,
+            )
+            .await?;
+            print_ok_or_err(resp)?;
+        }
+        Commands::Passkey { sub } => match sub {
+            PasskeyCmd::List { vault, json } => {
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::PasskeyList { vault },
+                    true,
+                )
+                .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else if let DaemonResponse::Items { items } = resp {
+                    for it in items {
+                        println!("{}  {:<32}  {}", it.short_id, it.title, it.kind);
+                    }
+                } else {
+                    print_ok_or_err(resp)?;
+                }
+            }
+            PasskeyCmd::Rm { query, vault } => {
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::PasskeyRemove { vault, query },
+                    true,
+                )
+                .await?;
+                print_ok_or_err(resp)?;
+            }
+        },
+        Commands::Completions { shell } => {
+            let sh = match shell.trim().to_ascii_lowercase().as_str() {
+                "bash" => Shell::Bash,
+                "zsh" => Shell::Zsh,
+                "fish" => Shell::Fish,
+                other => bail!("unsupported shell '{other}'; expected bash, zsh, or fish"),
+            };
+            let mut cmd = Cli::command();
+            clap_complete::generate(sh, &mut cmd, "nyx", &mut std::io::stdout());
         }
         Commands::Mcp => {
             mcp::run_mcp_stdio(&data_dir).await?;
@@ -1630,21 +2104,23 @@ async fn run_sandboxed_command(
                         .map(|p| format!("pid={p}"))
                         .unwrap_or_else(|| "pid=?".into());
                     let jh = tokio::spawn(async move {
-                        let _ = send_daemon_request(
-                            &d,
-                            &DaemonRequest::RecordBrokerAudit {
-                                audit_token: tok,
-                                route_alias: "ssh-agent".into(),
-                                method: "SIGN".into(),
-                                path: format!("{key_comment} ({pid_str})"),
-                                status: 200,
-                                latency_ms: 0,
-                                redacted_count: 0,
-                                outcome: "ok".into(),
-                            },
-                            false,
-                        )
-                        .await;
+                        drop(
+                            send_daemon_request(
+                                &d,
+                                &DaemonRequest::RecordBrokerAudit {
+                                    audit_token: tok,
+                                    route_alias: "ssh-agent".into(),
+                                    method: "SIGN".into(),
+                                    path: format!("{key_comment} ({pid_str})"),
+                                    status: 200,
+                                    latency_ms: 0,
+                                    redacted_count: 0,
+                                    outcome: "ok".into(),
+                                },
+                                false,
+                            )
+                            .await,
+                        );
                     });
                     if let Ok(mut guard) = handles_ref.lock() {
                         guard.push(jh);
@@ -1706,21 +2182,23 @@ async fn run_sandboxed_command(
                 let d = audit_dir.clone();
                 let tok = audit_tok.clone();
                 tokio::spawn(async move {
-                    let _ = send_daemon_request(
-                        &d,
-                        &DaemonRequest::RecordBrokerAudit {
-                            audit_token: tok,
-                            route_alias: ev.route_alias,
-                            method: ev.method,
-                            path: ev.path,
-                            status: ev.status,
-                            latency_ms: ev.latency_ms,
-                            redacted_count: ev.redacted_count,
-                            outcome: ev.outcome,
-                        },
-                        false,
-                    )
-                    .await;
+                    drop(
+                        send_daemon_request(
+                            &d,
+                            &DaemonRequest::RecordBrokerAudit {
+                                audit_token: tok,
+                                route_alias: ev.route_alias,
+                                method: ev.method,
+                                path: ev.path,
+                                status: ev.status,
+                                latency_ms: ev.latency_ms,
+                                redacted_count: ev.redacted_count,
+                                outcome: ev.outcome,
+                            },
+                            false,
+                        )
+                        .await,
+                    );
                 });
             });
 
@@ -1789,16 +2267,18 @@ async fn run_sandboxed_command(
 
             // Streaming redaction with holdback window (no unbounded read_to_end OOM!)
             let t_out = tokio::spawn(async move {
-                let _ = stream_redact(out, tokio::io::stdout(), &p1).await;
+                drop(stream_redact(out, tokio::io::stdout(), &p1).await);
             });
             let t_err = tokio::spawn(async move {
-                let _ = stream_redact(err, tokio::io::stderr(), &p2).await;
+                drop(stream_redact(err, tokio::io::stderr(), &p2).await);
             });
             let code = wait_child_or_signal(&mut child).await;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                let _ = tokio::join!(t_out, t_err);
-            })
-            .await;
+            drop(
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    drop(tokio::join!(t_out, t_err));
+                })
+                .await,
+            );
             code
         };
         Ok(code)
@@ -1815,22 +2295,22 @@ async fn run_sandboxed_command(
         agent.shutdown();
     }
     if let Some(dir) = ssh_sock_dir {
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
     if let Some(rb) = running_broker {
         rb.shutdown();
     }
     if let Some(p) = ca_temp_path {
-        let _ = std::fs::remove_file(p);
+        drop(std::fs::remove_file(p));
     }
     let pending_audits = ssh_audit_handles
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
     for jh in pending_audits {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), jh).await;
+        drop(tokio::time::timeout(std::time::Duration::from_secs(2), jh).await);
     }
-    let _ = send_daemon_request(data_dir, &DaemonRequest::RunUntaint { run_id }, false).await;
+    drop(send_daemon_request(data_dir, &DaemonRequest::RunUntaint { run_id }, false).await);
 
     let exit_code = run_result?;
     if exit_code != 0 {
@@ -2042,11 +2522,25 @@ fn print_ok_or_err(resp: DaemonResponse) -> Result<()> {
             }
             Ok(())
         }
-        DaemonResponse::Error { code, message } => bail!("{code}: {message}"),
+        DaemonResponse::Error { code, message } => {
+            eprintln!("Error: {code}: {message}");
+            std::process::exit(exit_code_for_daemon_error(&code));
+        }
         other => {
             println!("{}", serde_json::to_string_pretty(&other)?);
             Ok(())
         }
+    }
+}
+
+fn exit_code_for_daemon_error(code: &str) -> i32 {
+    match code {
+        "parked" => 4,
+        "locked" => 5,
+        "approval-denied" => 6,
+        "not-found" => 7,
+        "remote-error" | "remote-invalid" | "sync-error" | "net" | "pair-failed" => 8,
+        _ => 1,
     }
 }
 
@@ -2070,7 +2564,7 @@ fn write_private_file_atomic(dest: &Path, data: &[u8]) -> Result<()> {
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, dest)?;
-    let _ = nyx_store::fsync_dir(parent);
+    drop(nyx_store::fsync_dir(parent));
     Ok(())
 }
 
@@ -2091,8 +2585,8 @@ async fn wait_child_or_signal(child: &mut tokio::process::Child) -> i32 {
                     std::future::pending::<()>().await;
                 }
             } => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                drop(child.kill().await);
+                drop(child.wait().await);
                 143
             }
             _ = async {
@@ -2102,8 +2596,8 @@ async fn wait_child_or_signal(child: &mut tokio::process::Child) -> i32 {
                     std::future::pending::<()>().await;
                 }
             } => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                drop(child.kill().await);
+                drop(child.wait().await);
                 130
             }
         }

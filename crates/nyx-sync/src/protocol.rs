@@ -185,13 +185,15 @@ where
 
     // C4: If peer is NOT an active member locally, refuse immediately without leaking vault metadata!
     if !peer_already_active {
-        let _ = write_msg(
-            stream,
-            &SyncMsg::Reject {
-                reason: "peer is not an active member".into(),
-            },
-        )
-        .await;
+        drop(
+            write_msg(
+                stream,
+                &SyncMsg::Reject {
+                    reason: "peer is not an active member".into(),
+                },
+            )
+            .await,
+        );
         return Err(SyncError::Rejected("peer is not an active member".into()));
     }
 
@@ -210,13 +212,15 @@ where
                 known_member_hashes,
             } => {
                 if vault_id != vid {
-                    let _ = write_msg(
-                        stream,
-                        &SyncMsg::Reject {
-                            reason: "vault mismatch".into(),
-                        },
-                    )
-                    .await;
+                    drop(
+                        write_msg(
+                            stream,
+                            &SyncMsg::Reject {
+                                reason: "vault mismatch".into(),
+                            },
+                        )
+                        .await,
+                    );
                     return Err(SyncError::Rejected("vault mismatch".into()));
                 }
                 known_member_hashes.into_iter().collect::<BTreeSet<_>>()
@@ -231,13 +235,15 @@ where
                 known_member_hashes,
             } => {
                 if vault_id != vid {
-                    let _ = write_msg(
-                        stream,
-                        &SyncMsg::Reject {
-                            reason: "vault mismatch".into(),
-                        },
-                    )
-                    .await;
+                    drop(
+                        write_msg(
+                            stream,
+                            &SyncMsg::Reject {
+                                reason: "vault mismatch".into(),
+                            },
+                        )
+                        .await,
+                    );
                     return Err(SyncError::Rejected("vault mismatch".into()));
                 }
                 known_member_hashes.into_iter().collect::<BTreeSet<_>>()
@@ -304,13 +310,15 @@ where
 
     // Enforce post-merge membership gate BEFORE responder sends member frames OR either side sends data!
     if !merged_membership.is_active_net_peer(authenticated_peer_net_id) {
-        let _ = write_msg(
-            stream,
-            &SyncMsg::Reject {
-                reason: "peer revoked in merged membership".into(),
-            },
-        )
-        .await;
+        drop(
+            write_msg(
+                stream,
+                &SyncMsg::Reject {
+                    reason: "peer revoked in merged membership".into(),
+                },
+            )
+            .await,
+        );
         return Err(SyncError::Rejected("peer revoked in merged membership".into()));
     }
 

@@ -26,12 +26,29 @@ fn state_aad(generation: u64) -> Vec<u8> {
     a
 }
 
+/// Reserved hardware/platform unlock slot formats (Step 4; ignored during Step 3 unlock).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnlockSlot {
+    Fido2HmacSecret {
+        cred_id: Vec<u8>,
+        salt: [u8; 32],
+        wrapped_root: Vec<u8>,
+    },
+    Tpm2 {
+        public: Vec<u8>,
+        private: Vec<u8>,
+        wrapped_root: Vec<u8>,
+    },
+}
+
 /// Outer cleartext envelope holding unlock slots and sealed device payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SealedDeviceFile {
     pub version: u8,
     pub generation: u64,
     pub passphrase_slot: PassphraseSealed,
+    #[serde(default)]
+    pub extra_slots: Vec<UnlockSlot>,
     pub sealed_payload: Vec<u8>,
 }
 
@@ -112,6 +129,9 @@ pub struct RemoteConfig {
     /// Explicitly allow private RFC 1918 / CGNAT / IPv6 ULA targets (e.g. a LAN NAS).
     #[serde(default)]
     pub allow_private: bool,
+    /// Optional SPKI SHA-256 certificate pin (32 bytes) for self-signed / pinned HTTPS remotes.
+    #[serde(default)]
+    pub tls_pin_sha256: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for RemoteConfig {
@@ -120,7 +140,40 @@ impl std::fmt::Debug for RemoteConfig {
             .field("url", &self.url)
             .field("token", &"[REDACTED]")
             .field("allow_private", &self.allow_private)
+            .field("tls_pin_sha256", &self.tls_pin_sha256.map(hex::encode))
             .finish()
+    }
+}
+
+/// Background auto-sync scheduler configuration persisted in device state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoSyncConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_auto_sync_interval")]
+    pub interval_secs: u32,
+    #[serde(default = "default_true")]
+    pub peers: bool,
+    #[serde(default)]
+    pub remotes: Vec<String>,
+}
+
+fn default_auto_sync_interval() -> u32 {
+    300
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AutoSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: 300,
+            peers: true,
+            remotes: Vec::new(),
+        }
     }
 }
 
@@ -144,6 +197,14 @@ pub struct DeviceStatePayload {
     pub remotes: BTreeMap<String, RemoteConfig>,
     #[serde(default)]
     pub listen_addrs: Vec<String>,
+    #[serde(default)]
+    pub auto_sync: AutoSyncConfig,
+    /// Require user approval for MCP `ResolveRefs` requests (default: true).
+    #[serde(default = "default_true")]
+    pub approve_mcp: bool,
+    /// Allow tainted callers to request interactive approval for `ResolveRefs` (default: false).
+    #[serde(default)]
+    pub approve_tainted: bool,
 }
 
 pub struct DeviceStore {
@@ -220,6 +281,9 @@ impl DeviceStore {
             peers: BTreeMap::new(),
             remotes: BTreeMap::new(),
             listen_addrs: Vec::new(),
+            auto_sync: AutoSyncConfig::default(),
+            approve_mcp: true,
+            approve_tainted: false,
         };
         let passphrase_slot =
             seal_with_passphrase(passphrase, ROOT_AAD, device_root.as_bytes(), argon2)?;
@@ -322,10 +386,10 @@ impl DeviceStore {
         // Verify no newer committed valid generation exists (CAS check prevents lost updates!).
         let existing = self.list_state_files()?;
         for (g, p) in &existing {
-            if *g > prev_gen {
-                if let Ok(raw) = std::fs::read(p) {
-                    if let Ok(file) = ciborium::from_reader::<SealedDeviceFile, _>(raw.as_slice()) {
-                        if file.generation == *g {
+            if *g > prev_gen
+                && let Ok(raw) = std::fs::read(p)
+                    && let Ok(file) = ciborium::from_reader::<SealedDeviceFile, _>(raw.as_slice())
+                        && file.generation == *g {
                             let state_key =
                                 derive_key_parts("nyx/v2/device-state-key", &[device_root.as_bytes()]);
                             if open(&state_key, &state_aad(file.generation), &file.sealed_payload)
@@ -336,9 +400,6 @@ impl DeviceStore {
                                 )));
                             }
                         }
-                    }
-                }
-            }
         }
         let next_gen = prev_gen
             .checked_add(1)
@@ -346,7 +407,7 @@ impl DeviceStore {
         self.write_new_generation(next_gen, passphrase_slot, device_root, payload)?;
         for (g, p) in self.list_state_files()? {
             if g != next_gen {
-                let _ = std::fs::remove_file(p);
+                drop(std::fs::remove_file(p));
             }
         }
         fsync_dir(&self.device_dir)?;
@@ -370,6 +431,7 @@ impl DeviceStore {
             version: 2,
             generation,
             passphrase_slot,
+            extra_slots: Vec::new(),
             sealed_payload,
         };
         let mut encoded = Vec::new();
@@ -378,7 +440,7 @@ impl DeviceStore {
 
         let path = self.device_dir.join(format!("state-{generation}.sealed"));
         let tmp = self.device_dir.join(format!("state-{generation}.sealed.tmp"));
-        let _ = std::fs::remove_file(&tmp);
+        drop(std::fs::remove_file(&tmp));
         let mut opts = OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
@@ -405,11 +467,9 @@ impl DeviceStore {
             if let Some(rest) = s
                 .strip_prefix("state-")
                 .and_then(|r| r.strip_suffix(".sealed"))
-            {
-                if let Ok(generation) = rest.parse::<u64>() {
+                && let Ok(generation) = rest.parse::<u64>() {
                     out.push((generation, entry.path()));
                 }
-            }
         }
         out.sort_by_key(|(g, _)| *g);
         Ok(out)
@@ -461,6 +521,7 @@ mod tests {
             url: "https://vault.example".into(),
             token: "super-secret-bearer-token".into(),
             allow_private: false,
+            tls_pin_sha256: None,
         };
         let dbg = format!("{rc:?}");
         assert!(dbg.contains("https://vault.example"));

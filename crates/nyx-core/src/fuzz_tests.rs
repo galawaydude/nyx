@@ -40,6 +40,7 @@ impl Rng {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_member_frame(
     adder: &DeviceIdentity,
     vid: VaultId,
@@ -93,7 +94,7 @@ fn poc_n8_sockpuppet_unremoval_and_multi_hop_defeated() {
     let (f0, vid, k0) =
         SignedFrame::create_vault(&alice, &rec, "n8".into(), "alice".into()).unwrap();
     let h0 = f0.hash();
-    let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+    let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&f0)).unwrap();
     let ep0_id = m0.current_epoch_id;
 
     // Alice adds Bob as Owner
@@ -282,7 +283,7 @@ fn poc_unpinned_recovery_fork_quarantines_compromised_key() {
     let (f0, vid, k0) =
         SignedFrame::create_vault(&alice, &rec0, "rec-fork".into(), "alice".into()).unwrap();
     let h0 = f0.hash();
-    let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+    let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&f0)).unwrap();
     let ep0_id = m0.current_epoch_id;
 
     let f_add_bad = add_member_frame(
@@ -424,7 +425,7 @@ fn poc_n9_demote_repromote_then_remove_monotonic() {
     let (f0, vid, k0) =
         SignedFrame::create_vault(&dev0, &rec, "n9".into(), "dev0".into()).unwrap();
     let h0 = f0.hash();
-    let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+    let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&f0)).unwrap();
     let ep0_id = m0.current_epoch_id;
 
     let f_add2 = add_member_frame(&dev0, vid, 2, vec![h0], &dev2, MemberRole::Owner, "dev2", ep0_id, &k0);
@@ -492,7 +493,7 @@ fn poc_redteam_3cycle_nonconvergence_dos_defeated() {
 
     let (f0, vid, k0) = SignedFrame::create_vault(&a, &rec, "3cyc".into(), "a".into()).unwrap();
     let h0 = f0.hash();
-    let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+    let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&f0)).unwrap();
     let ep0_id = m0.current_epoch_id;
 
     // Ensure strictly L.rank < H.rank (both added by A, depth 2 -> guarantee hash(Add_L) < hash(Add_H))
@@ -592,7 +593,7 @@ fn poc_redteam_rank_escalation_kem_hijack_pin_withholding_and_clearfraud_defeate
 
     let (f0, vid, k0) = SignedFrame::create_vault(&creator, &rec0, "rt".into(), "creator".into()).unwrap();
     let h0 = f0.hash();
-    let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+    let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&f0)).unwrap();
     let ep0_id = m0.current_epoch_id;
 
     // Creator adds Editor E (depth 2) and Owner B (depth 2); B adds Owner C (depth 3).
@@ -897,11 +898,13 @@ fn run_fuzz_seed(
                 let mut pairs = Vec::new();
                 for &rem_i in &active_owners {
                     let rem_rank = &cur.active_members[&devices[rem_i].sign_id()].rank;
-                    for vic_i in 1..next_honest_dev {
-                        if let Some(vic_rec) = cur.active_members.get(&devices[vic_i].sign_id()) {
-                            if rem_i != vic_i && rem_rank < &vic_rec.rank {
-                                pairs.push((rem_i, vic_i));
-                            }
+                    for (vic_i, vic_dev) in devices.iter().enumerate().take(next_honest_dev).skip(1)
+                    {
+                        if let Some(vic_rec) = cur.active_members.get(&vic_dev.sign_id())
+                            && rem_i != vic_i
+                            && rem_rank < &vic_rec.rank
+                        {
+                            pairs.push((rem_i, vic_i));
                         }
                     }
                 }
@@ -945,15 +948,15 @@ fn run_fuzz_seed(
                 let mut candidates = Vec::new();
                 for &actor_i in &active_owners {
                     let actor_rank = &cur.active_members[&devices[actor_i].sign_id()].rank;
-                    for tgt_i in 1..next_honest_dev {
-                        if let Some(rec_t) = cur.active_members.get(&devices[tgt_i].sign_id()) {
-                            if actor_i != tgt_i
-                                && actor_rank < &rec_t.rank
-                                && rec_t.role.can_write_items()
-                                && !demoted_once.contains(&tgt_i)
-                            {
-                                candidates.push((actor_i, tgt_i, rec_t.role));
-                            }
+                    for (tgt_i, tgt_dev) in devices.iter().enumerate().take(next_honest_dev).skip(1)
+                    {
+                        if let Some(rec_t) = cur.active_members.get(&tgt_dev.sign_id())
+                            && actor_i != tgt_i
+                            && actor_rank < &rec_t.rank
+                            && rec_t.role.can_write_items()
+                            && !demoted_once.contains(&tgt_i)
+                        {
+                            candidates.push((actor_i, tgt_i, rec_t.role));
                         }
                     }
                 }
@@ -1070,11 +1073,10 @@ fn run_fuzz_seed(
                 if !targets.is_empty() {
                     let tgt = targets[rng.usize(targets.len())];
                     let mut parents = vec![h_sock];
-                    if let Some(&tgt_add_h) = add_frame_of.get(&tgt) {
-                        if tgt_add_h != h_sock {
+                    if let Some(&tgt_add_h) = add_frame_of.get(&tgt)
+                        && tgt_add_h != h_sock {
                             parents.push(tgt_add_h);
                         }
-                    }
                     let (ep_e, _) = EpochBundle::mint(
                         1,
                         &[devices[bad_i].kem_secret().public(), rec0.kem_secret().public()],
@@ -1196,7 +1198,7 @@ fn run_fuzz_seed(
         }
 
         // Attack C (25% of seeds): Unpinned recovery rotation fork + Remove(creator) by compromised rec0!
-        let did_recovery_fork = seed % 4 == 0;
+        let did_recovery_fork = seed.is_multiple_of(4);
         if did_recovery_fork {
             let ep0_id = m_init.current_epoch_id;
             let ep0_k = epoch_keys[&ep0_id];

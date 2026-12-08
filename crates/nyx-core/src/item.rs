@@ -118,7 +118,7 @@ impl ItemKind {
     /// Default field type for known fields on each item schema.
     pub fn default_field_type(self, name: &str) -> FieldType {
         match (self, name) {
-            (_, "password" | "cvv" | "pin" | "passphrase" | "private-key" | "credential" | "license-key" | "recovery-phrase" | "connection-string") => FieldType::Secret,
+            (_, "password" | "cvv" | "pin" | "passphrase" | "private-key" | "private_key" | "credential" | "license-key" | "recovery-phrase" | "connection-string") => FieldType::Secret,
             (Self::Card | Self::Bank | Self::Passport | Self::DriverLicense | Self::IdDocument, "number" | "account-number" | "iban") => FieldType::Secret,
             (Self::Note, "notes") => FieldType::Secret,
             (_, "url" | "admin-console") => FieldType::Url,
@@ -312,16 +312,35 @@ pub struct ItemView {
 }
 
 impl ItemView {
+    /// Effective URL matching rule for this item (stored in optional field `url_match`, default `Domain`).
+    pub fn url_match_rule(&self) -> crate::origin::MatchRule {
+        self.fields
+            .get("url_match")
+            .and_then(FieldValue::as_str)
+            .and_then(crate::origin::MatchRule::parse)
+            .unwrap_or_default()
+    }
+
+    /// Iterate all URL values on this item (`url`, `url2`, ..., excluding `url_match`).
+    pub fn url_values(&self) -> impl Iterator<Item = &str> {
+        self.fields.iter().filter_map(|(k, v)| {
+            if k != "url_match" && (k == "url" || k.starts_with("url") || v.field_type == FieldType::Url) {
+                v.as_str().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn display_label(&self) -> String {
         if !self.title.is_empty() {
             return self.title.clone();
         }
         for key in ["username", "email", "url", "host", "ssid"] {
-            if let Some(v) = self.fields.get(key).and_then(FieldValue::as_str) {
-                if !v.is_empty() {
+            if let Some(v) = self.fields.get(key).and_then(FieldValue::as_str)
+                && !v.is_empty() {
                     return v.to_string();
                 }
-            }
         }
         format!("{}-{}", self.kind.as_str(), self.id.short_hex())
     }

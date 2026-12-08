@@ -836,7 +836,7 @@ mod tests {
             resume_bg.notified().await;
 
             // Forward ConsentReply and remaining Welcome chunks bidirectionally.
-            let _ = tokio::io::copy_bidirectional(&mut p_join, &mut p_app).await;
+            drop(tokio::io::copy_bidirectional(&mut p_join, &mut p_app).await);
         });
 
         let alice_sync_addrs = vec!["127.0.0.1:47475".to_string()];

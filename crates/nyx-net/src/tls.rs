@@ -32,6 +32,7 @@ pub const ED25519_SPKI_LEN: usize = 44;
 
 pub const ALPN_SYNC_V2: &[u8] = b"nyx/sync/2";
 pub const ALPN_PAIR_V2: &[u8] = b"nyx/pair/2";
+pub const ALPN_SEND_V1: &[u8] = b"nyx/send/1";
 pub const PAIRING_EKM_LABEL: &[u8] = b"EXPORTER-nyx-pair-v2";
 pub const SNI_PLACEHOLDER: &str = "nyx.invalid";
 
@@ -147,6 +148,8 @@ pub enum ServerCertPolicy {
 pub enum ClientCertPolicy {
     SyncAllowSet(Arc<RwLock<BTreeSet<KeyId>>>),
     PairLiveOffer(Arc<PairOfferGate>),
+    /// Accept any well-formed 44-byte Ed25519 raw public key (throwaway receiver identity for `nyx/send/1`).
+    SendAny,
 }
 
 /// Custom `ServerCertVerifier` enforcing RFC 7250 Ed25519 raw public keys, TLS 1.3 only, and policy.
@@ -287,6 +290,7 @@ impl ClientCertVerifier for NyxClientVerifier {
                 guard.contains(&peer_id)
             }
             ClientCertPolicy::PairLiveOffer(gate) => gate.is_live(),
+            ClientCertPolicy::SendAny => true,
         };
         if !allowed {
             return Err(rustls::Error::InvalidCertificate(
@@ -394,6 +398,40 @@ pub fn verify_post_handshake(conn: &CommonState, expected_alpn: &[u8]) -> Result
     decode_ed25519_spki(certs[0].as_ref())
 }
 
+/// Server-side TLS 1.3 accept using `LazyConfigAcceptor` to multiplex multiple ALPN protocols
+/// on a single TCP listener, selecting the matching `ServerConfig` before completing handshake.
+pub async fn accept_tls_multi<IO>(
+    io: IO,
+    configs: &[(&[u8], Arc<ServerConfig>)],
+) -> Result<(tokio_rustls::server::TlsStream<IO>, KeyId, Vec<u8>)>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io);
+    let start = acceptor.await?;
+    let selected = start.client_hello().alpn().and_then(|mut iter| {
+        iter.find_map(|proto| {
+            configs
+                .iter()
+                .find(|(alpn, _)| *alpn == proto)
+                .map(|(alpn, cfg)| (alpn.to_vec(), cfg.clone()))
+        })
+    });
+    let Some((chosen_alpn, server_config)) = selected else {
+        let mut raw_io = start.io;
+        drop(raw_io.shutdown().await);
+        return Err(NetError::Rejected(
+            "client hello missing or mismatched ALPN".into(),
+        ));
+    };
+    let tls = start.into_stream(server_config).await?;
+    let peer_net_id = {
+        let (_, conn) = tls.get_ref();
+        verify_post_handshake(conn, &chosen_alpn)?
+    };
+    Ok((tls, peer_net_id, chosen_alpn))
+}
+
 /// Server-side TLS 1.3 accept using `LazyConfigAcceptor` to inspect ClientHello ALPN before committing.
 pub async fn accept_tls_with_alpn<IO>(
     io: IO,
@@ -403,24 +441,7 @@ pub async fn accept_tls_with_alpn<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io);
-    let start = acceptor.await?;
-    let alpn_ok = start
-        .client_hello()
-        .alpn()
-        .is_some_and(|mut iter| iter.any(|proto| proto == expected_alpn));
-    if !alpn_ok {
-        let mut raw_io = start.io;
-        drop(raw_io.shutdown().await);
-        return Err(NetError::Rejected(
-            "client hello missing or mismatched ALPN".into(),
-        ));
-    }
-    let tls = start.into_stream(server_config).await?;
-    let peer_net_id = {
-        let (_, conn) = tls.get_ref();
-        verify_post_handshake(conn, expected_alpn)?
-    };
+    let (tls, peer_net_id, _) = accept_tls_multi(io, &[(expected_alpn, server_config)]).await?;
     Ok((tls, peer_net_id))
 }
 

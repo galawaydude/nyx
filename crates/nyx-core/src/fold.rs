@@ -623,14 +623,14 @@ fn compute_parent_ancestors(
     ancestors
 }
 
-/// Topological sort, transitive ancestor sets, and DAG depths strictly from verified `parents`.
-fn compute_data_dag(
-    verified: &BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)>,
-) -> (
+type DataDagLayout = (
     Vec<FrameHash>,
     BTreeMap<FrameHash, BTreeSet<FrameHash>>,
     BTreeMap<FrameHash, usize>,
-) {
+);
+
+/// Topological sort, transitive ancestor sets, and DAG depths strictly from verified `parents`.
+fn compute_data_dag(verified: &BTreeMap<FrameHash, (FramePayload, Vec<DataOp>)>) -> DataDagLayout {
     let mut order = Vec::with_capacity(verified.len());
     let mut placed = BTreeSet::new();
     let mut ancestors: BTreeMap<FrameHash, BTreeSet<FrameHash>> = BTreeMap::new();

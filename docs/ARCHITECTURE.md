@@ -97,3 +97,68 @@ Invariants:
   ambient vault reads/unlocks; stdout/stderr streams redact raw, URL-encoded, and Base64 secret forms.
 - **`nyx mcp`**: Metadata-only Model Context Protocol server over stdio (`nyx_status`, `nyx_list_vaults`,
   `nyx_list_items`, `nyx_health_summary`, `nyx_broker_request`) — secret values never enter LLM context.
+
+## 7. Live Post-Quantum Networking & Blind Remote Server (`nyx-net`, `nyx-remote-server`)
+
+- **TLS 1.3 + RFC 7250 Raw Public Keys**: Strictly `X25519MLKEM768` key exchange with 44-byte Ed25519
+  SPKI raw public keys (no X.509/PKI), ALPN-multiplexed via `LazyConfigAcceptor`:
+  - `nyx/sync/2`: Allowlist-enforced mutual auth peer sync.
+  - `nyx/pair/2`: Single-offer pairing listener bound to TLS 1.3 EKM channel binding and dual `net_id` verification.
+  - `nyx/send/1`: Multiplexed on the sync listener port; accepts throwaway Ed25519 receiver identities, pins the
+    server `net_id` in the ticket (`nyx+tls://<net_id>@host:port`), caps `PickupReq` at 1 KiB and responses at
+    256 × 64 KiB chunks (16 MiB), enforces 1 active pickup per share and 10 failures / 10 min per source IP, and
+    emits uniform errors. The server never possesses `content_key`; an open is consumed when streaming begins.
+- **Zero-Leakage LAN Discovery**: UDP multicast HMAC-SHA256 beacons using cached pre-derived discovery keys
+  (`Arc<RwLock<...>>`), per-source packet rate limiting, inline verification with zero per-packet task spawns,
+  and 60s per-source dial cooldown.
+- **`nyx-remote-server` & SPKI Pinning**: Binary-only blind HTTP/TLS object store sharing `is_valid_object_key`
+  and `is_valid_list_prefix` from `nyx-sync::remote`, keeping exact byte-for-byte parity with `HttpObjectStore`
+  (`PUT /o/{key}` with atomic `If-None-Match: *` -> `201`/`412`, `GET /o/{key}`, `DELETE /o/{key}`, `GET /l`).
+  Stores only SHA-256 token hashes (constant-time compare, 20 failures/min -> `429`), enforces 16 MiB body /
+  16 KiB header / 64 concurrent connections / `--max-bytes` (`507`) / `--allow-prefix`. Clients can pin
+  self-signed servers via `RemoteConfig::tls_pin_sha256` (verifying both SPKI SHA-256 and TLS handshake signatures).
+
+## 8. Origin Matching & PSL Refresh (`nyx-core/src/origin.rs`)
+
+- Vendors `public_suffix_list.dat` via `include_str!` with `*` wildcards and `!` exceptions, normalizing hosts
+  with `url::Url` (lowercase punycode).
+- Per-item optional `url_match` field (`Domain` default, `Host`, `Exact`, `Never`) applies across all `url*`
+  fields. Always enforced: `https` items never match `http` pages, IP literals only match identical IPs, and
+  public-suffix hosts (`co.uk`, `github.io`) fall back to `Host` matching.
+- **PSL Refresh**: Update `crates/nyx-core/data/public_suffix_list.dat` from `publicsuffix.org` and bump
+  `PSL_VERSION` in `crates/nyx-core/src/origin.rs` as part of every release checklist.
+
+## 9. Import Pipeline & Trust Boundary (`nyx-cli/src/import/`)
+
+- All untrusted file parsing (`bitwarden`, `1password-csv`, `keepassxc-csv`, `env`) executes exclusively in the
+  short-lived `nyx import` CLI process — never in the key-holding daemon.
+- Regular-file-only check (`stat` before `open` to reject FIFOs/devices), 64 MiB file cap, 50,000 items cap,
+  1 MiB field cap, 1 KiB title cap, and structurally redacted `ImportRowError` (indices + static field names only).
+- CLI streams bounded `ImportChunk` requests (<= 500 items or 2 MiB); daemon packs `DataOp::CreateItem` ops into
+  CRDT data frames <= 4 MiB with deterministic `ItemId = BLAKE3("nyx/v1/import-item", import_id || index)[..16]`
+  for idempotent `--resume`.
+
+## 10. Auto-Sync Scheduler, Approvals, Passkeys & Reserved Unlock Slots
+
+- **Auto-Sync Scheduler**: Single background task per unlock session woken by jittered interval timer (±20%),
+  10s debounced local-write notify, unlock, or inbound sync. Snapshots targets briefly under the daemon mutex,
+  executes all network/blocking I/O outside the mutex, enforces single-flight locking per `(VaultId, target)`
+  shared with manual `nyx sync`, applies exponential backoff (30s → 1h ±20%), and only pulls on parked vaults.
+- **Approval Queue (`nyx approve` / `deny`)**: Parks user-presence requests for up to 60s with daemon-generated
+  summaries (never verbatim requester text). `ApprovalDecide` fails closed and refuses tainted callers, self-approval,
+  and any descendant of the requester's `ProcId` tree (`is_descendant_checked`).
+- **Passkey Foundation (`nyx-cli/src/passkey.rs`)**: ES256 (`-7`, `aws-lc-rs`) and EdDSA (`-8`, `ed25519-dalek`)
+  keys stored as PKCS#8 DER inside `FieldType::Secret` `"private_key"`, decrypted and signed strictly inside the
+  daemon (never crossing IPC). Enforces origin/RP-ID suffix + PSL rules. `authenticatorData` sets `UP=1`
+  (post-approval), `BE=1`, `BS=1`, `AT=1` on create, and `UV=0` in Step 3 (relying parties requiring `UV=1` await
+  Step 4 biometrics).
+- **Reserved Hardware Unlock Slots**: `SealedDeviceFile` includes `#[serde(default)] extra_slots: Vec<UnlockSlot>`
+  (`Fido2HmacSecret` and `Tpm2`), ignored during Step 3 unlock and ready for Step 4 platform unlockers.
+
+## 11. Release Checklist
+
+1. Refresh `crates/nyx-core/data/public_suffix_list.dat` and bump `PSL_VERSION`.
+2. Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
+3. Verify no `unsafe` was added outside the three audited low-level files (`rg "unsafe \{" crates/` must match only
+   `nyx-crypto/src/mem.rs`, `nyx-store/src/lock.rs`, and `nyx-broker/src/proc_guard.rs`).
+4. Generate shell completions (`nyx completions bash|zsh|fish`) into `dist/completions/`.

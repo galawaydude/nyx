@@ -62,11 +62,10 @@ impl RoutePolicy {
 
     pub fn check_request_head(&self, method: &str, path: &str, query: Option<&str>) -> Result<()> {
         validate_canonical_path(path)?;
-        if let Some(q) = query {
-            if q.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        if let Some(q) = query
+            && q.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 return Err(BrokerError::PolicyDenied("control char in query".into()));
             }
-        }
         // H7: Inspect URL `?query=` on GET/GraphQL endpoints and reject APQ/persisted-query bypasses!
         if self.has_graphql_policy() && method.eq_ignore_ascii_case("GET") {
             let mut query_docs: Vec<String> = Vec::new();
@@ -90,8 +89,8 @@ impl RoutePolicy {
                 ));
             }
             self.validate_graphql_document(&query_docs[0], op_name.as_deref())?;
-        } else if self.has_graphql_policy() {
-            if let Some(q) = query {
+        } else if self.has_graphql_policy()
+            && let Some(q) = query {
                 for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
                     if k == "query" {
                         self.validate_graphql_document(&v, None)?;
@@ -102,7 +101,6 @@ impl RoutePolicy {
                     }
                 }
             }
-        }
         if !self.jsonrpc_methods.is_empty() && method.eq_ignore_ascii_case("GET") {
             return Err(BrokerError::PolicyDenied(
                 "JSON-RPC over GET denied when jsonrpc_methods policy is active".into(),
@@ -254,13 +252,12 @@ impl RoutePolicy {
                     )));
                 }
             }
-            if let Some(req_name) = requested_op_name {
-                if !self.graphql_operations.iter().any(|a| a == req_name) {
+            if let Some(req_name) = requested_op_name
+                && !self.graphql_operations.iter().any(|a| a == req_name) {
                     return Err(BrokerError::PolicyDenied(format!(
                         "GraphQL operationName '{req_name}' denied by policy"
                     )));
                 }
-            }
         }
 
         Ok(())

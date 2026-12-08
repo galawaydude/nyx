@@ -2,9 +2,9 @@
 
 A decentralized password manager and zero-trust secret broker, written in Rust.
 
-No accounts, no central servers. Vaults use post-quantum hybrid encryption (`ML-KEM-768 + X25519`), signed causal DAGs, crash-safe append-only storage, and a local broker for running commands and AI agents without exposing raw secrets.
+No accounts, no central servers. Vaults use post-quantum hybrid encryption (`ML-KEM-768 + X25519`), signed causal DAGs, crash-safe append-only storage, mutual-auth TLS 1.3 (`X25519MLKEM768` + RFC 7250 raw public keys) sync/pairing, and a local broker for running commands and AI agents without exposing raw secrets.
 
-> Status: early alpha (core crypto, vault engine, storage, sync protocol/simulator, broker, Send, CLI & MCP implemented; live multi-device networking `nyx-net` next).
+> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; Desktop UI & browser extension next).
 
 ## Quick Start
 
@@ -25,24 +25,127 @@ nyx list
 nyx show GitHub
 nyx health
 
-# Run commands with secret redaction or behind the zero-trust HTTP/TLS broker
+# Run commands with secret redaction, ephemeral SSH agent, or zero-trust HTTP/TLS broker
 nyx run --env GH_TOKEN=nyx://personal/GitHub/password -- ./deploy.sh
+nyx run --ssh-key nyx://personal/deploy-ssh/private-key -- git push
 nyx run --broker --tls \
   --route 'openai=https://api.openai.com/v1,bearer=nyx://personal/OpenAI/credential,env=OPENAI_API_KEY,base-env=OPENAI_BASE_URL,method=POST,prefix=/chat' \
   -- python3 app.py
-
-# One-time shares & reverse secret requests
-nyx send create "staging-secret" --opens 1 --ttl 3600
-nyx request create --title "Send me the partner API key"
 
 # Metadata-only MCP server for AI agents
 nyx mcp
 ```
 
+## Import
+
+Parsing happens strictly in the short-lived CLI process (never in the key-holding daemon) and writes idempotently in bounded chunks:
+
+```sh
+nyx import bitwarden export.json --dry-run
+nyx import bitwarden export.json --vault personal --tag imported
+nyx import 1password-csv 1p.csv --vault personal
+nyx import keepassxc-csv keepass.csv --vault personal
+nyx import env .env.prod --vault personal
+# Resume cleanly after interruption without duplicating items:
+nyx import bitwarden export.json --resume <32-hex-import-id>
+```
+
+## Self-Hosted Remote (`nyx-remote-server`)
+
+Run a zero-knowledge blind HTTP/TLS remote with SHA-256-hashed bearer tokens and SPKI certificate pinning:
+
+```sh
+printf '%s' "my-strong-token" | sha256sum | awk '{print $1}' > tokens.sha256
+nyx-remote-server --listen 0.0.0.0:8443 --data-dir /var/lib/nyx-remote \
+  --token-file tokens.sha256 --self-signed --max-bytes 1073741824
+# Prints: spki-sha256: <64-hex>
+
+NYX_REMOTE_TOKEN=my-strong-token nyx remote add home https://192.168.1.10:8443 \
+  --allow-private --pin-sha256 <64-hex>
+nyx sync remote home
+```
+
+## Auto-Sync
+
+```sh
+nyx sync auto on --interval 300 --remote home
+nyx sync auto status
+nyx sync auto off
+```
+
+## Clipboard
+
+Writes strictly via stdin (never argv), arms a daemon timer that clears only if the clipboard BLAKE3 hash still matches, and clears immediately on `nyx lock` or `nyx stop`:
+
+```sh
+nyx copy GitHub --field password --clear-after 20
+```
+
+> Note: clipboard managers may retain history; concealed pasteboard / KDE password hints require native OS APIs (deferred to Step 4).
+
+## Breach Check (Opt-In)
+
+Explicit per-run $k$-anonymity check against Have I Been Pwned (sends only deduped, shuffled 5-char SHA-1 prefixes with `Add-Padding: true`; results are never written to disk):
+
+```sh
+nyx health --hibp
+```
+
+## Live Send & Reverse Requests
+
+Serve one-time shares live over the daemon's TLS listener (`nyx/send/1`) or via local tickets. Receivers need no Nyx vault and are prompted for passphrases interactively:
+
+```sh
+# Live networked send (requires `nyx daemon --listen ...`)
+nyx send create "staging-secret" --opens 1 --ttl 3600 --serve
+# Optional passphrase prompt (never passed in argv)
+nyx send create "staging-secret" --opens 1 --passphrase --serve
+# Pick up on another machine (prompts if passphrase-protected)
+nyx receive nyx-send-1:...
+
+# Reverse PQ secret request
+nyx request create --title "Send me the partner API key"
+```
+
+## Approvals & Passkeys
+
+Passkey operations (`create`/`get`) and policy-gated broker/MCP resolves require explicit user approval from an independent (non-tainted, non-descendant) process:
+
+```sh
+nyx approvals
+nyx approve [ID]
+nyx deny <ID>
+nyx passkey list
+nyx passkey rm <query>
+```
+
+## Shell Completions
+
+```sh
+nyx completions bash > ~/.local/share/bash-completion/completions/nyx
+nyx completions zsh  > ~/.zsh/completions/_nyx
+nyx completions fish > ~/.config/fish/completions/nyx.fish
+```
+
+## Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | General error |
+| `2` | CLI usage error (`clap`) |
+| `3` | Completed with warnings (`missing_peer_refs`, quarantined objects, rejected import rows, pwned passwords found) |
+| `4` | Vault parked (equivocation / clean-tip rotation / awaiting epoch key) |
+| `5` | Daemon locked |
+| `6` | Approval denied or timed out |
+| `7` | Not found (item, share, ticket) |
+| `8` | Network unreachable or remote error |
+
 ## Testing & Architecture
 
 ```sh
 cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the cryptographic and systems design.

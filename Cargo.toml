@@ -8,6 +8,7 @@ members = [
     "crates/nyx-net",
     "crates/nyx-broker",
     "crates/nyx-send",
+    "crates/nyx-remote-server",
     "crates/nyx-cli",
 ]
 
@@ -27,12 +28,14 @@ let_underscore_must_use = "deny"
 [workspace.dependencies]
 anyhow = "1.0"
 argon2 = "0.5"
+aws-lc-rs = "1.19"
 bip39 = { version = "2.1", features = ["rand"] }
 blake3 = "1.5"
 bytes = "1.9"
 chacha20poly1305 = "0.10"
 ciborium = "0.2"
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
 crc32fast = "1.4"
 curve25519-dalek = { version = "4.1", features = ["zeroize", "rand_core"] }
 data-encoding = "2.6"

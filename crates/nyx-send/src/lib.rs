@@ -102,7 +102,7 @@ impl SendTicket {
     pub fn encode(&self) -> Result<String> {
         let mut raw = Zeroizing::new(Vec::new());
         ciborium::into_writer(self, &mut *raw).map_err(|e| SendError::Codec(e.to_string()))?;
-        Ok(format!("nyx-send-1:{}", BASE64URL_NOPAD.encode(&*raw)))
+        Ok(format!("nyx-send-1:{}", BASE64URL_NOPAD.encode(&raw)))
     }
 
     pub fn decode(raw: &str) -> Result<Self> {
@@ -309,18 +309,18 @@ impl SendStore {
         }
         let path = self.share_path(share_id)?;
         if share.revoked {
-            let _ = std::fs::remove_file(&path);
-            let _ = fsync_dir(&self.dir);
+            drop(std::fs::remove_file(&path));
+            drop(fsync_dir(&self.dir));
             return Err(SendError::Revoked);
         }
         if now_unix > share.expires_unix {
-            let _ = std::fs::remove_file(&path);
-            let _ = fsync_dir(&self.dir);
+            drop(std::fs::remove_file(&path));
+            drop(fsync_dir(&self.dir));
             return Err(SendError::Expired);
         }
         if share.opens_used >= share.max_opens {
-            let _ = std::fs::remove_file(&path);
-            let _ = fsync_dir(&self.dir);
+            drop(std::fs::remove_file(&path));
+            drop(fsync_dir(&self.dir));
             return Err(SendError::Exhausted);
         }
         share.opens_used += 1;
@@ -352,13 +352,11 @@ impl SendStore {
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("share") {
-                if let Ok(raw) = std::fs::read(&p) {
-                    if let Ok(s) = ciborium::from_reader::<PersistedShare, _>(raw.as_slice()) {
+            if p.extension().and_then(|s| s.to_str()) == Some("share")
+                && let Ok(raw) = std::fs::read(&p)
+                    && let Ok(s) = ciborium::from_reader::<PersistedShare, _>(raw.as_slice()) {
                         out.push(s);
                     }
-                }
-            }
         }
         out.sort_by_key(|s| s.created_unix);
         Ok(out)
@@ -539,7 +537,7 @@ pub struct ReverseRequestIndex {
 
 impl Drop for ReverseRequestIndex {
     fn drop(&mut self) {
-        for (_, (_, _, seed)) in self.requests.iter_mut() {
+        for (_, _, seed) in self.requests.values_mut() {
             seed.zeroize();
         }
     }

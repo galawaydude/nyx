@@ -2,6 +2,8 @@
 
 //! JSON-line Unix socket IPC protocol between `nyx` CLI/MCP clients and `nyx daemon`.
 
+use crate::clipboard::ClipEnv;
+use crate::import::ImportItem;
 use nyx_core::health::HealthReport;
 use nyx_store::activity::ActivityRow;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -222,6 +224,8 @@ pub enum DaemonRequest {
         allow_insecure_loopback: bool,
         #[serde(default)]
         allow_private: bool,
+        #[serde(default)]
+        tls_pin_sha256: Option<String>,
     },
     SyncPeer {
         vault: Option<String>,
@@ -235,6 +239,70 @@ pub enum DaemonRequest {
     SyncRemoteDir {
         vault: Option<String>,
         remote_dir: String,
+    },
+    MatchLogins {
+        origin: String,
+    },
+    ImportChunk {
+        vault: Option<String>,
+        import_id: [u8; 16],
+        start_index: u32,
+        items: Vec<ImportItem>,
+    },
+    SyncAutoConfig {
+        enabled: Option<bool>,
+        interval_secs: Option<u32>,
+        peers: Option<bool>,
+        remotes: Option<Vec<String>>,
+    },
+    SyncStatus,
+    ClipboardArmClear {
+        hash: [u8; 32],
+        after_secs: u64,
+        env: ClipEnv,
+        #[serde(default)]
+        item_label: Option<String>,
+        #[serde(default)]
+        field: Option<String>,
+    },
+    HealthHibp {
+        vault: Option<String>,
+        #[serde(default)]
+        base_url_override: Option<String>,
+    },
+    SendServeInfo,
+    ApprovalList,
+    ApprovalDecide {
+        id: String,
+        allow: bool,
+    },
+    ApprovalPolicy {
+        approve_mcp: Option<bool>,
+        approve_tainted: Option<bool>,
+    },
+    PasskeyCreate {
+        vault: Option<String>,
+        origin: String,
+        rp_id: String,
+        rp_name: String,
+        user_handle: String,
+        user_name: String,
+        client_data_hash: [u8; 32],
+        algs: Vec<i32>,
+        exclude_ids: Vec<String>,
+    },
+    PasskeyGet {
+        origin: String,
+        rp_id: String,
+        client_data_hash: [u8; 32],
+        allow_ids: Vec<String>,
+    },
+    PasskeyList {
+        vault: Option<String>,
+    },
+    PasskeyRemove {
+        vault: Option<String>,
+        query: String,
     },
 }
 
@@ -439,6 +507,7 @@ impl fmt::Debug for DaemonRequest {
                 token: _,
                 allow_insecure_loopback,
                 allow_private,
+                tls_pin_sha256,
             } => f
                 .debug_struct("RemoteAdd")
                 .field("name", name)
@@ -446,6 +515,7 @@ impl fmt::Debug for DaemonRequest {
                 .field("token", &REDACTED)
                 .field("allow_insecure_loopback", allow_insecure_loopback)
                 .field("allow_private", allow_private)
+                .field("tls_pin_sha256", tls_pin_sha256)
                 .finish(),
             Self::SyncPeer {
                 vault,
@@ -466,6 +536,112 @@ impl fmt::Debug for DaemonRequest {
                 .debug_struct("SyncRemoteDir")
                 .field("vault", vault)
                 .field("remote_dir", remote_dir)
+                .finish(),
+            Self::MatchLogins { origin } => f
+                .debug_struct("MatchLogins")
+                .field("origin", origin)
+                .finish(),
+            Self::ImportChunk {
+                vault,
+                import_id,
+                start_index,
+                items,
+            } => f
+                .debug_struct("ImportChunk")
+                .field("vault", vault)
+                .field("import_id", &hex::encode(import_id))
+                .field("start_index", start_index)
+                .field("items", items)
+                .finish(),
+            Self::SyncAutoConfig {
+                enabled,
+                interval_secs,
+                peers,
+                remotes,
+            } => f
+                .debug_struct("SyncAutoConfig")
+                .field("enabled", enabled)
+                .field("interval_secs", interval_secs)
+                .field("peers", peers)
+                .field("remotes", remotes)
+                .finish(),
+            Self::SyncStatus => f.write_str("SyncStatus"),
+            Self::ClipboardArmClear {
+                hash: _,
+                after_secs,
+                env: _,
+                item_label,
+                field,
+            } => f
+                .debug_struct("ClipboardArmClear")
+                .field("hash", &REDACTED)
+                .field("after_secs", after_secs)
+                .field("item_label", item_label)
+                .field("field", field)
+                .finish(),
+            Self::HealthHibp {
+                vault,
+                base_url_override,
+            } => f
+                .debug_struct("HealthHibp")
+                .field("vault", vault)
+                .field("base_url_override", base_url_override)
+                .finish(),
+            Self::SendServeInfo => f.write_str("SendServeInfo"),
+            Self::ApprovalList => f.write_str("ApprovalList"),
+            Self::ApprovalDecide { id, allow } => f
+                .debug_struct("ApprovalDecide")
+                .field("id", id)
+                .field("allow", allow)
+                .finish(),
+            Self::ApprovalPolicy {
+                approve_mcp,
+                approve_tainted,
+            } => f
+                .debug_struct("ApprovalPolicy")
+                .field("approve_mcp", approve_mcp)
+                .field("approve_tainted", approve_tainted)
+                .finish(),
+            Self::PasskeyCreate {
+                vault,
+                origin,
+                rp_id,
+                rp_name,
+                user_handle,
+                user_name,
+                client_data_hash: _,
+                algs,
+                exclude_ids,
+            } => f
+                .debug_struct("PasskeyCreate")
+                .field("vault", vault)
+                .field("origin", origin)
+                .field("rp_id", rp_id)
+                .field("rp_name", rp_name)
+                .field("user_handle", user_handle)
+                .field("user_name", user_name)
+                .field("algs", algs)
+                .field("exclude_ids", exclude_ids)
+                .finish(),
+            Self::PasskeyGet {
+                origin,
+                rp_id,
+                client_data_hash: _,
+                allow_ids,
+            } => f
+                .debug_struct("PasskeyGet")
+                .field("origin", origin)
+                .field("rp_id", rp_id)
+                .field("allow_ids", allow_ids)
+                .finish(),
+            Self::PasskeyList { vault } => f
+                .debug_struct("PasskeyList")
+                .field("vault", vault)
+                .finish(),
+            Self::PasskeyRemove { vault, query } => f
+                .debug_struct("PasskeyRemove")
+                .field("vault", vault)
+                .field("query", query)
                 .finish(),
         }
     }
@@ -540,6 +716,21 @@ pub struct MissingPeerRefGroup {
     pub device_name: String,
     pub peer_id: String,
     pub frame_hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoSyncTargetStatus {
+    pub target: String,
+    pub last_ok_unix: Option<u64>,
+    pub last_err: Option<String>,
+    pub next_attempt_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalSummary {
+    pub id: String,
+    pub summary: String,
+    pub age_secs: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -639,6 +830,35 @@ pub enum DaemonResponse {
         missing_peer_refs: Vec<MissingPeerRefGroup>,
         #[serde(default)]
         parking_reason: Option<String>,
+    },
+    Logins {
+        items: Vec<ItemSummary>,
+    },
+    ImportProgress {
+        created: usize,
+        skipped: usize,
+    },
+    AutoSyncStatus {
+        enabled: bool,
+        interval_secs: u32,
+        per_target: Vec<AutoSyncTargetStatus>,
+    },
+    SendServeInfo {
+        endpoint: String,
+    },
+    Approvals {
+        pending: Vec<PendingApprovalSummary>,
+    },
+    PasskeyCreated {
+        credential_id: String,
+        attestation_object: Vec<u8>,
+        public_key_cose: Vec<u8>,
+    },
+    PasskeyAssertion {
+        credential_id: String,
+        authenticator_data: Vec<u8>,
+        signature: Vec<u8>,
+        user_handle: String,
     },
 }
 
@@ -792,6 +1012,52 @@ impl fmt::Debug for DaemonResponse {
                 .field("quarantined_objects", quarantined_objects)
                 .field("missing_peer_refs", missing_peer_refs)
                 .field("parking_reason", parking_reason)
+                .finish(),
+            Self::Logins { items } => f.debug_struct("Logins").field("items", items).finish(),
+            Self::ImportProgress { created, skipped } => f
+                .debug_struct("ImportProgress")
+                .field("created", created)
+                .field("skipped", skipped)
+                .finish(),
+            Self::AutoSyncStatus {
+                enabled,
+                interval_secs,
+                per_target,
+            } => f
+                .debug_struct("AutoSyncStatus")
+                .field("enabled", enabled)
+                .field("interval_secs", interval_secs)
+                .field("per_target", per_target)
+                .finish(),
+            Self::SendServeInfo { endpoint } => f
+                .debug_struct("SendServeInfo")
+                .field("endpoint", endpoint)
+                .finish(),
+            Self::Approvals { pending } => f
+                .debug_struct("Approvals")
+                .field("pending", pending)
+                .finish(),
+            Self::PasskeyCreated {
+                credential_id,
+                attestation_object,
+                public_key_cose,
+            } => f
+                .debug_struct("PasskeyCreated")
+                .field("credential_id", credential_id)
+                .field("attestation_object_len", &attestation_object.len())
+                .field("public_key_cose_len", &public_key_cose.len())
+                .finish(),
+            Self::PasskeyAssertion {
+                credential_id,
+                authenticator_data,
+                signature,
+                user_handle,
+            } => f
+                .debug_struct("PasskeyAssertion")
+                .field("credential_id", credential_id)
+                .field("authenticator_data_len", &authenticator_data.len())
+                .field("signature_len", &signature.len())
+                .field("user_handle", user_handle)
                 .finish(),
         }
     }

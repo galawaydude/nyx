@@ -334,6 +334,7 @@ pub struct CheckpointBody {
     pub covered_heads: Vec<FrameHash>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub enum FrameBody {

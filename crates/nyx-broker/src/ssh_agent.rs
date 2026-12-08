@@ -289,18 +289,18 @@ pub struct RunningSshAgent {
 impl RunningSshAgent {
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        drop(std::fs::remove_file(&self.socket_path));
     }
 }
 
 impl Drop for RunningSshAgent {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        drop(std::fs::remove_file(&self.socket_path));
     }
 }
 
@@ -322,7 +322,7 @@ pub async fn start_ssh_agent(
         }
     }
     if path.exists() {
-        let _ = std::fs::remove_file(&path);
+        drop(std::fs::remove_file(&path));
     }
     let listener = UnixListener::bind(&path)?;
     #[cfg(unix)]
@@ -349,24 +349,25 @@ pub async fn start_ssh_agent(
                                 m.uid()
                             })
                             .ok();
-                        if let Some(uid) = my_uid {
-                            if cred.uid() != uid {
+                        if let Some(uid) = my_uid
+                            && cred.uid() != uid {
                                 continue;
                             }
-                        }
                     }
                     let Some(peer_pid) = cred.pid().map(|p| p as u32) else {
                         continue;
                     };
-                    if let Some(root) = allowed_root {
-                        if is_descendant_checked(peer_pid, root) != Some(true) {
+                    if let Some(root) = allowed_root
+                        && is_descendant_checked(peer_pid, root) != Some(true) {
                             continue;
                         }
-                    }
                     let keys = keys.clone();
                     let audit = audit.clone();
                     tokio::spawn(async move {
-                        let _ = serve_ssh_client(&mut stream, &keys, Some(peer_pid), audit.as_ref()).await;
+                        drop(
+                            serve_ssh_client(&mut stream, &keys, Some(peer_pid), audit.as_ref())
+                                .await,
+                        );
                     });
                 }
             }

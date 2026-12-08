@@ -4,9 +4,10 @@
 //! and indistinguishable rejection for unknown vaults and non-members.
 
 use crate::limits::{AuthSessionLimiter, BoundedStream, NetLimits, PreAuthLimiter};
+use crate::send_transport::{SendPickupProvider, SendServerGuard, handle_send_stream};
 use crate::tls::{
-    ALPN_SYNC_V2, ClientCertPolicy, ServerCertPolicy, accept_tls_with_alpn, build_client_config,
-    build_server_config, connect_tls_with_alpn,
+    ALPN_SEND_V1, ALPN_SYNC_V2, ClientCertPolicy, ServerCertPolicy, accept_tls_multi,
+    build_client_config, build_server_config, connect_tls_with_alpn,
 };
 use crate::{NetError, Result};
 use nyx_core::frame::{FrameHash, VaultId};
@@ -267,6 +268,27 @@ pub async fn start_sync_listener<P: SyncVaultProvider>(
     serve_sync_listener(listener, identity, allow_set, provider, limits)
 }
 
+/// Bind and start a multiplexed `nyx/sync/2` + optional `nyx/send/1` listener on `bind_addr`.
+pub async fn start_sync_and_send_listener<P: SyncVaultProvider, S: SendPickupProvider>(
+    bind_addr: SocketAddr,
+    identity: Arc<DeviceIdentity>,
+    allow_set: SyncAllowSet,
+    provider: Arc<P>,
+    send_provider: Option<Arc<S>>,
+    limits: NetLimits,
+) -> Result<SyncServerHandle> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    serve_sync_and_send_listener(listener, identity, allow_set, provider, send_provider, limits)
+}
+
+struct NoopSendProvider;
+
+impl SendPickupProvider for NoopSendProvider {
+    fn pickup_share(&self, _share_id: &str, _access_secret: &[u8; 32]) -> Option<nyx_send::SealedBundle> {
+        None
+    }
+}
+
 /// Serve `nyx/sync/2` connections on an already-bound `TcpListener`.
 pub fn serve_sync_listener<P: SyncVaultProvider>(
     listener: TcpListener,
@@ -275,12 +297,41 @@ pub fn serve_sync_listener<P: SyncVaultProvider>(
     provider: Arc<P>,
     limits: NetLimits,
 ) -> Result<SyncServerHandle> {
-    let local_addr = listener.local_addr()?;
-    let server_cfg = build_server_config(
+    serve_sync_and_send_listener::<P, NoopSendProvider>(
+        listener,
         identity,
+        allow_set,
+        provider,
+        None,
+        limits,
+    )
+}
+
+/// Serve `nyx/sync/2` (and optionally `nyx/send/1`) connections on an already-bound `TcpListener`.
+pub fn serve_sync_and_send_listener<P: SyncVaultProvider, S: SendPickupProvider>(
+    listener: TcpListener,
+    identity: Arc<DeviceIdentity>,
+    allow_set: SyncAllowSet,
+    provider: Arc<P>,
+    send_provider: Option<Arc<S>>,
+    limits: NetLimits,
+) -> Result<SyncServerHandle> {
+    let local_addr = listener.local_addr()?;
+    let sync_server_cfg = build_server_config(
+        identity.clone(),
         ClientCertPolicy::SyncAllowSet(allow_set.as_arc()),
         ALPN_SYNC_V2,
     )?;
+    let send_server_cfg = if send_provider.is_some() {
+        Some(build_server_config(
+            identity,
+            ClientCertPolicy::SendAny,
+            ALPN_SEND_V1,
+        )?)
+    } else {
+        None
+    };
+    let send_guard = Arc::new(SendServerGuard::new());
     let pre_limiter = PreAuthLimiter::new(limits.clone());
     let auth_limiter = AuthSessionLimiter::new(&limits);
     let shutdown = Arc::new(Notify::new());
@@ -303,13 +354,30 @@ pub fn serve_sync_listener<P: SyncVaultProvider>(
                         continue;
                     };
 
-                    let cfg = server_cfg.clone();
+                    let sync_cfg = sync_server_cfg.clone();
+                    let send_cfg = send_server_cfg.clone();
                     let prov = provider.clone();
+                    let s_prov = send_provider.clone();
+                    let s_guard = send_guard.clone();
                     let al = auth_limiter.clone();
                     let lim = limits.clone();
 
                     tokio::spawn(async move {
-                        drop(handle_sync_conn(tcp, cfg, prov, al, lim, hs_guard).await);
+                        drop(
+                            handle_sync_or_send_conn(
+                                tcp,
+                                peer_addr.ip(),
+                                sync_cfg,
+                                send_cfg,
+                                prov,
+                                s_prov,
+                                s_guard,
+                                al,
+                                lim,
+                                hs_guard,
+                            )
+                            .await,
+                        );
                     });
                 }
             }
@@ -324,26 +392,52 @@ pub fn serve_sync_listener<P: SyncVaultProvider>(
     })
 }
 
-async fn handle_sync_conn<P: SyncVaultProvider>(
+#[allow(clippy::too_many_arguments)]
+async fn handle_sync_or_send_conn<P: SyncVaultProvider, S: SendPickupProvider>(
     tcp: TcpStream,
-    server_cfg: Arc<rustls::ServerConfig>,
+    peer_ip: std::net::IpAddr,
+    sync_server_cfg: Arc<rustls::ServerConfig>,
+    send_server_cfg: Option<Arc<rustls::ServerConfig>>,
     provider: Arc<P>,
+    send_provider: Option<Arc<S>>,
+    send_guard: Arc<SendServerGuard>,
     auth_limiter: AuthSessionLimiter,
     limits: NetLimits,
     hs_guard: crate::limits::HandshakeGuard,
 ) -> Result<()> {
+    let mut configs: Vec<(&[u8], Arc<rustls::ServerConfig>)> =
+        vec![(ALPN_SYNC_V2, sync_server_cfg)];
+    if let Some(scfg) = send_server_cfg {
+        configs.push((ALPN_SEND_V1, scfg));
+    }
     let hs = tokio::time::timeout(
         limits.handshake_timeout,
-        accept_tls_with_alpn(tcp, server_cfg, ALPN_SYNC_V2),
+        accept_tls_multi(tcp, &configs),
     )
     .await;
     drop(hs_guard);
 
-    let (mut tls, peer_net_id) = match hs {
-        Ok(Ok(pair)) => pair,
+    let (mut tls, peer_net_id, chosen_alpn) = match hs {
+        Ok(Ok(tuple)) => tuple,
         Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(NetError::Timeout("sync TLS handshake timed out".into())),
+        Err(_) => return Err(NetError::Timeout("TLS handshake timed out".into())),
     };
+
+    if chosen_alpn.as_slice() == ALPN_SEND_V1 {
+        let Some(sp) = send_provider else {
+            drop(tls.shutdown().await);
+            return Err(NetError::Rejected("send not enabled".into()));
+        };
+        let mut bounded =
+            BoundedStream::new(tls, limits.idle_read_timeout, limits.session_wall_timeout);
+        let wall_deadline = bounded.wall_deadline();
+        return tokio::time::timeout_at(
+            wall_deadline,
+            handle_send_stream(&mut bounded, peer_ip, sp.as_ref(), send_guard.as_ref()),
+        )
+        .await
+        .map_err(|_| NetError::Timeout("send session exceeded wall-clock timeout".into()))?;
+    }
 
     let Some(_auth_guard) = auth_limiter.try_acquire(peer_net_id) else {
         drop(tls.shutdown().await);

@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 pub enum FindingKind {
     WeakPassword,
     ReusedPassword,
+    PwnedPassword,
     MissingTwoFactor,
     Expired,
     ExpiringSoon,
@@ -36,6 +37,8 @@ pub struct HealthFinding {
     pub kind: FindingKind,
     pub severity: Severity,
     pub detail: String,
+    #[serde(default)]
+    pub pwned_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -69,9 +72,9 @@ pub fn audit_items(items: &[&ItemView], today_ymd: &str) -> HealthReport {
             _ => None,
         };
 
-        if let Some(fname) = pw_field {
-            if let Some(pw) = item.fields.get(fname).and_then(|f| f.as_str()) {
-                if !pw.is_empty() {
+        if let Some(fname) = pw_field
+            && let Some(pw) = item.fields.get(fname).and_then(|f| f.as_str())
+                && !pw.is_empty() {
                     let mut ctx: Vec<&str> = Vec::new();
                     if !item.title.is_empty() {
                         ctx.push(&item.title);
@@ -94,6 +97,7 @@ pub fn audit_items(items: &[&ItemView], today_ymd: &str) -> HealthReport {
                             kind: FindingKind::WeakPassword,
                             severity: sev,
                             detail: format!("zxcvbn strength score {score}/4"),
+                            pwned_count: None,
                         });
                     }
 
@@ -106,8 +110,6 @@ pub fn audit_items(items: &[&ItemView], today_ymd: &str) -> HealthReport {
                             .push((item.id, label.clone()));
                     }
                 }
-            }
-        }
 
         // 2. Missing 2FA check for logins that have a password + URL but no OTP.
         if item.kind == ItemKind::Login
@@ -122,12 +124,13 @@ pub fn audit_items(items: &[&ItemView], today_ymd: &str) -> HealthReport {
                 kind: FindingKind::MissingTwoFactor,
                 severity: Severity::Info,
                 detail: "no TOTP configured for login".into(),
+                pwned_count: None,
             });
         }
 
         // 3. Expiration & rotation lifecycle checks.
-        if let Some(ref exp) = item.expires_day {
-            if let (Some(t), Some(e)) = (parse_ymd_days(today_ymd), parse_ymd_days(exp)) {
+        if let Some(ref exp) = item.expires_day
+            && let (Some(t), Some(e)) = (parse_ymd_days(today_ymd), parse_ymd_days(exp)) {
                 if e < t {
                     findings.push(HealthFinding {
                         item_id: item.id,
@@ -135,6 +138,7 @@ pub fn audit_items(items: &[&ItemView], today_ymd: &str) -> HealthReport {
                         kind: FindingKind::Expired,
                         severity: Severity::Critical,
                         detail: format!("expired on {exp}"),
+                        pwned_count: None,
                     });
                 } else if e - t <= 14 {
                     findings.push(HealthFinding {
@@ -143,23 +147,22 @@ pub fn audit_items(items: &[&ItemView], today_ymd: &str) -> HealthReport {
                         kind: FindingKind::ExpiringSoon,
                         severity: Severity::Warn,
                         detail: format!("expires in {} days ({exp})", e - t),
+                        pwned_count: None,
                     });
                 }
             }
-        }
-        if let (Some(rot_days), Some(changed)) = (item.rotation_days, item.password_changed_day.as_deref()) {
-            if let (Some(t), Some(c)) = (parse_ymd_days(today_ymd), parse_ymd_days(changed)) {
-                if t.saturating_sub(c) >= i64::from(rot_days) {
+        if let (Some(rot_days), Some(changed)) = (item.rotation_days, item.password_changed_day.as_deref())
+            && let (Some(t), Some(c)) = (parse_ymd_days(today_ymd), parse_ymd_days(changed))
+                && t.saturating_sub(c) >= i64::from(rot_days) {
                     findings.push(HealthFinding {
                         item_id: item.id,
                         item_label: label.clone(),
                         kind: FindingKind::RotationDue,
                         severity: Severity::Warn,
                         detail: format!("last rotated {changed} (policy: every {rot_days}d)"),
+                        pwned_count: None,
                     });
                 }
-            }
-        }
     }
 
     // Emit reuse findings without leaking any digests.
@@ -172,6 +175,7 @@ pub fn audit_items(items: &[&ItemView], today_ymd: &str) -> HealthReport {
                     kind: FindingKind::ReusedPassword,
                     severity: Severity::Critical,
                     detail: format!("reused across {} items", cluster.len()),
+                    pwned_count: None,
                 });
             }
         }
@@ -281,7 +285,7 @@ mod tests {
         let (f0, vid, k0) =
             SignedFrame::create_vault(&alice, &recovery, "prod".into(), "laptop".into()).unwrap();
         let h0 = f0.hash();
-        let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&f0)).unwrap();
         let ep0_id = m0.current_epoch_id;
 
         // Add Bob as Editor with epoch 0 rewrap
@@ -378,7 +382,7 @@ mod tests {
         let (f0, vid, k0) =
             SignedFrame::create_vault(&alice, &recovery, "sec".into(), "alice".into()).unwrap();
         let h0 = f0.hash();
-        let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&f0)).unwrap();
         let ep0_id = m0.current_epoch_id;
 
         // H5: Forged Create frame placed FIRST in slice MUST be ignored when vault_id is pinned!
@@ -860,7 +864,7 @@ mod tests {
             SignedFrame::create_vault(&alice, &recovery, "fortress".into(), "alice".into())
                 .unwrap();
         let h0 = f0.hash();
-        let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&f0)).unwrap();
         let ep0_id = m0.current_epoch_id;
 
         let f_add_bob = SignedFrame::sign_device(
@@ -1225,7 +1229,7 @@ mod tests {
         let (f0, vid, k0) =
             SignedFrame::create_vault(&alice, &rec0, "citadel".into(), "alice".into()).unwrap();
         let h0 = f0.hash();
-        let m0 = MembershipState::resolve_for_vault(Some(vid), &[f0.clone()]).unwrap();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&f0)).unwrap();
         let ep0_id = m0.current_epoch_id;
 
         // Alice adds Bob as Owner

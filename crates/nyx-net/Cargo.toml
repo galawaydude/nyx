@@ -9,10 +9,12 @@ workspace = true
 
 [dependencies]
 blake3.workspace = true
+ciborium.workspace = true
 hex.workspace = true
 hmac.workspace = true
 nyx-core = { path = "../nyx-core" }
 nyx-crypto = { path = "../nyx-crypto" }
+nyx-send = { path = "../nyx-send" }
 nyx-store = { path = "../nyx-store" }
 nyx-sync = { path = "../nyx-sync" }
 rand_core.workspace = true

@@ -310,16 +310,14 @@ impl EvalState {
                                 added_by: p.author,
                             },
                         );
-                        if role.can_read_raw_secrets() {
-                            if let Some((ep_id, wrapped)) = rewrap {
-                                if self.epoch_bundles.contains_key(ep_id) {
+                        if role.can_read_raw_secrets()
+                            && let Some((ep_id, wrapped)) = rewrap
+                                && self.epoch_bundles.contains_key(ep_id) {
                                     self.extra_wraps
                                         .entry(*ep_id)
                                         .or_default()
                                         .push(wrapped.clone());
                                 }
-                            }
-                        }
                         applied = true;
                     }
                 }
@@ -329,9 +327,9 @@ impl EvalState {
                 role,
                 cutoff_data_head,
             } => {
-                if self.can_act_on_target(p.author, *target, Some(*role)) {
-                    if let Some(rec) = self.active_members.get_mut(target) {
-                        if rec.role != *role || !role.can_write_items() {
+                if self.can_act_on_target(p.author, *target, Some(*role))
+                    && let Some(rec) = self.active_members.get_mut(target)
+                        && (rec.role != *role || !role.can_write_items()) {
                             let was_writer = rec.role.can_write_items();
                             rec.role = *role;
                             if *role == MemberRole::Owner {
@@ -362,8 +360,6 @@ impl EvalState {
                             }
                             applied = true;
                         }
-                    }
-                }
             }
             MemberOp::Remove {
                 target,
@@ -492,7 +488,7 @@ struct BitSet {
 impl BitSet {
     fn new(len: usize) -> Self {
         Self {
-            words: vec![0u64; (len + 63) / 64],
+            words: vec![0u64; len.div_ceil(64)],
         }
     }
 
@@ -838,9 +834,9 @@ impl AuthState {
         match op {
             MemberOp::Create { .. } | MemberOp::Rewrap { .. } | MemberOp::ClearFraud { .. } => {}
             MemberOp::Add { member, role, .. } => {
-                if dag.consent_ok[idx] {
-                    if let Some(adder_rank) = self.authority_rank(p.author) {
-                        if member.sign_key != self.recovery_key
+                if dag.consent_ok[idx]
+                    && let Some(adder_rank) = self.authority_rank(p.author)
+                        && member.sign_key != self.recovery_key
                             && !self.retired_recovery_keys.contains(&member.sign_key)
                             && !self.removed_members.contains(&member.sign_key)
                             && !self.active_members.contains_key(&member.sign_key)
@@ -861,20 +857,16 @@ impl AuthState {
                                 },
                             );
                         }
-                    }
-                }
             }
             MemberOp::SetRole { target, role, .. } => {
-                if self.can_act_on_target(p.author, *target, Some(*role)) {
-                    if let Some(rec) = self.active_members.get_mut(target) {
-                        if rec.role != *role || !role.can_write_items() {
+                if self.can_act_on_target(p.author, *target, Some(*role))
+                    && let Some(rec) = self.active_members.get_mut(target)
+                        && (rec.role != *role || !role.can_write_items()) {
                             rec.role = *role;
                             if *role == MemberRole::Owner {
                                 self.ever_owner.insert(*target);
                             }
                         }
-                    }
-                }
             }
             MemberOp::Remove {
                 target, new_epoch, ..
@@ -953,11 +945,10 @@ impl ActiveCutoffs {
         {
             return true;
         }
-        if let Some(common_anc) = self.forked_recovery_common_anc.get(&author) {
-            if !common_anc.contains(idx) {
+        if let Some(common_anc) = self.forked_recovery_common_anc.get(&author)
+            && !common_anc.contains(idx) {
                 return true;
             }
-        }
         if self
             .removes
             .get(&author)
@@ -971,11 +962,10 @@ impl ActiveCutoffs {
         }) {
             return true;
         }
-        if let Some(&rot_i) = self.rec_rotations.get(&author) {
-            if idx != rot_i && !anc_bits[rot_i].contains(idx) {
+        if let Some(&rot_i) = self.rec_rotations.get(&author)
+            && idx != rot_i && !anc_bits[rot_i].contains(idx) {
                 return true;
             }
-        }
         false
     }
 }
@@ -1030,11 +1020,10 @@ fn compute_surviving_fast(
     state_slot[0] = Some(0);
 
     for i in 1..n {
-        if let Some(sc) = scope {
-            if !sc.contains(i) {
+        if let Some(sc) = scope
+            && !sc.contains(i) {
                 continue;
             }
-        }
         let p = dag.payloads[i];
         let cut = cutoffs.cuts_off_idx(i, p.author, p.seq, &dag.anc_bits);
         let seq_ok = !cut
@@ -1065,8 +1054,8 @@ fn compute_surviving_fast(
             }
         };
 
-        if anc_state.authorizes(i, dag) {
-            if let Some(rank) = anc_state.authority_rank(p.author) {
+        if anc_state.authorizes(i, dag)
+            && let Some(rank) = anc_state.authority_rank(p.author) {
                 let mut next_st = anc_state.clone();
                 next_st.apply(i, dag);
                 let slot = states.len();
@@ -1076,7 +1065,6 @@ fn compute_surviving_fast(
                 surviving.set(i);
                 continue;
             }
-        }
 
         if let Some(dp) = dag.dominant_parent[i] {
             state_slot[i] = state_slot[dp];
@@ -1191,11 +1179,10 @@ impl MembershipState {
             for _gen in 0..n.saturating_add(2) {
                 let gen_res = compute_surviving_fast(&genesis_auth, &dag, &rec_cutoffs, None);
                 let mut rec_rots_by_key: BTreeMap<KeyId, Vec<usize>> = BTreeMap::new();
-                for i in 1..n {
+                for (i, p) in dag.payloads.iter().enumerate().take(n).skip(1) {
                     if !gen_res.surviving.contains(i) {
                         continue;
                     }
-                    let p = dag.payloads[i];
                     if matches!(p.body, FrameBody::Member(MemberOp::RotateRecovery { .. }))
                         && !resolved_rec_keys.contains(&p.author)
                     {
@@ -1291,14 +1278,13 @@ impl MembershipState {
                 if !base_res.surviving.contains(i) {
                     continue;
                 }
-                if let FrameBody::Member(MemberOp::Add { member, .. }) = &dag.payloads[i].body {
-                    if let Some(ref rank) = base_res.ranks[i] {
+                if let FrameBody::Member(MemberOp::Add { member, .. }) = &dag.payloads[i].body
+                    && let Some(ref rank) = base_res.ranks[i] {
                         adds_by_target
                             .entry(member.sign_key)
                             .or_default()
                             .push((rank.clone(), dag.hashes[i], i));
                     }
-                }
             }
             let mut pruned_losing_add = false;
             for (_target, mut list) in adds_by_target {
@@ -1749,31 +1735,28 @@ impl MembershipState {
                 if !ct_eq(&w.recipient_fp, &my_fp) {
                     continue;
                 }
-                if let Ok(pt) = hybrid_open(kem_secret, &aad, w) {
-                    if let Ok(arr) = <[u8; 32]>::try_from(pt.as_slice()) {
+                if let Ok(pt) = hybrid_open(kem_secret, &aad, w)
+                    && let Ok(arr) = <[u8; 32]>::try_from(pt.as_slice()) {
                         let check = EpochBundle::compute_commit(ep_id.epoch, &arr);
                         if ct_eq(&check, &ep_id.commit) {
                             keys.insert(ep_id, Zeroizing::new(arr));
                             break;
                         }
                     }
-                }
             }
         }
 
         loop {
             let mut newly_found = Vec::new();
             for (&ep_id, cur_key) in &keys {
-                if let Some(bundle) = self.epoch_bundles.get(&ep_id) {
-                    if let Ok(Some((prev_id, prev_key))) = bundle.unwrap_backlink(cur_key) {
-                        if !keys.contains_key(&prev_id) {
+                if let Some(bundle) = self.epoch_bundles.get(&ep_id)
+                    && let Ok(Some((prev_id, prev_key))) = bundle.unwrap_backlink(cur_key)
+                        && !keys.contains_key(&prev_id) {
                             let check = EpochBundle::compute_commit(prev_id.epoch, &prev_key);
                             if ct_eq(&check, &prev_id.commit) {
                                 newly_found.push((prev_id, prev_key));
                             }
                         }
-                    }
-                }
             }
             if newly_found.is_empty() {
                 break;

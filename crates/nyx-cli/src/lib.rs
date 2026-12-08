@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod clipboard;
 pub mod daemon;
+pub mod hibp;
+pub mod import;
 pub mod mcp;
+pub mod passkey;
 pub mod proto;
 
 pub use daemon::send_daemon_request;

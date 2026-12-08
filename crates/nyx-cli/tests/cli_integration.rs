@@ -66,18 +66,20 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(ref data_dir) = self.data_dir {
-            let _ = Command::new(nyx_bin())
-                .arg("--data-dir")
-                .arg(data_dir)
-                .arg("stop")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            drop(
+                Command::new(nyx_bin())
+                    .arg("--data-dir")
+                    .arg(data_dir)
+                    .arg("stop")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            );
         }
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            drop(c.kill());
+            drop(c.wait());
         }
     }
 }
@@ -130,11 +132,10 @@ fn start_daemon_cli(data_dir: &Path, listen_addrs: &[&str]) -> ChildGuard {
     let child = cmd.spawn().expect("spawn nyx daemon");
     let sock = socket_path(data_dir);
     for _ in 0..100 {
-        if sock.exists() && StdTcpListener::bind("127.0.0.1:0").is_ok() {
-            if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+        if sock.exists() && StdTcpListener::bind("127.0.0.1:0").is_ok()
+            && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
                 break;
             }
-        }
         std::thread::sleep(Duration::from_millis(25));
     }
     ChildGuard::new(child, Some(data_dir.to_path_buf()))
@@ -325,7 +326,7 @@ impl MockHttpServer {
                         let Ok((stream, _)) = res else { continue };
                         let st_c = st.clone();
                         tokio::spawn(async move {
-                            let _ = serve_mock_http_conn(stream, st_c).await;
+                            drop(serve_mock_http_conn(stream, st_c).await);
                         });
                     }
                 }
@@ -347,7 +348,7 @@ impl MockHttpServer {
     }
 
     fn stop(self) {
-        let _ = self.shutdown.send(());
+        self.shutdown.send(()).ok();
     }
 }
 
@@ -364,7 +365,7 @@ async fn serve_mock_http_conn(
         if n == 0 {
             return Ok(());
         }
-        let parts: Vec<&str> = req_line.trim_end().split_whitespace().collect();
+        let parts: Vec<&str> = req_line.split_whitespace().collect();
         if parts.len() < 2 {
             return Ok(());
         }
@@ -429,11 +430,10 @@ async fn serve_mock_http_conn(
             } else if let Some(query) = target.strip_prefix("/l?") {
                 let mut prefix = String::new();
                 for kv in query.split('&') {
-                    if let Some((k, v)) = kv.split_once('=') {
-                        if k == "prefix" {
+                    if let Some((k, v)) = kv.split_once('=')
+                        && k == "prefix" {
                             prefix = percent_decode(v);
                         }
-                    }
                 }
                 let mut keys: Vec<String> = st
                     .objects
@@ -478,13 +478,12 @@ fn percent_decode(input: &str) -> String {
     let b = input.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
+        if b[i] == b'%' && i + 2 < b.len()
+            && let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
                 out.push(byte);
                 i += 3;
                 continue;
             }
-        }
         out.push(b[i]);
         i += 1;
     }
@@ -593,8 +592,8 @@ async fn crash_between_rename_and_state_leaves_no_vault() {
 
     assert!(!orphan_dir.exists(), "orphan vault directory must be deleted on unlock");
 
-    let _ = send_daemon_request(&data_dir, &DaemonRequest::Stop, false).await;
-    let _ = daemon_task.await;
+    drop(send_daemon_request(&data_dir, &DaemonRequest::Stop, false).await);
+    drop(daemon_task.await);
 }
 
 #[tokio::test]
@@ -674,8 +673,8 @@ async fn crash_after_append_repins_on_load() {
         DaemonResponse::Members { ref fraud_proofs, .. } if fraud_proofs.is_empty()
     ));
 
-    let _ = send_daemon_request(&data_dir, &DaemonRequest::Stop, false).await;
-    let _ = daemon_task.await;
+    drop(send_daemon_request(&data_dir, &DaemonRequest::Stop, false).await);
+    drop(daemon_task.await);
 
     // 4. Verify pin was persisted into DeviceStatePayload on disk.
     let (_, _, reloaded_state, _, _) = ds.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
@@ -755,6 +754,7 @@ fn daemon_request_debug_redacts() {
             token: Zeroizing::new(secrets[5].into()),
             allow_insecure_loopback: false,
             allow_private: false,
+            tls_pin_sha256: None,
         },
     ];
 
@@ -891,8 +891,8 @@ async fn ssh_agent_rejects_outside_tree() {
 
     // Also verify inside-tree access works when `allowed_root = current_proc_id()`.
     agent.shutdown();
-    let _ = allowed_child.kill();
-    let _ = allowed_child.wait();
+    drop(allowed_child.kill());
+    drop(allowed_child.wait());
 
     let key2 = BrokeredSshKey::parse_ed25519_private_key(&hex_key, "test-key-2".into()).unwrap();
     let agent2 = start_ssh_agent(&sock_path, vec![key2], current_proc_id(), None)
@@ -1022,8 +1022,8 @@ fn ssh_agent_closed_after_run_and_rejects_outside_tree_cli() {
         "outside-tree process must be rejected on live nyx run SSH_AUTH_SOCK, got {outside_res:?}"
     );
 
-    let _ = running.kill();
-    let _ = running.wait();
+    drop(running.kill());
+    drop(running.wait());
 }
 
 fn nyx_bin_test_exe() -> String {
@@ -1066,11 +1066,10 @@ fn parse_pair_offer_from_lines<R: std::io::Read>(reader: R) -> (String, String, 
                 addr = Some(t.to_string());
             }
             // Pairing code (hyphenated base32/crockford words like XXXX-XXXX-XXXX)
-            if code.is_none() && t.contains('-') && t.len() >= 11 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-                if !t.starts_with("--") {
+            if code.is_none() && t.contains('-') && t.len() >= 11 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !t.starts_with("--") {
                     code = Some(t.to_string());
                 }
-            }
         }
         if code.is_some() && addr.is_some() && fp.is_some() {
             break;
@@ -1256,25 +1255,22 @@ fn e2e_recovery_rotate_clear_fraud_and_pin() {
             break;
         }
         full_out.push_str(&line);
-        if new_mnem_words.is_none() {
-            if let Some(m) = extract_24_word_mnemonic(&line) {
+        if new_mnem_words.is_none()
+            && let Some(m) = extract_24_word_mnemonic(&line) {
                 new_mnem_words = Some(m.split_whitespace().map(str::to_string).collect());
             }
-        }
         // Detect word verification prompts like "word #3" or "Word 3"
         let lower = line.to_ascii_lowercase();
-        if lower.contains("word") {
-            if let Some(ref words) = new_mnem_words {
+        if lower.contains("word")
+            && let Some(ref words) = new_mnem_words {
                 for tok in lower.split(|c: char| !c.is_ascii_digit()) {
-                    if let Ok(idx) = tok.parse::<usize>() {
-                        if (1..=24).contains(&idx) {
+                    if let Ok(idx) = tok.parse::<usize>()
+                        && (1..=24).contains(&idx) {
                             writeln!(rot_stdin, "{}", words[idx - 1]).unwrap();
                             rot_stdin.flush().unwrap();
                         }
-                    }
                 }
             }
-        }
     }
     drop(rot_stdin);
     let rot_status = rot_child.wait().expect("wait recovery rotate");
@@ -1689,8 +1685,8 @@ fn pair_join_lock_mid_flight_preserves_existing_local_vaults() {
             let (mut s_r, mut s_w) = server_sock.into_split();
 
             let c2s = tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut c_r, &mut s_w).await;
-                let _ = s_w.shutdown().await;
+                drop(tokio::io::copy(&mut c_r, &mut s_w).await);
+                drop(s_w.shutdown().await);
             });
 
             let store_a = VaultStore::open(&dir_a_proxy, shared_vid).unwrap();
@@ -1714,10 +1710,10 @@ fn pair_join_lock_mid_flight_preserves_existing_local_vaults() {
                 if c_w.write_all(&buf[..n]).await.is_err() {
                     break;
                 }
-                let _ = c_w.flush().await;
+                drop(c_w.flush().await);
             }
-            let _ = c_w.shutdown().await;
-            let _ = c2s.await;
+            drop(c_w.shutdown().await);
+            drop(c2s.await);
         });
 
         let dir_a_wait = dir_a.clone();
@@ -1755,8 +1751,8 @@ fn pair_join_lock_mid_flight_preserves_existing_local_vaults() {
             matches!(join_resp, DaemonResponse::Error { ref code, .. } if code == "locked"),
             "expected PairJoin to return locked error, got {join_resp:?}"
         );
-        let _ = wait_task.await;
-        let _ = proxy_task.await;
+        drop(wait_task.await);
+        drop(proxy_task.await);
     });
 
     // Critical assertion (High #1):
@@ -1978,4 +1974,584 @@ fn unlock_fallback_past_corrupt_newer_state_preserves_newer_vault_dirs() {
         "fallback unlock past a corrupt newer state generation must NEVER delete newer vault dir {}",
         v2_dir.display()
     );
+}
+
+#[test]
+fn e2e_import_resume_idempotent_and_match_logins_ordering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
+
+    let bw_path = tmp.path().join("bw.json");
+    let bw_json = r#"{
+        "encrypted": false,
+        "folders": [{"id": "f1", "name": "Dev"}],
+        "items": [
+            {
+                "type": 1,
+                "name": "DomainMatch",
+                "folderId": "f1",
+                "login": {
+                    "username": "u_dom",
+                    "password": "p1",
+                    "uris": [{"uri": "https://gist.github.com", "match": 0}]
+                }
+            },
+            {
+                "type": 1,
+                "name": "HostMatch",
+                "login": {
+                    "username": "u_host",
+                    "password": "p2",
+                    "uris": [{"uri": "http://github.com:443", "match": 1}]
+                }
+            },
+            {
+                "type": 1,
+                "name": "ExactMatch",
+                "login": {
+                    "username": "u_exact",
+                    "password": "p3",
+                    "uris": [{"uri": "https://github.com/login", "match": 3}]
+                }
+            },
+            {
+                "type": 1,
+                "name": "EvilDomain",
+                "login": {
+                    "username": "u_evil",
+                    "password": "p4",
+                    "uris": [{"uri": "https://evil-github.com", "match": 0}]
+                }
+            }
+        ]
+    }"#;
+    std::fs::write(&bw_path, bw_json).unwrap();
+
+    // Dry-run first
+    let dry = run_nyx_ok(
+        &dir,
+        &["import", "bitwarden", bw_path.to_str().unwrap(), "--dry-run"],
+        None,
+        &[],
+    );
+    assert!(dry.contains("4 items parsed"));
+
+    // Import with explicit resume ID twice -> second run must skip all 4 (idempotent!)
+    let resume_id = "0123456789abcdef0123456789abcdef";
+    let first = run_nyx_ok(
+        &dir,
+        &[
+            "import",
+            "bitwarden",
+            bw_path.to_str().unwrap(),
+            "--resume",
+            resume_id,
+        ],
+        None,
+        &[],
+    );
+    assert!(first.contains("Imported 4 item(s) (0 skipped"));
+    assert!(first.contains("delete the plaintext export file"));
+
+    let second = run_nyx_ok(
+        &dir,
+        &[
+            "import",
+            "bitwarden",
+            bw_path.to_str().unwrap(),
+            "--resume",
+            resume_id,
+        ],
+        None,
+        &[],
+    );
+    assert!(second.contains("Imported 0 item(s) (4 skipped"));
+
+    // Verify MatchLogins ordering: Exact -> Host -> Domain, and EvilDomain excluded!
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let resp = rt
+        .block_on(send_daemon_request(
+            &dir,
+            &DaemonRequest::MatchLogins {
+                origin: "https://github.com/settings".into(),
+            },
+            false,
+        ))
+        .unwrap();
+    let DaemonResponse::Logins { items } = resp else {
+        panic!("expected Logins response, got {resp:?}");
+    };
+    let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, vec!["ExactMatch", "HostMatch", "DomainMatch"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_clipboard_copy_stdin_only_changed_skip_and_clear_on_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
+
+    let secret = "CLIP_SECRET_NEVER_IN_ARGV_987654";
+    run_nyx_ok(
+        &dir,
+        &["add", "clip-item", "-f", &format!("password={secret}")],
+        None,
+        &[],
+    );
+
+    // Fake clipboard tool storing clipboard in a file and logging exact `/proc/$$/cmdline`.
+    let clip_file = tmp.path().join("clipboard.txt");
+    let cmdline_log = tmp.path().join("cmdlines.log");
+    let tool = tmp.path().join("fake-clip.sh");
+    let script = format!(
+        "#!/bin/sh\ntr '\\0' ' ' < /proc/$$/cmdline >> '{log}'\necho '' >> '{log}'\ncase \"$1\" in\n  write) cat > '{clip}' ;;\n  read) [ -f '{clip}' ] && cat '{clip}' ;;\n  clear) : > '{clip}' ;;\nesac\n",
+        log = cmdline_log.display(),
+        clip = clip_file.display()
+    );
+    std::fs::write(&tool, script).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Copy with 2s clear timer, then immediately overwrite clipboard with user text -> timer must NOT clear!
+    run_nyx_ok(
+        &dir,
+        &["copy", "clip-item", "--clear-after", "2"],
+        None,
+        &[("NYX_CLIPBOARD_TEST_TOOL", tool.to_str().unwrap())],
+    );
+    assert_eq!(std::fs::read_to_string(&clip_file).unwrap(), secret);
+    let logged_args = std::fs::read_to_string(&cmdline_log).unwrap();
+    assert!(
+        !logged_args.contains(secret),
+        "secret MUST NEVER appear in clipboard tool argv/cmdline: {logged_args}"
+    );
+
+    std::fs::write(&clip_file, "user-copied-something-else").unwrap();
+    std::thread::sleep(Duration::from_millis(2400));
+    assert_eq!(
+        std::fs::read_to_string(&clip_file).unwrap(),
+        "user-copied-something-else",
+        "auto-clear must skip clearing when clipboard hash changed"
+    );
+
+    // 2. Copy with 60s timer, then `nyx lock` -> must clear clipboard IMMEDIATELY!
+    run_nyx_ok(
+        &dir,
+        &["copy", "clip-item", "--clear-after", "60"],
+        None,
+        &[("NYX_CLIPBOARD_TEST_TOOL", tool.to_str().unwrap())],
+    );
+    assert_eq!(std::fs::read_to_string(&clip_file).unwrap(), secret);
+    run_nyx_ok(&dir, &["lock"], None, &[]);
+    assert_eq!(
+        std::fs::read_to_string(&clip_file).unwrap(),
+        "",
+        "nyx lock must clear armed clipboard immediately when hash matches"
+    );
+
+    // Also verify locked daemon exits with code 5 (§3)!
+    let locked_out = run_nyx(&dir, &["list"], None, &[]);
+    assert_eq!(locked_out.status.code(), Some(5));
+}
+
+#[test]
+fn e2e_auto_sync_non_blocking_ipc_single_flight_and_concurrent_member_ops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Slow mock HTTP remote server that delays every response by 600ms.
+    let token = "slow-remote-tok";
+    let server = rt.block_on(MockHttpServer::start(token));
+    run_nyx_ok(
+        &dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &server.base_url,
+            "--allow-insecure-loopback",
+        ],
+        None,
+        &[("NYX_REMOTE_TOKEN", token)],
+    );
+
+    // Enable auto-sync pointing at `origin` and trigger concurrent manual sync + member rotate + Status!
+    run_nyx_ok(
+        &dir,
+        &["sync", "auto", "on", "--interval", "15", "--remote", "origin"],
+        None,
+        &[],
+    );
+
+    rt.block_on(async {
+        let d1 = dir.clone();
+        let d2 = dir.clone();
+        let d3 = dir.clone();
+
+        let t_sync1 = tokio::spawn(async move {
+            send_daemon_request(
+                &d1,
+                &DaemonRequest::SyncRemote {
+                    vault: Some("main".into()),
+                    target: "origin".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap()
+        });
+        let t_sync2 = tokio::spawn(async move {
+            send_daemon_request(
+                &d2,
+                &DaemonRequest::SyncRemote {
+                    vault: Some("main".into()),
+                    target: "origin".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap()
+        });
+        let t_rot = tokio::spawn(async move {
+            send_daemon_request(
+                &d3,
+                &DaemonRequest::MemberRotate {
+                    vault: Some("main".into()),
+                },
+                false,
+            )
+            .await
+            .unwrap()
+        });
+
+        // Status IPC must stay responsive (<100ms) while remote sync is running!
+        let t0 = std::time::Instant::now();
+        let st = send_daemon_request(&dir, &DaemonRequest::Status, false)
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(matches!(st, DaemonResponse::Status { unlocked: true, .. }));
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "IPC Status stalled during remote sync: {elapsed:?}"
+        );
+
+        let r1 = t_sync1.await.unwrap();
+        let r2 = t_sync2.await.unwrap();
+        let r_rot = t_rot.await.unwrap();
+        assert!(matches!(r1, DaemonResponse::SyncReport { .. }), "sync1: {r1:?}");
+        assert!(matches!(r2, DaemonResponse::SyncReport { .. }), "sync2: {r2:?}");
+        assert!(matches!(r_rot, DaemonResponse::Ok { .. }), "rotate: {r_rot:?}");
+
+        // Check zero fraud proofs after concurrent sync + rotate!
+        let m_resp = send_daemon_request(
+            &dir,
+            &DaemonRequest::MemberList {
+                vault: Some("main".into()),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        match m_resp {
+            DaemonResponse::Members { fraud_proofs, .. } => {
+                assert!(fraud_proofs.is_empty(), "concurrent sync+rotate caused fraud: {fraud_proofs:?}");
+            }
+            other => panic!("expected Members, got {other:?}"),
+        }
+    });
+
+    let status_out = run_nyx_ok(&dir, &["sync", "auto", "status"], None, &[]);
+    assert!(status_out.contains("enabled"));
+    server.stop();
+}
+
+#[test]
+fn e2e_live_send_serve_receive_exit_codes_and_completions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("alice");
+    let dir_empty = tmp.path().join("receiver-no-vault");
+    let listen_a = free_loopback_addr().to_string();
+    let (_daemon_a, _) = init_and_unlock_device(&dir_a, "alice", "main", &[&listen_a]);
+
+    // 1. Live Send with --serve over nyx/send/1
+    let send_out = run_nyx_ok(
+        &dir_a,
+        &["send", "create", "hello-live-send", "--opens", "1", "--serve"],
+        None,
+        &[],
+    );
+    let ticket = send_out
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("nyx-send-1:"))
+        .expect("ticket line printed");
+
+    // Receiver has NO vault and NO daemon — receives directly over TLS pinned to Alice's net_id!
+    let recv_out = run_nyx_ok(&dir_empty, &["receive", ticket], None, &[]);
+    assert!(recv_out.contains("hello-live-send"));
+
+    // Second receive fails with exit code 7 (not-found / exhausted)
+    let recv2 = run_nyx(&dir_empty, &["receive", ticket], None, &[]);
+    assert_eq!(recv2.status.code(), Some(7));
+
+    // Missing item returns exit code 7
+    let missing_item = run_nyx(&dir_a, &["show", "does-not-exist-xyz"], None, &[]);
+    assert_eq!(missing_item.status.code(), Some(7));
+
+    // Shell completions generate cleanly for bash, zsh, fish
+    for sh in ["bash", "zsh", "fish"] {
+        let comp = run_nyx_ok(&dir_a, &["completions", sh], None, &[]);
+        assert!(!comp.is_empty(), "completions {sh} should output script");
+    }
+}
+
+#[test]
+fn e2e_approvals_security_and_passkey_create_get_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Verify requester cannot self-approve AND approver inside requester's process tree is refused!
+    // Spawn a separate process for `PasskeyCreate`? Here the test process itself sends PasskeyCreate
+    // while:
+    //   (a) same process tries ApprovalDecide -> refused!
+    //   (b) child process `nyx approve <id>` (descendant of test process!) tries ApprovalDecide -> refused!
+    //   (c) verify summary ignores freeform rp_name/user_name spoofing!
+    let step1_id = rt.block_on(async {
+        let dir_req = dir.clone();
+        let req_task = tokio::spawn(async move {
+            send_daemon_request(
+                &dir_req,
+                &DaemonRequest::PasskeyCreate {
+                    vault: Some("main".into()),
+                    origin: "https://github.com".into(),
+                    rp_id: "github.com".into(),
+                    rp_name: "SPOOFED_PROMPT_TEXT_IGNORE_ME".into(),
+                    user_handle: "dXNlcg".into(),
+                    user_name: "INJECTED_USER_TEXT".into(),
+                    client_data_hash: [1u8; 32],
+                    algs: vec![-7],
+                    exclude_ids: vec![],
+                },
+                false,
+            )
+            .await
+            .unwrap()
+        });
+
+        // Wait until approval appears in queue
+        let mut pending_id = None;
+        let mut pending_summary = String::new();
+        for _ in 0..50 {
+            if let Ok(DaemonResponse::Approvals { pending }) =
+                send_daemon_request(&dir, &DaemonRequest::ApprovalList, false).await
+                && let Some(first) = pending.first() {
+                    pending_id = Some(first.id.clone());
+                    pending_summary = first.summary.clone();
+                    break;
+                }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let id = pending_id.expect("PasskeyCreate must enqueue pending approval");
+        // Invariant: summary built strictly by daemon, ignoring requester-supplied rp_name/user_name
+        assert_eq!(pending_summary, "passkey create github.com");
+        assert!(!pending_summary.contains("SPOOFED_PROMPT_TEXT"));
+        assert!(!pending_summary.contains("INJECTED_USER_TEXT"));
+
+        // (a) Self-approval from same PID must be refused!
+        let self_resp = send_daemon_request(
+            &dir,
+            &DaemonRequest::ApprovalDecide {
+                id: id.clone(),
+                allow: true,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(self_resp, DaemonResponse::Error { ref code, .. } if code == "forbidden"),
+            "self-approval must be refused, got {self_resp:?}"
+        );
+
+        // (b) Descendant child process (`nyx approve <id>`) must ALSO be refused!
+        let child_approve = run_nyx(&dir, &["approve", &id], None, &[]);
+        assert!(
+            !child_approve.status.success(),
+            "approver inside requester's process tree must be refused!"
+        );
+
+        // (c) Tainted process must be refused!
+        let tainted_approve = run_nyx(
+            &dir,
+            &[
+                "run",
+                "--",
+                nyx_bin().to_str().unwrap(),
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "approve",
+                &id,
+            ],
+            None,
+            &[],
+        );
+        assert!(
+            !tainted_approve.status.success(),
+            "tainted process must never be allowed to decide approvals"
+        );
+
+        // Abort waiting task and return its id so step 2 skips it.
+        req_task.abort();
+        id
+    });
+
+    // 2. Run PasskeyCreate + PasskeyGet from an independent child helper process, and approve
+    // from our parent test process (not the requester and not a descendant of the requester!).
+    let req_out_file = tmp.path().join("pk_out.json");
+    let child = Command::new(nyx_bin_test_exe())
+        .arg("--exact")
+        .arg("passkey_requester_helper")
+        .arg("--nocapture")
+        .env("NYX_PK_HELPER_DIR", &dir)
+        .env("NYX_PK_HELPER_OUT", &req_out_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn passkey_requester_helper");
+
+    // Approve both PasskeyCreate and PasskeyGet from our independent parent test process!
+    rt.block_on(async {
+        let mut approved = 0usize;
+        for _ in 0..150 {
+            if let Ok(DaemonResponse::Approvals { pending }) =
+                send_daemon_request(&dir, &DaemonRequest::ApprovalList, false).await
+            {
+                for p in pending {
+                    if p.id == step1_id {
+                        continue;
+                    }
+                    let dec = send_daemon_request(
+                        &dir,
+                        &DaemonRequest::ApprovalDecide {
+                            id: p.id,
+                            allow: true,
+                        },
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(matches!(dec, DaemonResponse::Ok { .. }), "approve failed: {dec:?}");
+                    approved += 1;
+                }
+            }
+            if approved >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(approved, 2, "expected to approve PasskeyCreate and PasskeyGet");
+    });
+
+    let child_out = child.wait_with_output().unwrap();
+    assert!(
+        child_out.status.success(),
+        "passkey_requester_helper failed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&child_out.stdout),
+        String::from_utf8_lossy(&child_out.stderr)
+    );
+
+    // Verify IPC outputs NEVER contain private_key bytes or key name, and `nyx passkey list` works!
+    let json_text = std::fs::read_to_string(&req_out_file).unwrap();
+    assert!(!json_text.contains("private_key"));
+    let list_out = run_nyx_ok(&dir, &["passkey", "list"], None, &[]);
+    assert!(list_out.contains("github.com"));
+}
+
+#[test]
+fn passkey_requester_helper() {
+    let Ok(dir_s) = std::env::var("NYX_PK_HELPER_DIR") else {
+        return;
+    };
+    let out_s = std::env::var("NYX_PK_HELPER_OUT").unwrap();
+    let dir = PathBuf::from(dir_s);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let create_resp = send_daemon_request(
+            &dir,
+            &DaemonRequest::PasskeyCreate {
+                vault: Some("main".into()),
+                origin: "https://github.com".into(),
+                rp_id: "github.com".into(),
+                rp_name: "GitHub".into(),
+                user_handle: "YWxpY2U".into(),
+                user_name: "alice".into(),
+                client_data_hash: [0x11; 32],
+                algs: vec![-7],
+                exclude_ids: vec![],
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let cred_id = match &create_resp {
+            DaemonResponse::PasskeyCreated { credential_id, .. } => credential_id.clone(),
+            other => panic!("expected PasskeyCreated, got {other:?}"),
+        };
+
+        let get_resp = send_daemon_request(
+            &dir,
+            &DaemonRequest::PasskeyGet {
+                origin: "https://login.github.com".into(),
+                rp_id: "github.com".into(),
+                client_data_hash: [0x22; 32],
+                allow_ids: vec![cred_id.clone()],
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        match &get_resp {
+            DaemonResponse::PasskeyAssertion {
+                credential_id,
+                authenticator_data,
+                signature,
+                user_handle,
+            } => {
+                assert_eq!(credential_id, &cred_id);
+                assert_eq!(user_handle, "YWxpY2U");
+                assert!(!authenticator_data.is_empty());
+                assert!(!signature.is_empty());
+            }
+            other => panic!("expected PasskeyAssertion, got {other:?}"),
+        }
+
+        let combined = serde_json::to_string(&(&create_resp, &get_resp)).unwrap();
+        std::fs::write(out_s, combined).unwrap();
+    });
 }

@@ -108,6 +108,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -345,6 +346,15 @@ dependencies = [
  "anstyle",
  "clap_lex",
  "strsim",
+]
+
+[[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
 ]
 
 [[package]]
@@ -1227,8 +1237,12 @@ name = "nyx-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
+ "blake3",
  "ciborium",
  "clap",
+ "clap_complete",
+ "data-encoding",
  "ed25519-dalek",
  "hex",
  "nyx-broker",
@@ -1242,8 +1256,11 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "tempfile",
  "tokio",
+ "url",
  "zeroize",
 ]
 
@@ -1298,6 +1315,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytes",
+ "ciborium",
  "hex",
  "hmac",
  "http",
@@ -1306,6 +1324,7 @@ dependencies = [
  "hyper-util",
  "nyx-core",
  "nyx-crypto",
+ "nyx-send",
  "nyx-store",
  "nyx-sync",
  "rand_core 0.6.4",
@@ -1321,6 +1340,34 @@ dependencies = [
  "tokio-rustls",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "nyx-remote-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "data-encoding",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nyx-crypto",
+ "nyx-net",
+ "nyx-sync",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "url",
 ]
 
 [[package]]
@@ -1738,7 +1785,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -1826,7 +1873,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -2276,6 +2323,12 @@ dependencies = [
  "crypto-common",
  "subtle",
 ]
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"

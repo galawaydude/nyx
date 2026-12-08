@@ -148,7 +148,7 @@ pub fn padme_len(raw_len: usize) -> usize {
     if n <= 2 {
         return n;
     }
-    let e = (usize::BITS - 1 - n.leading_zeros()) as u32;
+    let e = usize::BITS - 1 - n.leading_zeros();
     let s = u32::BITS - e.leading_zeros();
     let z = e.saturating_sub(s);
     let mask = (1usize << z) - 1;

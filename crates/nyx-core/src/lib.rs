@@ -13,6 +13,7 @@ mod fuzz_tests;
 pub mod health;
 pub mod item;
 pub mod membership;
+pub mod origin;
 pub mod totp;
 
 use thiserror::Error;

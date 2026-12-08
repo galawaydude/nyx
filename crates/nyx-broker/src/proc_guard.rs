@@ -131,11 +131,10 @@ pub fn current_proc_id() -> Option<ProcId> {
 pub fn proc_exe_name(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-            if let Some(name) = path.file_name() {
+        if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe"))
+            && let Some(name) = path.file_name() {
                 return Some(name.to_string_lossy().into_owned());
             }
-        }
         std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .ok()
             .map(|s| s.trim().to_string())
@@ -199,12 +198,11 @@ pub fn verify_loopback_peer_in_tree(peer: SocketAddr, local: SocketAddr, root: P
             continue;
         };
         for fd in fds.flatten() {
-            if let Ok(link) = std::fs::read_link(fd.path()) {
-                if link.to_string_lossy() == needle {
+            if let Ok(link) = std::fs::read_link(fd.path())
+                && link.to_string_lossy() == needle {
                     // Re-verify process identity to defend against mid-check PID reuse.
                     return is_descendant_of(pid, root);
                 }
-            }
         }
     }
     false
@@ -222,13 +220,11 @@ fn find_tcp_socket_inode(client_port: u16, server_port: u16) -> Option<u64> {
     let want_remote = format!("0100007F:{server_port:04X}");
     for line in raw.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 10 && cols[1] == want_local && cols[2] == want_remote {
-            if let Ok(inode) = cols[9].parse::<u64>() {
-                if inode != 0 {
+        if cols.len() >= 10 && cols[1] == want_local && cols[2] == want_remote
+            && let Ok(inode) = cols[9].parse::<u64>()
+                && inode != 0 {
                     return Some(inode);
                 }
-            }
-        }
     }
     None
 }
@@ -288,11 +284,10 @@ impl TaintTable {
         }
         for r in roots {
             for pid in list_live_descendants(r) {
-                if let Some(id) = proc_id_for_pid(pid) {
-                    if id != entry.root && !entry.tracked_descendants.contains(&id) {
+                if let Some(id) = proc_id_for_pid(pid)
+                    && id != entry.root && !entry.tracked_descendants.contains(&id) {
                         entry.tracked_descendants.push(id);
                     }
-                }
             }
         }
     }
@@ -423,8 +418,8 @@ mod tests {
         );
         assert!(table2.is_tainted(child_pid));
 
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child.kill());
+        drop(child.wait());
 
         // Once child exits, clean unregister succeeds; abandoned table2 fails closed until reset_on_unlock!
         assert!(table.unregister("run-c5b", root));

@@ -19,11 +19,44 @@ use std::path::{Path, PathBuf};
 
 const HEAD_SIGN_DOMAIN: &str = "nyx/v2/remote-device-head";
 
+fn is_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Strictly validate remote object keys against:
+/// `^[0-9a-f]{32}/((m|d)/[0-9a-f]{64}\.nyx|h/[0-9a-f]{64}\.head)$`
+pub fn is_valid_object_key(key: &str) -> bool {
+    let Some((vid, rest)) = key.split_once('/') else {
+        return false;
+    };
+    if !is_lower_hex(vid, 32) {
+        return false;
+    }
+    if let Some(h) = rest.strip_prefix("m/").and_then(|r| r.strip_suffix(".nyx")) {
+        return is_lower_hex(h, 64);
+    }
+    if let Some(h) = rest.strip_prefix("d/").and_then(|r| r.strip_suffix(".nyx")) {
+        return is_lower_hex(h, 64);
+    }
+    if let Some(h) = rest.strip_prefix("h/").and_then(|r| r.strip_suffix(".head")) {
+        return is_lower_hex(h, 64);
+    }
+    false
+}
+
+/// Strictly validate list prefixes against `^[0-9a-f]{32}/((m|d|h)/)?$`.
+pub fn is_valid_list_prefix(prefix: &str) -> bool {
+    let Some((vid, rest)) = prefix.split_once('/') else {
+        return false;
+    };
+    is_lower_hex(vid, 32) && matches!(rest, "" | "m/" | "d/" | "h/")
+}
+
 /// Minimal four-verb blind object store contract.
 pub trait BlindObjectStore {
     fn put_if_absent(&mut self, key: &str, data: &[u8]) -> Result<bool>;
     fn put_overwrite(&mut self, key: &str, data: &[u8]) -> Result<()> {
-        let _ = self.delete(key);
+        drop(self.delete(key));
         let _ = self.put_if_absent(key, data)?;
         Ok(())
     }
@@ -111,7 +144,7 @@ impl DirObjectStore {
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
-        let _ = nyx_store::fsync_dir(parent);
+        drop(nyx_store::fsync_dir(parent));
         Ok(())
     }
 }
@@ -430,14 +463,13 @@ pub fn sync_with_remote<R: BlindObjectStore>(
             continue;
         }
         seen_valid_heads.insert(hp.author);
-        if let Some(&prev_seq) = anchor.device_max_seq.get(&hp.author) {
-            if hp.head_seq < prev_seq {
+        if let Some(&prev_seq) = anchor.device_max_seq.get(&hp.author)
+            && hp.head_seq < prev_seq {
                 return Err(SyncError::RemoteRollbackDetected(format!(
                     "device head rollback for {}",
                     hp.author.short_hex()
                 )));
             }
-        }
         let is_self = identity.is_some_and(|d| d.sign_id() == hp.author);
         for mh in &hp.member_wire_hashes {
             if !known_m_wire.contains(mh) {

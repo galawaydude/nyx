@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod http_remote;
 pub mod limits;
 pub mod pair_transport;
+pub mod send_transport;
 pub mod sync_transport;
 pub mod tls;
 
@@ -59,8 +60,9 @@ pub use discovery::{
 };
 pub use http_remote::{
     HttpObjectStore, HttpRemoteConfig, MAX_LIST_PAGE_BYTES, MAX_LIST_PAGE_KEYS, MAX_LIST_PAGES,
-    MAX_OBJECT_BYTES, MAX_RETRY_AFTER_SECS, is_disallowed_ip, is_disallowed_ip_with_policy,
-    is_valid_list_prefix, is_valid_object_key,
+    MAX_OBJECT_BYTES, MAX_RETRY_AFTER_SECS, extract_x509_spki_der, extract_x509_spki_sha256,
+    fetch_hibp_range, is_disallowed_ip, is_disallowed_ip_with_policy, is_valid_list_prefix,
+    is_valid_object_key,
 };
 pub use limits::{
     AuthSessionGuard, AuthSessionLimiter, BoundedStream, HANDSHAKE_TIMEOUT, HandshakeGuard,
@@ -72,15 +74,21 @@ pub use pair_transport::{
     PAIRING_MAX_FAILED_CONFIRMS, PairListenerHandle, PairOfferGate, PairOfferSlot, PairOutcome,
     dial_and_pair, dial_and_pair_with_addrs, serve_pair_listener, start_pair_listener,
 };
+pub use send_transport::{
+    MAX_PICKUP_REQ_BYTES, MAX_SEND_CHUNKS, SEND_FAIL_MAX_PER_SOURCE, SEND_FAIL_WINDOW,
+    SendPickupProvider, SendServerGuard, dial_and_pickup, format_send_endpoint,
+    handle_send_stream, parse_send_endpoint,
+};
 pub use sync_transport::{
     SimpleVaultProvider, SyncAllowSet, SyncServerHandle, SyncVaultContext, SyncVaultProvider,
-    collect_allow_set, dial_and_sync, serve_sync_listener, start_sync_listener,
+    collect_allow_set, dial_and_sync, serve_sync_and_send_listener, serve_sync_listener,
+    start_sync_and_send_listener, start_sync_listener,
 };
 pub use tls::{
-    ALPN_PAIR_V2, ALPN_SYNC_V2, ClientCertPolicy, ED25519_SPKI_LEN, ED25519_SPKI_PREFIX,
-    NyxClientVerifier, NyxNetSigner, NyxNetSigningKey, NyxServerVerifier, PAIRING_EKM_LABEL,
-    SNI_PLACEHOLDER, ServerCertPolicy, accept_tls_with_alpn, build_certified_key,
-    build_client_config, build_server_config, connect_tls_with_alpn, decode_ed25519_spki,
-    encode_ed25519_spki, nyx_crypto_provider, pairing_channel_binding, placeholder_server_name,
-    verify_post_handshake,
+    ALPN_PAIR_V2, ALPN_SEND_V1, ALPN_SYNC_V2, ClientCertPolicy, ED25519_SPKI_LEN,
+    ED25519_SPKI_PREFIX, NyxClientVerifier, NyxNetSigner, NyxNetSigningKey, NyxServerVerifier,
+    PAIRING_EKM_LABEL, SNI_PLACEHOLDER, ServerCertPolicy, accept_tls_multi, accept_tls_with_alpn,
+    build_certified_key, build_client_config, build_server_config, connect_tls_with_alpn,
+    decode_ed25519_spki, encode_ed25519_spki, nyx_crypto_provider, pairing_channel_binding,
+    placeholder_server_name, verify_post_handshake,
 };

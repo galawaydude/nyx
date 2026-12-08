@@ -179,7 +179,7 @@ impl RunningBroker {
 
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
     }
 }
@@ -187,7 +187,7 @@ impl RunningBroker {
 impl Drop for RunningBroker {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
     }
 }
@@ -299,14 +299,18 @@ pub async fn start_broker(
                         });
                         if let Some(acc) = acceptor {
                             if let Ok(tls_stream) = acc.accept(stream).await {
-                                let _ = hyper::server::conn::http1::Builder::new()
-                                    .serve_connection(TokioIo::new(tls_stream), svc)
-                                    .await;
+                                drop(
+                                    hyper::server::conn::http1::Builder::new()
+                                        .serve_connection(TokioIo::new(tls_stream), svc)
+                                        .await,
+                                );
                             }
                         } else {
-                            let _ = hyper::server::conn::http1::Builder::new()
-                                .serve_connection(TokioIo::new(stream), svc)
-                                .await;
+                            drop(
+                                hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(TokioIo::new(stream), svc)
+                                    .await,
+                            );
                         }
                     });
                 }
@@ -448,11 +452,10 @@ async fn handle_request(state: Arc<BrokerState>, req: Request<Incoming>) -> Resp
         ) {
             continue;
         }
-        if let RouteAuth::Header { ref header_name, .. } = route.spec.auth {
-            if lower == header_name.to_ascii_lowercase() {
+        if let RouteAuth::Header { ref header_name, .. } = route.spec.auth
+            && lower == header_name.to_ascii_lowercase() {
                 continue;
             }
-        }
         if lower.starts_with("x-amz-") {
             let Ok(s) = v.to_str() else {
                 emit_audit(&state, &alias, &method, &rest, 400, started, 0, "invalid-amz-header");
@@ -840,9 +843,11 @@ mod tests {
                                 .unwrap(),
                         )
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(s), svc)
-                        .await;
+                    drop(
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(s), svc)
+                            .await,
+                    );
                 });
             }
         });

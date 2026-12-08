@@ -13,7 +13,13 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+aws-lc-rs.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
 hex.workspace = true
 nyx-broker = { path = "../nyx-broker" }
 nyx-core = { path = "../nyx-core" }
@@ -26,10 +32,11 @@ rand_core.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 tokio.workspace = true
+url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-ciborium.workspace = true
-ed25519-dalek.workspace = true
 tempfile.workspace = true

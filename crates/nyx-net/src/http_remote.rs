@@ -3,14 +3,20 @@
 //! SSRF-hardened `HttpObjectStore` implementing `BlindObjectStore`.
 
 use crate::{NetError, Result};
+use nyx_crypto::mem::ct_eq;
 use nyx_sync::SyncError;
-use nyx_sync::remote::BlindObjectStore;
+pub use nyx_sync::remote::{BlindObjectStore, is_valid_list_prefix, is_valid_object_key};
 use rand_core::{OsRng, RngCore};
-use reqwest::header::{AUTHORIZATION, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, RETRY_AFTER, USER_AGENT};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use url::{Host, Url};
@@ -35,6 +41,7 @@ pub struct HttpRemoteConfig {
     pub token: Zeroizing<String>,
     pub allow_http_loopback: bool,
     pub allow_private: bool,
+    pub tls_pin_sha256: Option<[u8; 32]>,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub retry_delays: [Duration; 3],
@@ -47,6 +54,7 @@ impl std::fmt::Debug for HttpRemoteConfig {
             .field("token", &"[REDACTED]")
             .field("allow_http_loopback", &self.allow_http_loopback)
             .field("allow_private", &self.allow_private)
+            .field("tls_pin_sha256", &self.tls_pin_sha256.map(hex::encode))
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .finish()
@@ -60,6 +68,7 @@ impl HttpRemoteConfig {
             token: Zeroizing::new(token.into()),
             allow_http_loopback: false,
             allow_private: false,
+            tls_pin_sha256: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             retry_delays: DEFAULT_RETRY_DELAYS,
@@ -73,6 +82,11 @@ impl HttpRemoteConfig {
 
     pub fn with_allow_private(mut self, allow: bool) -> Self {
         self.allow_private = allow;
+        self
+    }
+
+    pub fn with_tls_pin_sha256(mut self, pin: Option<[u8; 32]>) -> Self {
+        self.tls_pin_sha256 = pin;
         self
     }
 }
@@ -152,37 +166,230 @@ pub fn is_disallowed_ip_with_policy(
     }
 }
 
-fn is_lower_hex(s: &str, expected_len: usize) -> bool {
-    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+/// Parse one DER TLV at `input[pos..]`, returning `(tag, value_start, next_pos)`.
+fn der_read_tlv(input: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
+    let &tag = input.get(pos)?;
+    let &first_len = input.get(pos + 1)?;
+    if first_len < 0x80 {
+        let len = usize::from(first_len);
+        let val_start = pos + 2;
+        let end = val_start.checked_add(len)?;
+        (end <= input.len()).then_some((tag, val_start, end))
+    } else {
+        let count = usize::from(first_len & 0x7f);
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let len_bytes = input.get(pos + 2..pos + 2 + count)?;
+        let mut len = 0usize;
+        for &b in len_bytes {
+            len = (len << 8) | usize::from(b);
+        }
+        let val_start = pos + 2 + count;
+        let end = val_start.checked_add(len)?;
+        (end <= input.len()).then_some((tag, val_start, end))
+    }
 }
 
-/// Strictly validate remote object keys against:
-/// `^[0-9a-f]{32}/((m|d)/[0-9a-f]{64}\.nyx|h/[0-9a-f]{64}\.head)$`
-pub fn is_valid_object_key(key: &str) -> bool {
-    let Some((vid, rest)) = key.split_once('/') else {
-        return false;
-    };
-    if !is_lower_hex(vid, 32) {
-        return false;
+/// Extract the raw DER `SubjectPublicKeyInfo` TLV from a DER-encoded X.509 certificate.
+pub fn extract_x509_spki_der(cert_der: &[u8]) -> Option<&[u8]> {
+    let (tag, cert_val, cert_end) = der_read_tlv(cert_der, 0)?;
+    if tag != 0x30 || cert_end != cert_der.len() {
+        return None;
     }
-    if let Some(h) = rest.strip_prefix("m/").and_then(|r| r.strip_suffix(".nyx")) {
-        return is_lower_hex(h, 64);
+    let (tbs_tag, mut pos, tbs_end) = der_read_tlv(cert_der, cert_val)?;
+    if tbs_tag != 0x30 || tbs_end > cert_end {
+        return None;
     }
-    if let Some(h) = rest.strip_prefix("d/").and_then(|r| r.strip_suffix(".nyx")) {
-        return is_lower_hex(h, 64);
+    let tbs_slice = &cert_der[..tbs_end];
+    if let Some((t, _, next)) = der_read_tlv(tbs_slice, pos)
+        && t == 0xA0
+    {
+        pos = next;
     }
-    if let Some(h) = rest.strip_prefix("h/").and_then(|r| r.strip_suffix(".head")) {
-        return is_lower_hex(h, 64);
+    for _ in 0..5 {
+        let (_, _, next) = der_read_tlv(tbs_slice, pos)?;
+        pos = next;
     }
-    false
+    let (spki_tag, _, spki_end) = der_read_tlv(tbs_slice, pos)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    Some(&cert_der[pos..spki_end])
 }
 
-/// Strictly validate list prefixes against `^[0-9a-f]{32}/((m|d|h)/)?$`.
-pub fn is_valid_list_prefix(prefix: &str) -> bool {
-    let Some((vid, rest)) = prefix.split_once('/') else {
-        return false;
-    };
-    is_lower_hex(vid, 32) && matches!(rest, "" | "m/" | "d/" | "h/")
+/// Compute `SHA-256(SubjectPublicKeyInfo DER)` for a DER-encoded X.509 certificate.
+pub fn extract_x509_spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
+    let spki = extract_x509_spki_der(cert_der)?;
+    let digest = Sha256::digest(spki);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
+
+#[derive(Debug)]
+struct PinnedSpkiServerVerifier {
+    expected_pin: [u8; 32],
+    supported: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl PinnedSpkiServerVerifier {
+    fn new(expected_pin: [u8; 32]) -> Self {
+        let supported = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+        Self {
+            expected_pin,
+            supported,
+        }
+    }
+}
+
+impl ServerCertVerifier for PinnedSpkiServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let actual = extract_x509_spki_sha256(end_entity.as_ref()).ok_or_else(|| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        if !ct_eq(&actual, &self.expected_pin) {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+const HIBP_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const HIBP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Fetch an HIBP k-anonymity range response (`GET {base}/range/{prefix}`) using the same
+/// SSRF-hardened, redirect-refusing, no-proxy HTTP client policy as `HttpObjectStore`.
+pub async fn fetch_hibp_range(
+    prefix: &str,
+    base_url_override: Option<&str>,
+    allow_http_loopback: bool,
+) -> Result<String> {
+    if prefix.len() != 5 || !prefix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')) {
+        return Err(NetError::InvalidUrl(
+            "HIBP prefix must be exactly 5 uppercase hex chars".into(),
+        ));
+    }
+    let base = base_url_override
+        .unwrap_or("https://api.pwnedpasswords.com")
+        .trim_end_matches('/');
+    let url = Url::parse(&format!("{base}/range/{prefix}"))
+        .map_err(|e| NetError::InvalidUrl(format!("invalid HIBP URL: {e}")))?;
+    let scheme = url.scheme();
+    if scheme != "https" && !(scheme == "http" && allow_http_loopback) {
+        return Err(NetError::InvalidUrl("HIBP requires https".into()));
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(HIBP_TIMEOUT)
+        .timeout(HIBP_TIMEOUT);
+
+    match url.host() {
+        Some(Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            if scheme == "http" && !ip.to_canonical().is_loopback() {
+                return Err(NetError::InvalidUrl("plain HTTP restricted to loopback".into()));
+            }
+            if is_disallowed_ip_with_policy(ip, allow_http_loopback, false) {
+                return Err(NetError::InvalidUrl("HIBP IP disallowed by SSRF policy".into()));
+            }
+        }
+        Some(Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            if scheme == "http" && !ip.to_canonical().is_loopback() {
+                return Err(NetError::InvalidUrl("plain HTTP restricted to loopback".into()));
+            }
+            if is_disallowed_ip_with_policy(ip, allow_http_loopback, false) {
+                return Err(NetError::InvalidUrl("HIBP IP disallowed by SSRF policy".into()));
+            }
+        }
+        Some(Host::Domain(domain)) => {
+            if base_url_override.is_none() && !domain.eq_ignore_ascii_case("api.pwnedpasswords.com")
+            {
+                return Err(NetError::InvalidUrl(
+                    "HIBP requests restricted to api.pwnedpasswords.com".into(),
+                ));
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|e| NetError::InvalidUrl(format!("HIBP DNS lookup failed: {e}")))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(NetError::InvalidUrl("HIBP DNS returned no addresses".into()));
+            }
+            for sa in &addrs {
+                if scheme == "http" && !sa.ip().to_canonical().is_loopback() {
+                    return Err(NetError::InvalidUrl("plain HTTP restricted to loopback".into()));
+                }
+                if is_disallowed_ip_with_policy(sa.ip(), allow_http_loopback, false) {
+                    return Err(NetError::InvalidUrl("HIBP resolved IP disallowed".into()));
+                }
+            }
+            builder = builder.resolve_to_addrs(domain, &addrs);
+        }
+        None => return Err(NetError::InvalidUrl("missing HIBP host".into())),
+    }
+
+    let client = builder
+        .build()
+        .map_err(|e| NetError::InvalidState(format!("failed building HIBP client: {e}")))?;
+
+    let resp = client
+        .get(url)
+        .header("Add-Padding", "true")
+        .header(USER_AGENT, "nyx")
+        .send()
+        .await
+        .map_err(|e| NetError::Io(std::io::Error::other(format!("HIBP request failed: {e}"))))?;
+
+    if resp.status().is_redirection() {
+        return Err(NetError::Rejected("HIBP redirects are refused".into()));
+    }
+    if resp.status().as_u16() != 200 {
+        return Err(NetError::Rejected(format!(
+            "HIBP returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let bytes = read_bounded_body(resp, HIBP_MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| NetError::Rejected(e.to_string()))?;
+    String::from_utf8(bytes)
+        .map_err(|_| NetError::Rejected("HIBP response was not valid UTF-8".into()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,6 +540,22 @@ impl HttpObjectStore {
             None => {
                 return Err(NetError::InvalidUrl("remote URL is missing a host".into()));
             }
+        }
+
+        if let Some(pin) = config.tls_pin_sha256 {
+            if scheme != "https" {
+                return Err(NetError::InvalidUrl(
+                    "tls_pin_sha256 requires an https:// remote URL".into(),
+                ));
+            }
+            let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedSpkiServerVerifier::new(pin)))
+            .with_no_client_auth();
+            builder = builder.use_preconfigured_tls(tls_cfg);
         }
 
         let client = builder
