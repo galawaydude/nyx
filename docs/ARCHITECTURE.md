@@ -176,7 +176,29 @@ Invariants:
 - **Reserved Hardware Unlock Slots**: `SealedDeviceFile` includes `#[serde(default)] extra_slots: Vec<UnlockSlot>`
   (`Fido2HmacSecret` and `Tpm2`), ignored during Step 3 unlock and ready for Step 4 platform unlockers.
 
-## 11. Release Checklist
+## 11. Browser Native Messaging Host (`nyx-cli/src/native_host.rs`)
+
+- **Boundary**: web page → extension (origin taken from the browser's sender info) → `nyx native-host`
+  (spawned by the browser, verifies the calling extension ID against the IDs pinned in its wrapper) → daemon IPC.
+- **Closed request set**: `HostRequest` is a `deny_unknown_fields` tagged enum (`hello`, `status`, `match-logins`,
+  `fill`, `save`, `passkey-candidates`, `passkey-create`, `passkey-get`); it has no path to `ItemGet`, `ItemList`,
+  `ResolveRefs`, approvals or policy. Each request is translated to exactly one daemon request and each reply is
+  only rendered if its type matches the request (`unexpected-response` otherwise).
+- **Framing**: 4-byte little-endian length, 1..=64 KiB inbound (a bad length ends the host), replies capped at
+  1 MiB; request ids ≤ 64 chars; text fields ≤ 256 chars; id lists ≤ 64 entries; `client_data_hash` must be 32 bytes.
+- **Origins**: canonicalized through `NormalizedOrigin` and restricted to `http`/`https` before reaching the daemon.
+- **Daemon requests added**: `FillCredential` (re-runs `match_specificity` on the stored item, requires a role that
+  can read raw secrets, returns username/password/TOTP only, logs `browser fill`), `SaveLogin` (create with the
+  canonical origin as `url`, or update an existing login only if it matches the page origin), `PasskeyCandidates`
+  (metadata for passkeys whose `rp_id` matches after `validate_passkey_rpid`), and `MatchLogins` now returns
+  per-match details (username, match kind, TOTP presence). `PasskeyCreated` also returns the SPKI public key, the
+  authenticator data and the algorithm so the extension can implement `getPublicKey()` and friends.
+- **Secret handling**: `FilledCredential` zeroizes on drop and redacts in `Debug`; the host serializes replies into
+  a `Zeroizing` buffer from borrowed fields.
+- **Installer**: `nyx browser install` writes a `0700` wrapper (single-quoted, validated extension IDs, absolute
+  paths) and the manifest (`allowed_origins` for Chromium-family browsers, `allowed_extensions` for Firefox).
+
+## 12. Release Checklist
 
 1. Refresh `crates/nyx-core/data/public_suffix_list.dat` and bump `PSL_VERSION`.
 2. Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.

@@ -272,6 +272,17 @@ enum Commands {
         #[command(subcommand)]
         sub: ApprovalCmd,
     },
+    Browser {
+        #[command(subcommand)]
+        sub: BrowserCmd,
+    },
+    #[command(hide = true)]
+    NativeHost {
+        #[arg(long = "allow-extension")]
+        allow: Vec<String>,
+        #[arg(last = true)]
+        browser_args: Vec<String>,
+    },
     Completions {
         shell: String,
     },
@@ -412,6 +423,20 @@ enum SyncCmd {
         no_peers: bool,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrowserCmd {
+    Install {
+        #[arg(value_parser = ["chromium", "chrome", "brave", "firefox"])]
+        target: String,
+        #[arg(long = "extension-id")]
+        extension_ids: Vec<String>,
+    },
+    Uninstall {
+        #[arg(value_parser = ["chromium", "chrome", "brave", "firefox"])]
+        target: String,
     },
 }
 
@@ -1921,6 +1946,43 @@ async fn main() -> Result<()> {
             };
             let resp = send_daemon_request(&data_dir, &req, true).await?;
             print_ok_or_err(resp)?;
+        }
+        Commands::NativeHost {
+            allow,
+            browser_args,
+        } => {
+            nyx_cli::native_host::run_native_host(data_dir, allow, browser_args).await?;
+        }
+        Commands::Browser { sub } => {
+            use nyx_cli::native_host::{BrowserTarget, install_host, uninstall_host};
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .context("HOME must be set to an absolute path")?;
+            let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute());
+            match sub {
+                BrowserCmd::Install {
+                    target,
+                    extension_ids,
+                } => {
+                    let t = BrowserTarget::parse(&target).context("unknown browser")?;
+                    let exe = std::env::current_exe()?.canonicalize()?;
+                    std::fs::create_dir_all(&data_dir)?;
+                    let data_abs = data_dir.canonicalize()?;
+                    let paths = install_host(t, &exe, &data_abs, &home, xdg.as_deref(), &extension_ids)?;
+                    println!("native host wrapper: {}", paths.wrapper.display());
+                    println!("browser manifest:    {}", paths.manifest.display());
+                }
+                BrowserCmd::Uninstall { target } => {
+                    let t = BrowserTarget::parse(&target).context("unknown browser")?;
+                    match uninstall_host(t, &home, xdg.as_deref())? {
+                        Some(p) => println!("removed {}", p.display()),
+                        None => println!("no native host manifest installed for {target}"),
+                    }
+                }
+            }
         }
         Commands::Deny { id } => {
             let resp = send_daemon_request(

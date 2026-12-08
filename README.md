@@ -4,7 +4,7 @@ A decentralized password manager and zero-trust secret broker, written in Rust.
 
 No accounts, no central servers. Vaults use post-quantum hybrid encryption (`ML-KEM-768 + X25519`), signed causal DAGs, crash-safe append-only storage, mutual-auth TLS 1.3 (`X25519MLKEM768` + RFC 7250 raw public keys) sync/pairing, and a local broker for running commands and AI agents without exposing raw secrets.
 
-> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; daemon-owned approval prompt; Desktop UI & browser extension next).
+> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; daemon-owned approval prompt, browser native messaging host; Desktop UI & browser extension next).
 
 ## Quick Start
 
@@ -140,6 +140,24 @@ With the prompt on, the daemon itself opens a `pinentry` dialog for every approv
 > **Scope of the approval gate:** approvals stop agents and other processes that run as your user but are confused or prompt-injected from using secrets or passkeys without you. They do not stop malware with full control of your user account, which can edit your shell profile, `PATH` or Nyx's configuration.
 
 > **Security note on `NYX_PASSPHRASE`:** The approval gate assumes `NYX_PASSPHRASE` is **not** exported in your interactive shell environment. If you export `NYX_PASSPHRASE`, any agent or subprocess started from that shell inherits it and can approve its own requests. Unlock interactively (TTY prompt) or via `--passphrase-stdin` in daily use, and reserve `NYX_PASSPHRASE` for isolated test/CI runs.
+
+## Browser Integration (native messaging host)
+
+```sh
+nyx browser install chromium   # also: chrome, brave, firefox
+nyx browser uninstall chromium
+```
+
+`nyx browser install` writes a small wrapper script under the data directory (`native-host/`, mode `0700`) and the browser's native messaging manifest, pinned to the Nyx extension ID (Chromium: `cefpimjdhoajpionmpnehpljoijdbnfc`, Firefox: `nyx-extension@nyx.invalid`). Pass `--extension-id` to pin a different build.
+
+The host (`nyx native-host`, started by the browser) speaks the standard native messaging framing (4-byte length + JSON) and forwards only a closed set of requests to the daemon: status, login matches for an origin (metadata only), filling one selected login, saving or updating a login, passkey account lists, and passkey create/get.
+
+- Incoming messages are capped at 64 KiB and outgoing replies at 1 MiB; unknown request types and unknown fields are rejected, and a malformed frame ends the host.
+- Every origin is parsed and canonicalized; only `http`/`https` origins are accepted.
+- The daemon re-checks every fill and update against the item's URL rules (`Exact` > `Host` > `Domain`, `Never` respected, an `https` item is never filled into an `http` page, public-suffix boundaries enforced). A mismatch returns the same `not-found` as a missing item.
+- Match results never carry secrets; a fill returns only the username, password and current TOTP code of the one item the user picked.
+- Passkey create/get go through the normal approval queue (with `nyx approval prompt on`, a pinentry dialog appears), and private keys never leave the daemon.
+- The extension ID check stops other extensions in the same browser. It does not authenticate the host binary to the daemon: any local process could run `nyx native-host`, and such a process could already call the daemon directly, so the host adds no new access.
 
 ## Shell Completions
 

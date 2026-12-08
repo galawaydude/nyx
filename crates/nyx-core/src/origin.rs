@@ -166,6 +166,32 @@ impl NormalizedOrigin {
             registrable,
         })
     }
+
+    pub fn is_web(&self) -> bool {
+        self.scheme == "https" || self.scheme == "http"
+    }
+
+    pub fn origin_string(&self) -> String {
+        let host = match &self.host {
+            OriginHost::Domain(d) => d.clone(),
+            OriginHost::Ip(IpAddr::V6(v6)) => format!("[{v6}]"),
+            OriginHost::Ip(ip) => ip.to_string(),
+        };
+        let default_port = (self.scheme == "https" && self.port == 443)
+            || (self.scheme == "http" && self.port == 80);
+        if default_port {
+            format!("{}://{host}", self.scheme)
+        } else {
+            format!("{}://{host}:{}", self.scheme, self.port)
+        }
+    }
+
+    pub fn host_label(&self) -> String {
+        match &self.host {
+            OriginHost::Domain(d) => d.clone(),
+            OriginHost::Ip(ip) => ip.to_string(),
+        }
+    }
 }
 
 /// Per-item URL matching policy stored in optional item field `url_match`.
@@ -432,5 +458,18 @@ mod tests {
         assert!(validate_passkey_rpid("https://github.com", "127.0.0.1").is_err());
         assert!(validate_passkey_rpid("https://github.com", "github.com/path").is_err());
         assert!(validate_passkey_rpid("https://github.com", "").is_err());
+    }
+
+    #[test]
+    fn origin_string_is_canonical() {
+        let o = NormalizedOrigin::parse("HTTPS://Login.Example.COM./path?q=1").unwrap();
+        assert_eq!(o.origin_string(), "https://login.example.com");
+        assert!(o.is_web());
+        let p = NormalizedOrigin::parse("http://127.0.0.1:8080/x").unwrap();
+        assert_eq!(p.origin_string(), "http://127.0.0.1:8080");
+        let v6 = NormalizedOrigin::parse("https://[::1]:8443").unwrap();
+        assert_eq!(v6.origin_string(), "https://[::1]:8443");
+        let ftp = NormalizedOrigin::parse("ftp://example.com").unwrap();
+        assert!(!ftp.is_web());
     }
 }

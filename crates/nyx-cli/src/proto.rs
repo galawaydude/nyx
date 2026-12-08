@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 const REDACTED: &str = "[REDACTED]";
 
-mod serde_zeroizing_string {
+pub(crate) mod serde_zeroizing_string {
     use super::*;
 
     pub fn serialize<S>(val: &Zeroizing<String>, serializer: S) -> Result<S::Ok, S::Error>
@@ -330,6 +330,22 @@ pub enum DaemonRequest {
     PasskeyRemove {
         vault: Option<String>,
         query: String,
+    },
+    PasskeyCandidates {
+        origin: String,
+        rp_id: String,
+    },
+    FillCredential {
+        origin: String,
+        item_id: String,
+    },
+    SaveLogin {
+        vault: Option<String>,
+        origin: String,
+        username: String,
+        #[serde(with = "serde_zeroizing_string")]
+        password: Zeroizing<String>,
+        item_id: Option<String>,
     },
 }
 
@@ -673,6 +689,30 @@ impl fmt::Debug for DaemonRequest {
                 .field("vault", vault)
                 .field("query", query)
                 .finish(),
+            Self::PasskeyCandidates { origin, rp_id } => f
+                .debug_struct("PasskeyCandidates")
+                .field("origin", origin)
+                .field("rp_id", rp_id)
+                .finish(),
+            Self::FillCredential { origin, item_id } => f
+                .debug_struct("FillCredential")
+                .field("origin", origin)
+                .field("item_id", item_id)
+                .finish(),
+            Self::SaveLogin {
+                vault,
+                origin,
+                username,
+                password: _,
+                item_id,
+            } => f
+                .debug_struct("SaveLogin")
+                .field("vault", vault)
+                .field("origin", origin)
+                .field("username", username)
+                .field("password", &REDACTED)
+                .field("item_id", item_id)
+                .finish(),
         }
     }
 }
@@ -754,6 +794,55 @@ pub struct AutoSyncTargetStatus {
     pub last_ok_unix: Option<u64>,
     pub last_err: Option<String>,
     pub next_attempt_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginMatchDetail {
+    pub item_id: String,
+    pub username: Option<String>,
+    pub match_kind: String,
+    pub has_totp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyCandidate {
+    pub credential_id: String,
+    pub user_name: String,
+    pub user_handle: String,
+    pub title: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FilledCredential {
+    pub item_id: String,
+    pub title: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub totp: Option<String>,
+    pub totp_remaining_secs: Option<u64>,
+}
+
+impl fmt::Debug for FilledCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FilledCredential")
+            .field("item_id", &self.item_id)
+            .field("title", &self.title)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| REDACTED))
+            .field("totp", &self.totp.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+impl Drop for FilledCredential {
+    fn drop(&mut self) {
+        if let Some(ref mut p) = self.password {
+            zeroize::Zeroize::zeroize(p);
+        }
+        if let Some(ref mut t) = self.totp {
+            zeroize::Zeroize::zeroize(t);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -863,6 +952,8 @@ pub enum DaemonResponse {
     },
     Logins {
         items: Vec<ItemSummary>,
+        #[serde(default)]
+        details: Vec<LoginMatchDetail>,
     },
     ImportProgress {
         created: usize,
@@ -883,12 +974,28 @@ pub enum DaemonResponse {
         credential_id: String,
         attestation_object: Vec<u8>,
         public_key_cose: Vec<u8>,
+        #[serde(default)]
+        public_key_spki: Vec<u8>,
+        #[serde(default)]
+        authenticator_data: Vec<u8>,
+        #[serde(default)]
+        alg: i32,
     },
     PasskeyAssertion {
         credential_id: String,
         authenticator_data: Vec<u8>,
         signature: Vec<u8>,
         user_handle: String,
+    },
+    PasskeyCandidates {
+        candidates: Vec<PasskeyCandidate>,
+    },
+    Credential {
+        credential: FilledCredential,
+    },
+    LoginSaved {
+        item_id: String,
+        created: bool,
     },
 }
 
@@ -1043,7 +1150,11 @@ impl fmt::Debug for DaemonResponse {
                 .field("missing_peer_refs", missing_peer_refs)
                 .field("parking_reason", parking_reason)
                 .finish(),
-            Self::Logins { items } => f.debug_struct("Logins").field("items", items).finish(),
+            Self::Logins { items, details } => f
+                .debug_struct("Logins")
+                .field("items", items)
+                .field("details", details)
+                .finish(),
             Self::ImportProgress { created, skipped } => f
                 .debug_struct("ImportProgress")
                 .field("created", created)
@@ -1071,11 +1182,17 @@ impl fmt::Debug for DaemonResponse {
                 credential_id,
                 attestation_object,
                 public_key_cose,
+                public_key_spki,
+                authenticator_data,
+                alg,
             } => f
                 .debug_struct("PasskeyCreated")
                 .field("credential_id", credential_id)
                 .field("attestation_object_len", &attestation_object.len())
                 .field("public_key_cose_len", &public_key_cose.len())
+                .field("public_key_spki_len", &public_key_spki.len())
+                .field("authenticator_data_len", &authenticator_data.len())
+                .field("alg", alg)
                 .finish(),
             Self::PasskeyAssertion {
                 credential_id,
@@ -1088,6 +1205,19 @@ impl fmt::Debug for DaemonResponse {
                 .field("authenticator_data_len", &authenticator_data.len())
                 .field("signature_len", &signature.len())
                 .field("user_handle", user_handle)
+                .finish(),
+            Self::PasskeyCandidates { candidates } => f
+                .debug_struct("PasskeyCandidates")
+                .field("candidates", candidates)
+                .finish(),
+            Self::Credential { credential } => f
+                .debug_struct("Credential")
+                .field("credential", credential)
+                .finish(),
+            Self::LoginSaved { item_id, created } => f
+                .debug_struct("LoginSaved")
+                .field("item_id", item_id)
+                .field("created", created)
                 .finish(),
         }
     }

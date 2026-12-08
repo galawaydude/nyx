@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod hibp;
 pub mod import;
 pub mod mcp;
+pub mod native_host;
 pub mod passkey;
 pub mod pinentry;
 pub mod proto;

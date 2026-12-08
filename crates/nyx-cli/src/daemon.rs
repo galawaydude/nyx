@@ -15,8 +15,9 @@ use crate::import::{estimate_import_item_bytes, import_item_id};
 use crate::pinentry::{PinOutcome, PinPrompt, get_pin, resolve_pinentry, sanitize_display, yama_ptrace_scope};
 use crate::proto::{
     AutoSyncTargetStatus, DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse,
-    FieldHistoryEntry, FraudProofSummary, ItemDetail, ItemSummary, MemberSummary,
-    MissingPeerRefGroup, PendingApprovalSummary, ResolvedSecret, VaultSummary,
+    FieldHistoryEntry, FilledCredential, FraudProofSummary, ItemDetail, ItemSummary,
+    LoginMatchDetail, MemberSummary, MissingPeerRefGroup, PasskeyCandidate, PendingApprovalSummary,
+    ResolvedSecret, VaultSummary,
 };
 use anyhow::{Context, Result};
 use nyx_broker::proc_guard::{
@@ -304,6 +305,14 @@ impl DaemonInner {
         }
         self.session = None;
         std::mem::take(&mut self.net_handles)
+    }
+
+    fn can_read_raw(&self, membership: &MembershipState) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            membership
+                .role_of(s.identity.sign_id())
+                .is_some_and(|r| r.can_read_raw_secrets())
+        })
     }
 
     fn notify_local_write(&self) {
@@ -2829,6 +2838,9 @@ async fn dispatch_request(
                 credential_id: created.credential_id_b64,
                 attestation_object: created.attestation_object,
                 public_key_cose: created.public_key_cose,
+                public_key_spki: created.public_key_spki,
+                authenticator_data: created.authenticator_data,
+                alg: created.alg,
             }
         }
         AsyncAction::PasskeyGet {
@@ -4295,8 +4307,13 @@ fn dispatch_sync_request(
                 }
                 None => return err_resp("locked", "vault is locked"),
             };
-            let mut matched: Vec<(nyx_core::origin::MatchRule, bool, String, ItemSummary)> =
-                Vec::new();
+            let mut matched: Vec<(
+                nyx_core::origin::MatchRule,
+                bool,
+                String,
+                ItemSummary,
+                LoginMatchDetail,
+            )> = Vec::new();
             for vid in vids {
                 let Ok((_, _, view)) = inner.load_vault(vid) else {
                     continue;
@@ -4305,24 +4322,247 @@ fn dispatch_sync_request(
                     if item.kind != ItemKind::Login {
                         continue;
                     }
-                    let rule = item.url_match_rule();
-                    let best = item
-                        .url_values()
-                        .filter_map(|u| match_specificity(u, rule, &page))
-                        .min();
-                    if let Some(spec) = best {
+                    if let Some(spec) = best_login_match(item, &page) {
                         matched.push((
                             spec,
                             !item.favorite,
                             item.title.to_ascii_lowercase(),
                             summarize_item(item),
+                            LoginMatchDetail {
+                                item_id: item.id.to_hex(),
+                                username: login_username(item),
+                                match_kind: spec.as_str().to_string(),
+                                has_totp: item_otp(item).is_some(),
+                            },
                         ));
                     }
                 }
             }
             matched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-            let items = matched.into_iter().map(|(_, _, _, s)| s).collect();
-            DaemonResponse::Logins { items }
+            let (items, details) = matched.into_iter().map(|(_, _, _, s, d)| (s, d)).unzip();
+            DaemonResponse::Logins { items, details }
+        }
+        DaemonRequest::PasskeyCandidates { origin, rp_id } => {
+            if let Err(e) = validate_passkey_rpid(&origin, &rp_id) {
+                return err_resp("bad-rpid", &e.to_string());
+            }
+            let rp_id = rp_id.trim().to_ascii_lowercase();
+            let vids: Vec<VaultId> = match inner.session {
+                Some(ref mut s) => {
+                    s.last_active = Instant::now();
+                    s.state.vault_names.keys().copied().collect()
+                }
+                None => return err_resp("locked", "vault is locked"),
+            };
+            let mut candidates = Vec::new();
+            for vid in vids {
+                let Ok((_, membership, view)) = inner.load_vault(vid) else {
+                    continue;
+                };
+                if !inner.can_read_raw(&membership) {
+                    continue;
+                }
+                for item in view.live_items() {
+                    if item.kind != ItemKind::Passkey {
+                        continue;
+                    }
+                    let field = |k: &str| {
+                        item.fields
+                            .get(k)
+                            .and_then(FieldValue::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    if !field("rp_id").eq_ignore_ascii_case(&rp_id) {
+                        continue;
+                    }
+                    let credential_id = field("credential_id");
+                    if credential_id.is_empty() || !item.fields.contains_key("private_key") {
+                        continue;
+                    }
+                    candidates.push(PasskeyCandidate {
+                        credential_id,
+                        user_name: field("user_name"),
+                        user_handle: field("user_handle"),
+                        title: item.title.clone(),
+                    });
+                }
+            }
+            DaemonResponse::PasskeyCandidates { candidates }
+        }
+        DaemonRequest::FillCredential { origin, item_id } => {
+            let Some(page) = NormalizedOrigin::parse(&origin).filter(NormalizedOrigin::is_web) else {
+                return err_resp("bad-origin", "invalid web origin");
+            };
+            let Ok(target) = ItemId::from_hex(item_id.trim()) else {
+                return err_resp("bad-request", "invalid item id");
+            };
+            let vids: Vec<VaultId> = match inner.session {
+                Some(ref mut s) => {
+                    s.last_active = Instant::now();
+                    s.state.vault_names.keys().copied().collect()
+                }
+                None => return err_resp("locked", "vault is locked"),
+            };
+            for vid in vids {
+                let Ok((_, membership, view)) = inner.load_vault(vid) else {
+                    continue;
+                };
+                let Some(item) = view.items.get(&target) else {
+                    continue;
+                };
+                if item.deleted
+                    || item.kind != ItemKind::Login
+                    || best_login_match(item, &page).is_none()
+                    || !inner.can_read_raw(&membership)
+                {
+                    break;
+                }
+                let (totp, totp_remaining_secs) = match item_otp(item).map(TotpConfig::parse) {
+                    Some(Ok(cfg)) => {
+                        let c = cfg.generate_at(now_unix());
+                        (Some(c.code), Some(c.remaining_secs))
+                    }
+                    _ => (None, None),
+                };
+                let credential = FilledCredential {
+                    item_id: item.id.to_hex(),
+                    title: item.display_label(),
+                    username: login_username(item),
+                    password: item
+                        .fields
+                        .get("password")
+                        .and_then(FieldValue::as_str)
+                        .map(str::to_string),
+                    totp,
+                    totp_remaining_secs,
+                };
+                inner.log_activity(
+                    ActivityKind::ResolveRead,
+                    Some(caller_pid),
+                    None,
+                    &credential.title,
+                    format!("browser fill for {}", page.origin_string()),
+                    "ok",
+                );
+                return DaemonResponse::Credential { credential };
+            }
+            err_resp("not-found", "no matching login for this origin")
+        }
+        DaemonRequest::SaveLogin {
+            vault,
+            origin,
+            username,
+            password,
+            item_id,
+        } => {
+            let Some(page) = NormalizedOrigin::parse(&origin).filter(NormalizedOrigin::is_web) else {
+                return err_resp("bad-origin", "invalid web origin");
+            };
+            if password.is_empty() || password.len() > 4096 || username.len() > 1024 {
+                return err_resp("bad-request", "username or password is empty or too long");
+            }
+            if inner.session.is_none() {
+                return err_resp("locked", "vault is locked");
+            }
+            let today = today_ymd();
+            match item_id {
+                Some(raw_id) => {
+                    let Ok(target) = ItemId::from_hex(raw_id.trim()) else {
+                        return err_resp("bad-request", "invalid item id");
+                    };
+                    let vids: Vec<VaultId> = inner
+                        .session
+                        .as_ref()
+                        .map(|s| s.state.vault_names.keys().copied().collect())
+                        .unwrap_or_default();
+                    for vid in vids {
+                        let Ok((_, _, view)) = inner.load_vault(vid) else {
+                            continue;
+                        };
+                        let Some(item) = view.items.get(&target) else {
+                            continue;
+                        };
+                        if item.deleted
+                            || item.kind != ItemKind::Login
+                            || best_login_match(item, &page).is_none()
+                        {
+                            break;
+                        }
+                        let mut ops = vec![DataOp::SetField {
+                            id: target,
+                            name: "password".into(),
+                            value: FieldValue::secret(password.as_str()),
+                            changed_day: Some(today.clone()),
+                        }];
+                        if !username.is_empty() && login_username(item).as_deref() != Some(username.as_str()) {
+                            ops.push(DataOp::SetField {
+                                id: target,
+                                name: "username".into(),
+                                value: FieldValue::text(username.as_str()),
+                                changed_day: Some(today.clone()),
+                            });
+                        }
+                        let title = item.display_label();
+                        if let Err(r) = inner.write_data_ops(vid, &ops) {
+                            return r;
+                        }
+                        inner.log_activity(
+                            ActivityKind::ResolveRead,
+                            Some(caller_pid),
+                            None,
+                            &title,
+                            format!("browser update for {}", page.origin_string()),
+                            "ok",
+                        );
+                        return DaemonResponse::LoginSaved {
+                            item_id: target.to_hex(),
+                            created: false,
+                        };
+                    }
+                    err_resp("not-found", "no matching login for this origin")
+                }
+                None => {
+                    let vid = match inner.resolve_vault_id(vault.as_deref()) {
+                        Ok(v) => v,
+                        Err(r) => return r,
+                    };
+                    let id = ItemId::random();
+                    let mut fields = BTreeMap::new();
+                    if !username.is_empty() {
+                        fields.insert("username".to_string(), FieldValue::text(username.as_str()));
+                    }
+                    fields.insert("password".to_string(), FieldValue::secret(password.as_str()));
+                    fields.insert("url".to_string(), FieldValue::text(page.origin_string()));
+                    let title = page.host_label();
+                    let op = DataOp::CreateItem {
+                        id,
+                        kind: ItemKind::Login,
+                        title: title.clone(),
+                        fields,
+                        tags: Vec::new(),
+                        favorite: false,
+                        created_day: Some(today),
+                        expires_day: None,
+                        rotation_days: None,
+                    };
+                    if let Err(r) = inner.write_data_ops(vid, &[op]) {
+                        return r;
+                    }
+                    inner.log_activity(
+                        ActivityKind::ResolveRead,
+                        Some(caller_pid),
+                        None,
+                        &title,
+                        format!("browser save for {}", page.origin_string()),
+                        "ok",
+                    );
+                    DaemonResponse::LoginSaved {
+                        item_id: id.to_hex(),
+                        created: true,
+                    }
+                }
+            }
         }
         DaemonRequest::ImportChunk {
             vault,
@@ -5014,6 +5254,32 @@ fn url_is_explicit_loopback(raw_url: &str) -> bool {
         || host
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+fn best_login_match(
+    item: &nyx_core::item::ItemView,
+    page: &NormalizedOrigin,
+) -> Option<nyx_core::origin::MatchRule> {
+    let rule = item.url_match_rule();
+    item.url_values()
+        .filter_map(|u| match_specificity(u, rule, page))
+        .min()
+}
+
+fn login_username(item: &nyx_core::item::ItemView) -> Option<String> {
+    item.fields
+        .get("username")
+        .or_else(|| item.fields.get("email"))
+        .and_then(FieldValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn item_otp(item: &nyx_core::item::ItemView) -> Option<&str> {
+    item.fields
+        .get("otp")
+        .or_else(|| item.fields.get("totp"))
+        .and_then(FieldValue::as_str)
 }
 
 fn summarize_item(i: &nyx_core::item::ItemView) -> ItemSummary {

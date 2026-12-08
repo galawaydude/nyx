@@ -1059,7 +1059,7 @@ fn nyx_bin_test_exe() -> String {
 // End-to-End CLI / Daemon Tests (6)
 // ============================================================================
 
-fn parse_pair_offer_from_lines<R: std::io::Read>(reader: R) -> (String, String, String, Vec<String>) {
+fn parse_pair_offer_from_lines<R: std::io::Read + Send + 'static>(reader: R) -> (String, String, String, Vec<String>) {
     let mut buf = BufReader::new(reader);
     let mut captured = String::new();
     let mut code: Option<String> = None;
@@ -1098,6 +1098,10 @@ fn parse_pair_offer_from_lines<R: std::io::Read>(reader: R) -> (String, String, 
         }
     }
     let extra_lines = vec![captured];
+    std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        drop(std::io::Read::read_to_end(&mut buf, &mut sink));
+    });
     (
         addr.expect("pair start must print listen addr"),
         code.expect("pair start must print pairing code"),
@@ -1148,8 +1152,12 @@ fn e2e_pairing_member_management_and_peer_sync() {
     );
     assert!(join_out.contains("shared"), "pair join output: {join_out}");
 
-    let pair_status = pair_child.wait().expect("wait pair start");
-    assert!(pair_status.success(), "pair start must exit 0");
+    let pair_out = pair_child.wait_with_output().expect("wait pair start");
+    assert!(
+        pair_out.status.success(),
+        "pair start must exit 0: {}",
+        String::from_utf8_lossy(&pair_out.stderr)
+    );
 
     // Bob can read Alice's item in `shared`
     let bob_show = run_nyx_ok(
@@ -1432,7 +1440,12 @@ fn e2e_remote_add_sync_exit_codes_and_auto_rotate() {
             None,
             &[],
         );
-        assert!(pair_child.wait().unwrap().success());
+        let pair_out = pair_child.wait_with_output().unwrap();
+        assert!(
+            pair_out.status.success(),
+            "pair start must exit 0: {}",
+            String::from_utf8_lossy(&pair_out.stderr)
+        );
     }
 
     // Start mock HTTP BlindObjectStore
@@ -2104,7 +2117,7 @@ fn e2e_import_resume_idempotent_and_match_logins_ordering() {
             false,
         ))
         .unwrap();
-    let DaemonResponse::Logins { items } = resp else {
+    let DaemonResponse::Logins { items, .. } = resp else {
         panic!("expected Logins response, got {resp:?}");
     };
     let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
@@ -3096,4 +3109,296 @@ fn e2e_daemon_pinentry_prompt_approves_denies_and_cools_down() {
     assert!(!descs.contains("SPOOFED_RP_NAME"), "prompt text must be daemon-built");
     let env_text = std::fs::read_to_string(&env_dump).unwrap();
     assert!(!env_text.contains("NYX_"), "daemon secrets/config env must not reach pinentry:\n{env_text}");
+}
+
+struct NativeHostProc {
+    child: Child,
+}
+
+impl NativeHostProc {
+    fn spawn(dir: &Path, allow: &str, caller: &str) -> Self {
+        let child = Command::new(nyx_bin())
+            .arg("--data-dir")
+            .arg(dir)
+            .args(["native-host", "--allow-extension", allow, "--", caller])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn native host");
+        Self { child }
+    }
+
+    fn send_raw(&mut self, payload: &[u8]) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        stdin.write_all(payload).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Option<serde_json::Value> {
+        use std::io::Read;
+        let stdout = self.child.stdout.as_mut().unwrap();
+        let mut len = [0u8; 4];
+        stdout.read_exact(&mut len).ok()?;
+        let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+        stdout.read_exact(&mut buf).ok()?;
+        Some(serde_json::from_slice(&buf).unwrap())
+    }
+
+    fn call(&mut self, id: &str, request: serde_json::Value) -> serde_json::Value {
+        let msg = json!({"id": id, "request": request}).to_string();
+        self.send_raw(msg.as_bytes());
+        let reply = self.recv().expect("native host reply");
+        assert_eq!(reply["id"], id);
+        reply
+    }
+}
+
+impl Drop for NativeHostProc {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+#[test]
+fn e2e_native_host_fill_save_and_boundaries() {
+    use nyx_cli::native_host::CHROMIUM_EXTENSION_ID;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
+    run_nyx_ok(
+        &dir,
+        &[
+            "add",
+            "GitHub",
+            "-f",
+            "username=octocat",
+            "-f",
+            "password=gh-secret-pw",
+            "-f",
+            "url=https://github.com",
+            "-f",
+            "otp=otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP",
+        ],
+        None,
+        &[],
+    );
+    run_nyx_ok(
+        &dir,
+        &[
+            "add",
+            "Bank",
+            "-f",
+            "username=me",
+            "-f",
+            "password=bank-secret-pw",
+            "-f",
+            "url=https://bank.example",
+            "-f",
+            "url_match=never",
+        ],
+        None,
+        &[],
+    );
+
+    let caller = format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/");
+    let mut host = NativeHostProc::spawn(&dir, CHROMIUM_EXTENSION_ID, &caller);
+
+    let st = host.call("1", json!({"type": "status"}));
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["result"]["unlocked"], true);
+
+    let m = host.call("2", json!({"type": "match-logins", "origin": "https://github.com/login?x=1"}));
+    let logins = m["result"]["logins"].as_array().unwrap().clone();
+    assert_eq!(logins.len(), 1, "{m}");
+    assert_eq!(logins[0]["title"], "GitHub");
+    assert_eq!(logins[0]["username"], "octocat");
+    assert_eq!(logins[0]["has_totp"], true);
+    assert!(!m.to_string().contains("gh-secret-pw"), "match results must never carry secrets");
+    let gh_id = logins[0]["item_id"].as_str().unwrap().to_string();
+
+    let f = host.call("3", json!({"type": "fill", "origin": "https://github.com", "item_id": gh_id}));
+    assert_eq!(f["result"]["password"], "gh-secret-pw", "{f}");
+    assert_eq!(f["result"]["username"], "octocat");
+    assert_eq!(f["result"]["totp"].as_str().unwrap().len(), 6);
+
+    for (i, origin) in [
+        "http://github.com",
+        "https://evil-github.com",
+        "https://github.com.evil.example",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = host.call(&format!("d{i}"), json!({"type": "fill", "origin": origin, "item_id": gh_id}));
+        assert_eq!(r["ok"], false, "{origin}: {r}");
+        assert_eq!(r["error"]["code"], "not-found", "{origin}: {r}");
+        assert!(!r.to_string().contains("gh-secret-pw"));
+    }
+
+    let bank = host.call("4", json!({"type": "match-logins", "origin": "https://bank.example"}));
+    assert_eq!(bank["result"]["logins"].as_array().unwrap().len(), 0, "never-match items must not be offered");
+
+    let saved = host.call(
+        "5",
+        json!({"type": "save", "origin": "https://example.org/signup", "username": "new-user", "password": "fresh-pw-123"}),
+    );
+    assert_eq!(saved["result"]["created"], true, "{saved}");
+    let new_id = saved["result"]["item_id"].as_str().unwrap().to_string();
+    let ex = host.call("6", json!({"type": "match-logins", "origin": "https://example.org"}));
+    assert_eq!(ex["result"]["logins"][0]["item_id"], new_id);
+
+    let hijack = host.call(
+        "7",
+        json!({"type": "save", "origin": "https://attacker.example", "username": "x", "password": "y", "item_id": gh_id}),
+    );
+    assert_eq!(hijack["error"]["code"], "not-found", "cross-origin update must be refused: {hijack}");
+    let still = host.call("8", json!({"type": "fill", "origin": "https://github.com", "item_id": gh_id}));
+    assert_eq!(still["result"]["password"], "gh-secret-pw");
+
+    let forbidden = host.call("9", json!({"type": "item-get", "query": "GitHub"}));
+    assert_eq!(forbidden["ok"], false);
+    let forbidden2 = host.call("10", json!({"type": "fill", "origin": "https://github.com", "item_id": gh_id, "vault": "main"}));
+    assert_eq!(forbidden2["ok"], false);
+
+    let pk = host.call("11", json!({"type": "passkey-candidates", "origin": "https://github.com", "rp_id": "github.com"}));
+    assert_eq!(pk["result"]["candidates"].as_array().unwrap().len(), 0, "{pk}");
+    let pk_bad = host.call("12", json!({"type": "passkey-candidates", "origin": "https://github.com", "rp_id": "com"}));
+    assert_eq!(pk_bad["error"]["code"], "bad-rpid");
+
+    let mut oversized = vec![b'a'; 70 * 1024];
+    oversized[0] = b'{';
+    {
+        let stdin = host.child.stdin.as_mut().unwrap();
+        drop(stdin.write_all(&(oversized.len() as u32).to_le_bytes()));
+        drop(stdin.write_all(&oversized));
+        drop(stdin.flush());
+    }
+    assert!(host.recv().is_none(), "oversized frame must terminate the host");
+    let status = host.child.wait().unwrap();
+    assert!(!status.success());
+
+    let mut rogue = NativeHostProc::spawn(&dir, CHROMIUM_EXTENSION_ID, "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/");
+    let rogue_status = rogue.child.wait().unwrap();
+    assert!(!rogue_status.success(), "a non-allowlisted extension must be refused");
+    assert!(rogue.recv().is_none());
+
+    let out = run_nyx(
+        &dir,
+        &["browser", "install", "chromium"],
+        None,
+        &[("HOME", tmp.path().to_str().unwrap()), ("XDG_CONFIG_HOME", "")],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let manifest = tmp.path().join(".config/chromium/NativeMessagingHosts/nyx.native_host.json");
+    let mv: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let wrapper = PathBuf::from(mv["path"].as_str().unwrap());
+    assert!(wrapper.is_absolute() && wrapper.exists());
+    let mut wrapped = NativeHostProc {
+        child: Command::new(&wrapper)
+            .arg(&caller)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    };
+    let ws = wrapped.call("w1", json!({"type": "status"}));
+    assert_eq!(ws["result"]["unlocked"], true, "{ws}");
+}
+
+#[test]
+fn e2e_native_host_passkey_create_and_get_with_prompt_approval() {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+    use data_encoding::BASE64URL_NOPAD;
+    use nyx_cli::native_host::CHROMIUM_EXTENSION_ID;
+    use sha2::Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (script, _mode, runs, _desc, _env) = write_fake_pinentry(tmp.path());
+    let script_s = script.to_str().unwrap().to_string();
+    let (_daemon, _) = init_and_unlock_device_with_env(
+        &dir,
+        "alice",
+        "main",
+        &[],
+        &[("NYX_PINENTRY", script_s.as_str())],
+    );
+    run_nyx_ok(&dir, &["approval", "prompt", "on"], None, &[]);
+
+    let caller = format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/");
+    let mut host = NativeHostProc::spawn(&dir, CHROMIUM_EXTENSION_ID, &caller);
+
+    let cdh_create = BASE64URL_NOPAD.encode(&sha2::Sha256::digest(b"{\"type\":\"webauthn.create\"}"));
+    let created = host.call(
+        "c",
+        json!({
+            "type": "passkey-create",
+            "origin": "https://login.example.com",
+            "rp_id": "example.com",
+            "rp_name": "Example",
+            "user_handle": "dXNlci0x",
+            "user_name": "alice@example.com",
+            "client_data_hash": cdh_create,
+            "algs": [-7]
+        }),
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(pinentry_run_count(&runs), 1);
+    let cred_id = created["result"]["credential_id"].as_str().unwrap().to_string();
+    let spki = BASE64URL_NOPAD
+        .decode(created["result"]["public_key_spki"].as_str().unwrap().as_bytes())
+        .unwrap();
+    assert_eq!(spki.len(), 91);
+    let auth_create = BASE64URL_NOPAD
+        .decode(created["result"]["authenticator_data"].as_str().unwrap().as_bytes())
+        .unwrap();
+    assert_eq!(&auth_create[..32], sha2::Sha256::digest(b"example.com").as_slice());
+    assert_eq!(auth_create[32] & 0x45, 0x45, "UP, UV and AT must be set");
+
+    let cands = host.call(
+        "l",
+        json!({"type": "passkey-candidates", "origin": "https://example.com", "rp_id": "example.com"}),
+    );
+    let list = cands["result"]["candidates"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{cands}");
+    assert_eq!(list[0]["credential_id"], cred_id);
+    assert_eq!(list[0]["user_name"], "alice@example.com");
+    assert!(!cands.to_string().contains("private"), "candidates must be metadata only");
+
+    let cross = host.call(
+        "x",
+        json!({"type": "passkey-candidates", "origin": "https://example.org", "rp_id": "example.com"}),
+    );
+    assert_eq!(cross["error"]["code"], "bad-rpid", "{cross}");
+
+    let challenge_hash = sha2::Sha256::digest(b"{\"type\":\"webauthn.get\"}");
+    let got = host.call(
+        "g",
+        json!({
+            "type": "passkey-get",
+            "origin": "https://example.com",
+            "rp_id": "example.com",
+            "client_data_hash": BASE64URL_NOPAD.encode(&challenge_hash),
+            "allow_ids": [cred_id]
+        }),
+    );
+    assert_eq!(got["ok"], true, "{got}");
+    assert_eq!(pinentry_run_count(&runs), 2);
+    assert_eq!(got["result"]["user_handle"], "dXNlci0x");
+    let auth = BASE64URL_NOPAD
+        .decode(got["result"]["authenticator_data"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let sig = BASE64URL_NOPAD
+        .decode(got["result"]["signature"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let mut signed = auth.clone();
+    signed.extend_from_slice(&challenge_hash);
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &spki[26..])
+        .verify(&signed, &sig)
+        .expect("assertion must verify against the SPKI returned at creation");
 }

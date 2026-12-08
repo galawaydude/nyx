@@ -32,11 +32,22 @@ const ED25519_PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 
+const P256_SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
 pub struct GeneratedPasskey {
     pub credential_id_b64: String,
     pub alg: i32,
     pub pkcs8_der: Zeroizing<Vec<u8>>,
     pub public_key_cose: Vec<u8>,
+    pub public_key_spki: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
     pub attestation_object: Vec<u8>,
 }
 
@@ -110,7 +121,7 @@ pub fn create_passkey(rp_id: &str, algs: &[i32], user_verified: bool) -> Result<
     OsRng.fill_bytes(&mut cred_id);
     let credential_id_b64 = BASE64URL_NOPAD.encode(&cred_id);
 
-    let (pkcs8_der, public_key_cose) = match chosen_alg {
+    let (pkcs8_der, public_key_cose, public_key_spki) = match chosen_alg {
         ALG_ES256 => {
             let rng = SystemRandom::new();
             let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
@@ -124,7 +135,9 @@ pub fn create_passkey(rp_id: &str, algs: &[i32], user_verified: bool) -> Result<
                 bail!("unexpected P-256 public key encoding");
             }
             let cose = encode_cose_es256(&pub_bytes[1..33], &pub_bytes[33..65])?;
-            (pkcs8, cose)
+            let mut spki = P256_SPKI_PREFIX.to_vec();
+            spki.extend_from_slice(pub_bytes);
+            (pkcs8, cose, spki)
         }
         ALG_EDDSA => {
             let mut seed = Zeroizing::new([0u8; 32]);
@@ -135,7 +148,9 @@ pub fn create_passkey(rp_id: &str, algs: &[i32], user_verified: bool) -> Result<
             pkcs8.extend_from_slice(&ED25519_PKCS8_PREFIX);
             pkcs8.extend_from_slice(&*seed);
             let cose = encode_cose_eddsa(&pk)?;
-            (pkcs8, cose)
+            let mut spki = ED25519_SPKI_PREFIX.to_vec();
+            spki.extend_from_slice(&pk);
+            (pkcs8, cose, spki)
         }
         _ => unreachable!(),
     };
@@ -149,7 +164,7 @@ pub fn create_passkey(rp_id: &str, algs: &[i32], user_verified: bool) -> Result<
         (CborValue::Text("attStmt".into()), CborValue::Map(vec![])),
         (
             CborValue::Text("authData".into()),
-            CborValue::Bytes(auth_data),
+            CborValue::Bytes(auth_data.clone()),
         ),
     ]);
     let attestation_object = cbor_encode(&attestation_val)?;
@@ -159,6 +174,8 @@ pub fn create_passkey(rp_id: &str, algs: &[i32], user_verified: bool) -> Result<
         alg: chosen_alg,
         pkcs8_der,
         public_key_cose,
+        public_key_spki,
+        authenticator_data: auth_data,
         attestation_object,
     })
 }
@@ -320,6 +337,9 @@ mod tests {
         assert_eq!(assert_auth_data[32], FLAG_UP | FLAG_BE | FLAG_BS);
         let mut signed_msg = assert_auth_data.clone();
         signed_msg.extend_from_slice(&client_data_hash);
+        assert_eq!(created.public_key_spki[..26], P256_SPKI_PREFIX);
+        assert_eq!(&created.public_key_spki[26..], sec1.as_slice());
+        assert_eq!(created.authenticator_data, auth_data);
         let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &sec1);
         verifier
             .verify(&signed_msg, &sig)
@@ -332,6 +352,8 @@ mod tests {
         let CborValue::Bytes(ref pk_bytes) = cose_ed[&-2] else {
             panic!("missing Ed25519 pubkey");
         };
+        assert_eq!(created_ed.public_key_spki[..12], ED25519_SPKI_PREFIX);
+        assert_eq!(&created_ed.public_key_spki[12..], pk_bytes.as_slice());
         let vk = VerifyingKey::from_bytes(&pk_bytes.as_slice().try_into().unwrap()).unwrap();
         let (ed_auth_data, ed_sig_bytes) =
             sign_passkey_assertion(rp_id, ALG_EDDSA, &created_ed.pkcs8_der, &client_data_hash, true)
