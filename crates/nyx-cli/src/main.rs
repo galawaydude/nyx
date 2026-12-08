@@ -327,6 +327,8 @@ enum RemoteCmd {
         url: String,
         #[arg(long)]
         allow_insecure_loopback: bool,
+        #[arg(long)]
+        allow_private: bool,
     },
 }
 
@@ -1386,6 +1388,7 @@ async fn main() -> Result<()> {
                 name,
                 url,
                 allow_insecure_loopback,
+                allow_private,
             } => {
                 let token = match std::env::var("NYX_REMOTE_TOKEN") {
                     Ok(t) if !t.is_empty() => Zeroizing::new(t),
@@ -1398,6 +1401,7 @@ async fn main() -> Result<()> {
                         url,
                         token,
                         allow_insecure_loopback,
+                        allow_private,
                     },
                     true,
                 )

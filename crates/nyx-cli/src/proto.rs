@@ -220,6 +220,8 @@ pub enum DaemonRequest {
         token: Zeroizing<String>,
         #[serde(default)]
         allow_insecure_loopback: bool,
+        #[serde(default)]
+        allow_private: bool,
     },
     SyncPeer {
         vault: Option<String>,
@@ -436,12 +438,14 @@ impl fmt::Debug for DaemonRequest {
                 url,
                 token: _,
                 allow_insecure_loopback,
+                allow_private,
             } => f
                 .debug_struct("RemoteAdd")
                 .field("name", name)
                 .field("url", url)
                 .field("token", &REDACTED)
                 .field("allow_insecure_loopback", allow_insecure_loopback)
+                .field("allow_private", allow_private)
                 .finish(),
             Self::SyncPeer {
                 vault,

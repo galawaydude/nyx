@@ -754,6 +754,7 @@ fn daemon_request_debug_redacts() {
             url: "https://example.invalid".into(),
             token: Zeroizing::new(secrets[5].into()),
             allow_insecure_loopback: false,
+            allow_private: false,
         },
     ];
 
@@ -1611,4 +1612,370 @@ fn e2e_remote_add_sync_exit_codes_and_auto_rotate() {
 
     server.stop();
     server2.stop();
+}
+
+#[test]
+fn pair_join_lock_mid_flight_preserves_existing_local_vaults() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("alice");
+    let dir_b = tmp.path().join("bob");
+
+    let addr_a = free_loopback_addr().to_string();
+    let (_daemon_a, _) = init_and_unlock_device(&dir_a, "alice", "shared", &[&addr_a]);
+    let (_daemon_b, _) = init_and_unlock_device(&dir_b, "bob", "bob-local", &[]);
+
+    // Bob creates a valuable local-only secret before joining Alice's vault.
+    run_nyx_ok(
+        &dir_b,
+        &["add", "keep-this-local", "-f", "password=do-not-delete-me"],
+        None,
+        &[],
+    );
+
+    let ds_a = DeviceStore::new(&dir_a).unwrap();
+    let (_, _, st_a, _, _) = ds_a.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    let shared_vid = st_a.default_vault.unwrap();
+
+    let ds_b = DeviceStore::new(&dir_b).unwrap();
+    let (_, _, st_b, _, _) = ds_b.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    let bob_local_vid = st_b.default_vault.unwrap();
+    assert_ne!(shared_vid, bob_local_vid);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // Start pairing offer on Alice via IPC.
+        let offer_resp = send_daemon_request(
+            &dir_a,
+            &DaemonRequest::PairStart {
+                vault: Some("shared".into()),
+                role: "editor".into(),
+                listen_addr: Some("127.0.0.1:0".into()),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let (code, pair_addr, approver_fp) = match offer_resp {
+            DaemonResponse::PairOffer {
+                code,
+                addrs,
+                approver_fp,
+                ..
+            } => (code, addrs[0].clone(), approver_fp),
+            other => panic!("expected PairOffer, got {other:?}"),
+        };
+
+        // Start a deterministic TCP proxy between Bob and Alice: once Alice has appended
+        // the `Add` frame (members.log has 2 frames) and starts streaming Welcome, pause
+        // Server->Client until we lock Bob's daemon, then flush the Welcome bytes.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap().to_string();
+        let ready_to_lock = Arc::new(tokio::sync::Notify::new());
+        let lock_done = Arc::new(tokio::sync::Notify::new());
+        let ready_bg = ready_to_lock.clone();
+        let lock_bg = lock_done.clone();
+        let dir_a_proxy = dir_a.clone();
+        let pair_addr_bg = pair_addr.clone();
+
+        let proxy_task = tokio::spawn(async move {
+            let (client_sock, _) = proxy_listener.accept().await.unwrap();
+            let server_sock = TcpStream::connect(&pair_addr_bg).await.unwrap();
+            let (mut c_r, mut c_w) = client_sock.into_split();
+            let (mut s_r, mut s_w) = server_sock.into_split();
+
+            let c2s = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut c_r, &mut s_w).await;
+                let _ = s_w.shutdown().await;
+            });
+
+            let store_a = VaultStore::open(&dir_a_proxy, shared_vid).unwrap();
+            let mut paused_once = false;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match s_r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                if !paused_once
+                    && store_a
+                        .read_member_frames()
+                        .map(|mf| mf.len() >= 2)
+                        .unwrap_or(false)
+                {
+                    paused_once = true;
+                    ready_bg.notify_one();
+                    lock_bg.notified().await;
+                }
+                if c_w.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+                let _ = c_w.flush().await;
+            }
+            let _ = c_w.shutdown().await;
+            let _ = c2s.await;
+        });
+
+        let dir_a_wait = dir_a.clone();
+        let wait_task = tokio::spawn(async move {
+            send_daemon_request(&dir_a_wait, &DaemonRequest::PairWait, false).await
+        });
+
+        let dir_b_join = dir_b.clone();
+        let join_task = tokio::spawn(async move {
+            send_daemon_request(
+                &dir_b_join,
+                &DaemonRequest::PairJoin {
+                    addr: proxy_addr,
+                    code: Zeroizing::new(code),
+                    expect_fp: Some(approver_fp),
+                },
+                false,
+            )
+            .await
+        });
+
+        // Wait until Alice has appended Add and is streaming Welcome, then lock Bob mid-flight!
+        ready_to_lock.notified().await;
+        let lock_resp = send_daemon_request(&dir_b, &DaemonRequest::Lock, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(lock_resp, DaemonResponse::Ok { .. }),
+            "expected Bob Lock Ok, got {lock_resp:?}"
+        );
+        lock_done.notify_one();
+
+        let join_resp = join_task.await.unwrap().unwrap();
+        assert!(
+            matches!(join_resp, DaemonResponse::Error { ref code, .. } if code == "locked"),
+            "expected PairJoin to return locked error, got {join_resp:?}"
+        );
+        let _ = wait_task.await;
+        let _ = proxy_task.await;
+    });
+
+    // Critical assertion (High #1):
+    // 1. The newly installed `shared` vault dir MUST have been cleaned up.
+    assert!(
+        !dir_b.join("vaults").join(shared_vid.to_hex()).exists(),
+        "aborted join vault dir should have been removed"
+    );
+    // 2. Bob's pre-existing `bob-local` vault dir MUST still exist intact!
+    assert!(
+        dir_b.join("vaults").join(bob_local_vid.to_hex()).exists(),
+        "locking during PairJoin must NEVER delete pre-existing local vaults!"
+    );
+
+    // Re-unlock Bob and verify his local secret is 100% intact.
+    run_nyx_ok(
+        &dir_b,
+        &["unlock", "--passphrase-stdin"],
+        Some(&format!("{TEST_PASSPHRASE}\n")),
+        &[],
+    );
+    let got = run_nyx_ok(
+        &dir_b,
+        &["show", "keep-this-local", "--vault", "bob-local", "--reveal"],
+        None,
+        &[],
+    );
+    assert!(
+        got.contains("do-not-delete-me"),
+        "expected Bob's local secret to survive locked PairJoin, got:\n{got}"
+    );
+}
+
+#[test]
+fn pair_saves_sync_listen_addrs_and_sync_peer_without_addr_succeeds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("alice");
+    let dir_b = tmp.path().join("bob");
+
+    let sync_addr_a = free_loopback_addr();
+    let sync_addr_b = free_loopback_addr();
+    let addr_a_str = sync_addr_a.to_string();
+    let addr_b_str = sync_addr_b.to_string();
+
+    let (_daemon_a, _) = init_and_unlock_device(&dir_a, "alice", "shared", &[&addr_a_str]);
+    let (_daemon_b, _) = init_and_unlock_device(&dir_b, "bob", "bob-local", &[&addr_b_str]);
+
+    // Pair Bob into Alice's `shared` vault using an ephemeral pairing port (distinct from sync_addr_a).
+    let mut pair_child = Command::new(nyx_bin())
+        .arg("--data-dir")
+        .arg(&dir_a)
+        .args([
+            "pair",
+            "start",
+            "--vault",
+            "shared",
+            "--role",
+            "editor",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pair start");
+
+    let stdout_pipe = pair_child.stdout.take().unwrap();
+    let (pair_addr, pair_code, approver_fp, _) = parse_pair_offer_from_lines(stdout_pipe);
+    let pair_port: u16 = pair_addr.rsplit_once(':').unwrap().1.parse().unwrap();
+    assert_ne!(
+        pair_port,
+        sync_addr_a.port(),
+        "ephemeral pairing port must differ from Alice's sync listener port"
+    );
+
+    run_nyx_ok(
+        &dir_b,
+        &["pair", "join", &pair_addr, &pair_code, "--expect-fp", &approver_fp],
+        None,
+        &[],
+    );
+    let pair_status = pair_child.wait().expect("wait pair start");
+    assert!(pair_status.success(), "pair start must exit 0 after join");
+
+    // Verify Bob stored Alice's live sync port (NOT the now-closed ephemeral pairing port),
+    // and Alice stored Bob's live sync port!
+    let ds_a = DeviceStore::new(&dir_a).unwrap();
+    let (_, id_a, st_a, _, _) = ds_a.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    let ds_b = DeviceStore::new(&dir_b).unwrap();
+    let (_, id_b, st_b, _, _) = ds_b.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+
+    let alice_entry_on_bob = st_b
+        .peers
+        .get(&id_a.net_id())
+        .expect("Bob must have PeerEntry for Alice");
+    assert!(
+        alice_entry_on_bob
+            .addrs
+            .iter()
+            .any(|a| a.port == sync_addr_a.port()),
+        "Bob must store Alice's sync port {}, got {:?}",
+        sync_addr_a.port(),
+        alice_entry_on_bob.addrs
+    );
+    assert!(
+        !alice_entry_on_bob.addrs.iter().any(|a| a.port == pair_port),
+        "Bob must NOT store Alice's closed ephemeral pairing port {pair_port}"
+    );
+
+    let bob_entry_on_alice = st_a
+        .peers
+        .get(&id_b.net_id())
+        .expect("Alice must have PeerEntry for Bob");
+    assert!(
+        bob_entry_on_alice
+            .addrs
+            .iter()
+            .any(|a| a.port == sync_addr_b.port()),
+        "Alice must store Bob's sync port {}, got {:?}",
+        sync_addr_b.port(),
+        bob_entry_on_alice.addrs
+    );
+
+    // Alice adds a post-pairing secret; Bob syncs with NO address argument!
+    run_nyx_ok(
+        &dir_a,
+        &["add", "after-pair-a", "--vault", "shared", "-f", "password=from-alice-sync"],
+        None,
+        &[],
+    );
+    run_nyx_ok(&dir_b, &["sync", "peer", "--vault", "shared"], None, &[]);
+    let got_on_bob = run_nyx_ok(
+        &dir_b,
+        &["show", "after-pair-a", "--vault", "shared", "--reveal"],
+        None,
+        &[],
+    );
+    assert!(got_on_bob.contains("from-alice-sync"));
+
+    // Bob adds a post-pairing secret; Alice syncs with NO address argument!
+    run_nyx_ok(
+        &dir_b,
+        &["add", "after-pair-b", "--vault", "shared", "-f", "password=from-bob-sync"],
+        None,
+        &[],
+    );
+    run_nyx_ok(&dir_a, &["sync", "peer", "--vault", "shared"], None, &[]);
+    let got_on_alice = run_nyx_ok(
+        &dir_a,
+        &["show", "after-pair-b", "--vault", "shared", "--reveal"],
+        None,
+        &[],
+    );
+    assert!(got_on_alice.contains("from-bob-sync"));
+}
+
+#[test]
+fn unlock_fallback_past_corrupt_newer_state_preserves_newer_vault_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "v1", &[]);
+
+    // Snapshot the intact state file before v2 exists (simulating crash where older state
+    // survives alongside a torn/corrupt newer state file written after v2 was created).
+    let ds = DeviceStore::new(&dir).unwrap();
+    let (_, _, _, gen_before_v2, _) = ds.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    let old_state_path = dir
+        .join("device")
+        .join(format!("state-{gen_before_v2}.sealed"));
+    let old_state_bytes = std::fs::read(&old_state_path).unwrap();
+
+    // Create a second vault v2 (advancing device state to a newer generation) and add a secret.
+    run_nyx_ok(&dir, &["vault", "create", "v2"], None, &[]);
+    run_nyx_ok(
+        &dir,
+        &["add", "v2-secret", "--vault", "v2", "-f", "password=keep-v2-safe"],
+        None,
+        &[],
+    );
+    run_nyx_ok(&dir, &["lock"], None, &[]);
+
+    let (_, _, st_latest, latest_gen, _) = ds.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    assert!(latest_gen > gen_before_v2);
+    let v2_vid = *st_latest
+        .vault_names
+        .iter()
+        .find(|(_, name)| name.as_str() == "v2")
+        .map(|(vid, _)| vid)
+        .expect("v2 vault must exist in latest state");
+    let v2_dir = dir.join("vaults").join(v2_vid.to_hex());
+    assert!(v2_dir.exists());
+
+    // Also create a leftover staging directory to verify staging cleanup still runs.
+    let stale_staging = dir.join("vaults").join(".tmp-abandoned-deadbeef");
+    std::fs::create_dir_all(&stale_staging).unwrap();
+
+    // Restore older state file and corrupt newest state file so unlock falls back to gen_before_v2.
+    std::fs::write(&old_state_path, &old_state_bytes).unwrap();
+    let newest_state_path = dir
+        .join("device")
+        .join(format!("state-{latest_gen}.sealed"));
+    assert!(newest_state_path.exists());
+    std::fs::write(&newest_state_path, b"corrupted-newest-state-file").unwrap();
+
+    // Unlock must succeed via fallback, remove `.tmp-*`, and PRESERVE `vaults/<v2>`.
+    run_nyx_ok(
+        &dir,
+        &["unlock", "--passphrase-stdin"],
+        Some(&format!("{TEST_PASSPHRASE}\n")),
+        &[],
+    );
+    assert!(
+        !stale_staging.exists(),
+        "stale .tmp-* staging dir should still be cleaned up on fallback unlock"
+    );
+    assert!(
+        v2_dir.exists(),
+        "fallback unlock past a corrupt newer state generation must NEVER delete newer vault dir {}",
+        v2_dir.display()
+    );
 }

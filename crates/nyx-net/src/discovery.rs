@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -30,6 +30,9 @@ pub const LAN_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 78, 88);
 pub const LAN_MULTICAST_PORT: u16 = 47474;
 pub const LAN_BEACON_INTERVAL: Duration = Duration::from_secs(30);
 pub const LAN_DIAL_COOLDOWN: Duration = Duration::from_secs(60);
+pub const LAN_PACKET_RATE_WINDOW: Duration = Duration::from_secs(10);
+pub const LAN_PACKET_RATE_MAX: u32 = 8;
+pub const LAN_MAX_CONCURRENT_DIALS: usize = 4;
 pub const LAN_BEACON_VERSION: u8 = 1;
 pub const LAN_MAX_VAULTS_PER_PACKET: usize = 4;
 pub const LAN_NONCE_LEN: usize = 16;
@@ -40,6 +43,17 @@ const BEACON_HEADER_LEN: usize = 1 + 2 + LAN_NONCE_LEN;
 /// Additional provider method required to advertise and verify LAN discovery beacons.
 pub trait LanDiscoveryProvider: SyncVaultProvider {
     fn unlocked_vault_epoch_keys(&self) -> Result<Vec<(VaultId, Zeroizing<[u8; 32]>)>>;
+
+    /// Pre-derived `(VaultId, discovery_key)` pairs (`derive_discovery_key(epoch_key, vid)`).
+    /// Daemon implementations should serve this from an in-memory cache without taking the
+    /// global daemon mutex, reading vault logs from disk, or performing KEM decapsulation.
+    fn unlocked_vault_discovery_keys(&self) -> Result<Vec<(VaultId, Zeroizing<[u8; 32]>)>> {
+        Ok(self
+            .unlocked_vault_epoch_keys()?
+            .into_iter()
+            .map(|(vid, ek)| (vid, derive_discovery_key(&ek, vid)))
+            .collect())
+    }
 }
 
 /// Derive the per-vault LAN discovery key `K = derive_key_parts("nyx/v2/lan-discovery", &[epoch_key, &vault_id.0])`.
@@ -61,11 +75,24 @@ pub fn compute_beacon_tag(key: &[u8; 32], nonce: &[u8; 16], tcp_port: u16) -> [u
     tag
 }
 
-/// Encode a LAN discovery beacon packet containing 1..=4 vault HMAC tags.
+/// Encode a LAN discovery beacon packet containing 1..=4 vault HMAC tags from raw epoch keys.
 pub fn encode_beacon(
     tcp_port: u16,
     nonce: [u8; 16],
     vaults: &[(VaultId, [u8; 32])],
+) -> Result<Vec<u8>> {
+    let derived: Vec<(VaultId, Zeroizing<[u8; 32]>)> = vaults
+        .iter()
+        .map(|&(vid, ref ek)| (vid, derive_discovery_key(ek, vid)))
+        .collect();
+    encode_beacon_from_discovery_keys(tcp_port, nonce, &derived)
+}
+
+/// Encode a LAN discovery beacon packet from pre-derived `(VaultId, discovery_key)` pairs.
+pub fn encode_beacon_from_discovery_keys(
+    tcp_port: u16,
+    nonce: [u8; 16],
+    vaults: &[(VaultId, Zeroizing<[u8; 32]>)],
 ) -> Result<Vec<u8>> {
     if tcp_port == 0 {
         return Err(NetError::InvalidState(
@@ -81,9 +108,9 @@ pub fn encode_beacon(
     out.push(LAN_BEACON_VERSION);
     out.extend_from_slice(&tcp_port.to_be_bytes());
     out.extend_from_slice(&nonce);
-    for &(vid, ref epoch_key) in vaults {
-        let k = derive_discovery_key(epoch_key, vid);
-        let tag = compute_beacon_tag(&k, &nonce, tcp_port);
+    for (vid, disc_key) in vaults {
+        let _ = vid;
+        let tag = compute_beacon_tag(disc_key, &nonce, tcp_port);
         out.extend_from_slice(&tag);
     }
     Ok(out)
@@ -132,15 +159,74 @@ pub fn match_beacon_tags(
     decoded: &DecodedBeacon,
     local_vaults: &[(VaultId, Zeroizing<[u8; 32]>)],
 ) -> Vec<VaultId> {
+    let derived: Vec<(VaultId, Zeroizing<[u8; 32]>)> = local_vaults
+        .iter()
+        .map(|(vid, ek)| (*vid, derive_discovery_key(ek, *vid)))
+        .collect();
+    match_beacon_discovery_tags(decoded, &derived)
+}
+
+/// Match decoded beacon tags against pre-derived `(VaultId, discovery_key)` pairs in constant time.
+pub fn match_beacon_discovery_tags(
+    decoded: &DecodedBeacon,
+    local_discovery_keys: &[(VaultId, Zeroizing<[u8; 32]>)],
+) -> Vec<VaultId> {
     let mut matched = Vec::new();
-    for (vid, epoch_key) in local_vaults {
-        let k = derive_discovery_key(epoch_key, *vid);
-        let expected = compute_beacon_tag(&k, &decoded.nonce, decoded.tcp_port);
+    for (vid, disc_key) in local_discovery_keys {
+        let expected = compute_beacon_tag(disc_key, &decoded.nonce, decoded.tcp_port);
         if decoded.tags.iter().any(|tag| ct_eq(tag, &expected)) {
             matched.push(*vid);
         }
     }
     matched
+}
+
+/// Bounded per-source-IP UDP packet rate limiter enforced before decoding or key lookup.
+#[derive(Debug)]
+pub struct LanPacketRateLimiter {
+    window: Duration,
+    max_packets: u32,
+    max_entries: usize,
+    sources: HashMap<IpAddr, (Instant, u32)>,
+}
+
+impl LanPacketRateLimiter {
+    pub fn new(window: Duration, max_packets: u32) -> Self {
+        Self {
+            window,
+            max_packets: max_packets.max(1),
+            max_entries: LAN_MAX_COOLDOWN_ENTRIES,
+            sources: HashMap::new(),
+        }
+    }
+
+    pub fn allow(&mut self, src_ip: IpAddr, now: Instant) -> bool {
+        let ip = src_ip.to_canonical();
+        let window = self.window;
+        if let Some((start, count)) = self.sources.get_mut(&ip) {
+            if now.saturating_duration_since(*start) >= window {
+                *start = now;
+                *count = 1;
+                return true;
+            }
+            if *count >= self.max_packets {
+                return false;
+            }
+            *count += 1;
+            return true;
+        }
+        if self.sources.len() >= self.max_entries {
+            self.sources
+                .retain(|_, (start, _)| now.saturating_duration_since(*start) < window);
+            if self.sources.len() >= self.max_entries
+                && let Some((&oldest_ip, _)) = self.sources.iter().min_by_key(|(_, (s, _))| *s)
+            {
+                self.sources.remove(&oldest_ip);
+            }
+        }
+        self.sources.insert(ip, (now, 1));
+        true
+    }
 }
 
 /// Bounded per-source dial cooldown tracker (max 1024 entries, 60s default cooldown).
@@ -210,14 +296,30 @@ pub async fn process_beacon_packet<P: LanDiscoveryProvider>(
     cooldown: Arc<Mutex<LanCooldownTracker>>,
     limits: NetLimits,
 ) -> Result<Vec<VaultId>> {
+    let Some((target, matched)) =
+        verify_beacon_for_dial(packet, src_ip, provider.as_ref(), &cooldown)?
+    else {
+        return Ok(Vec::new());
+    };
+
+    dial_matched_vaults(target, &matched, identity, allow_set, provider, limits).await?;
+    Ok(matched)
+}
+
+fn verify_beacon_for_dial<P: LanDiscoveryProvider>(
+    packet: &[u8],
+    src_ip: IpAddr,
+    provider: &P,
+    cooldown: &Mutex<LanCooldownTracker>,
+) -> Result<Option<(SocketAddr, Vec<VaultId>)>> {
     let decoded = decode_beacon(packet)?;
-    let local_vaults = provider.unlocked_vault_epoch_keys()?;
-    if local_vaults.is_empty() {
-        return Ok(Vec::new());
+    let local_keys = provider.unlocked_vault_discovery_keys()?;
+    if local_keys.is_empty() {
+        return Ok(None);
     }
-    let matched = match_beacon_tags(&decoded, &local_vaults);
+    let matched = match_beacon_discovery_tags(&decoded, &local_keys);
     if matched.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
 
     let allowed = {
@@ -227,11 +329,20 @@ pub async fn process_beacon_packet<P: LanDiscoveryProvider>(
         guard.should_dial(src_ip, Instant::now())
     };
     if !allowed {
-        return Ok(Vec::new());
+        return Ok(None);
     }
+    Ok(Some((SocketAddr::new(src_ip, decoded.tcp_port), matched)))
+}
 
-    let target = SocketAddr::new(src_ip, decoded.tcp_port);
-    for &vid in &matched {
+async fn dial_matched_vaults<P: LanDiscoveryProvider>(
+    target: SocketAddr,
+    matched: &[VaultId],
+    identity: Arc<DeviceIdentity>,
+    allow_set: SyncAllowSet,
+    provider: Arc<P>,
+    limits: NetLimits,
+) -> Result<()> {
+    for &vid in matched {
         let Some(mut ctx) = provider.open_vault(vid)? else {
             continue;
         };
@@ -253,8 +364,7 @@ pub async fn process_beacon_packet<P: LanDiscoveryProvider>(
             ));
         }
     }
-
-    Ok(matched)
+    Ok(())
 }
 
 /// Start LAN UDP multicast discovery on `239.255.78.88:47474` (every 30s).
@@ -316,17 +426,17 @@ pub async fn spawn_lan_discovery_on<P: LanDiscoveryProvider>(
                     if sync_tcp_port == 0 {
                         continue;
                     }
-                    if let Ok(keys) = s_prov.unlocked_vault_epoch_keys() {
+                    if let Ok(keys) = s_prov.unlocked_vault_discovery_keys() {
                         if keys.is_empty() {
                             continue;
                         }
-                        let mut batch = Vec::with_capacity(LAN_MAX_VAULTS_PER_PACKET);
-                        for (vid, ek) in keys.into_iter().take(LAN_MAX_VAULTS_PER_PACKET) {
-                            batch.push((vid, *ek));
-                        }
+                        let batch: Vec<(VaultId, Zeroizing<[u8; 32]>)> =
+                            keys.into_iter().take(LAN_MAX_VAULTS_PER_PACKET).collect();
                         let mut nonce = [0u8; 16];
                         OsRng.fill_bytes(&mut nonce);
-                        if let Ok(pkt) = encode_beacon(sync_tcp_port, nonce, &batch) {
+                        if let Ok(pkt) =
+                            encode_beacon_from_discovery_keys(sync_tcp_port, nonce, &batch)
+                        {
                             drop(send_sock.send_to(&pkt, mcast_target).await);
                         }
                     }
@@ -336,8 +446,11 @@ pub async fn spawn_lan_discovery_on<P: LanDiscoveryProvider>(
     });
 
     let cooldown = Arc::new(Mutex::new(LanCooldownTracker::new(LAN_DIAL_COOLDOWN)));
+    let dial_slots = Arc::new(Semaphore::new(LAN_MAX_CONCURRENT_DIALS));
     let receiver_task = tokio::spawn(async move {
         let mut buf = [0u8; 256];
+        let mut pkt_limiter =
+            LanPacketRateLimiter::new(LAN_PACKET_RATE_WINDOW, LAN_PACKET_RATE_MAX);
         loop {
             tokio::select! {
                 _ = r_shutdown.notified() => break,
@@ -346,14 +459,27 @@ pub async fn spawn_lan_discovery_on<P: LanDiscoveryProvider>(
                         Ok(pair) => pair,
                         Err(_) => break,
                     };
-                    let pkt = buf[..n].to_vec();
+                    // Rate-limit per source IP before any packet decode, key lookup, or task spawn.
+                    if !pkt_limiter.allow(src.ip(), Instant::now()) {
+                        continue;
+                    }
+                    // Verify beacon tag inline in the single receiver task using cached discovery keys.
+                    let Ok(Some((target, matched))) =
+                        verify_beacon_for_dial(&buf[..n], src.ip(), provider.as_ref(), &cooldown)
+                    else {
+                        continue;
+                    };
+                    // Only spawn bounded outbound sync dials after valid HMAC verification & cooldown.
+                    let Ok(permit) = dial_slots.clone().try_acquire_owned() else {
+                        continue;
+                    };
                     let id = identity.clone();
                     let allow = allow_set.clone();
                     let prov = provider.clone();
-                    let cd = cooldown.clone();
                     let lim = limits.clone();
                     tokio::spawn(async move {
-                        drop(process_beacon_packet(&pkt, src.ip(), id, allow, prov, cd, lim).await);
+                        let _permit = permit;
+                        drop(dial_matched_vaults(target, &matched, id, allow, prov, lim).await);
                     });
                 }
             }
@@ -415,5 +541,29 @@ mod tests {
             tracker.should_dial(flood_ip, t0 + Duration::from_secs(61));
         }
         assert!(tracker.last_dial.len() <= LAN_MAX_COOLDOWN_ENTRIES);
+    }
+
+    #[test]
+    fn packet_rate_limiter_enforces_window_and_bounded_entries() {
+        let mut limiter = LanPacketRateLimiter::new(LAN_PACKET_RATE_WINDOW, LAN_PACKET_RATE_MAX);
+        let t0 = Instant::now();
+        let attacker = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+        for _ in 0..LAN_PACKET_RATE_MAX {
+            assert!(limiter.allow(attacker, t0));
+        }
+        assert!(!limiter.allow(attacker, t0 + Duration::from_secs(1)));
+        // Other source IP is unaffected.
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100));
+        assert!(limiter.allow(peer, t0 + Duration::from_secs(1)));
+        // Window resets after LAN_PACKET_RATE_WINDOW.
+        assert!(limiter.allow(attacker, t0 + LAN_PACKET_RATE_WINDOW));
+
+        // Spoofed-IP flood stays strictly bounded by LAN_MAX_COOLDOWN_ENTRIES.
+        let t1 = t0 + Duration::from_secs(20);
+        for i in 0..2500u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a01_0000 + i));
+            limiter.allow(ip, t1);
+        }
+        assert!(limiter.sources.len() <= LAN_MAX_COOLDOWN_ENTRIES);
     }
 }

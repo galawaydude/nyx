@@ -34,6 +34,7 @@ pub struct HttpRemoteConfig {
     pub base_url: String,
     pub token: Zeroizing<String>,
     pub allow_http_loopback: bool,
+    pub allow_private: bool,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub retry_delays: [Duration; 3],
@@ -45,6 +46,7 @@ impl std::fmt::Debug for HttpRemoteConfig {
             .field("base_url", &self.base_url)
             .field("token", &"[REDACTED]")
             .field("allow_http_loopback", &self.allow_http_loopback)
+            .field("allow_private", &self.allow_private)
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .finish()
@@ -57,6 +59,7 @@ impl HttpRemoteConfig {
             base_url: base_url.into(),
             token: Zeroizing::new(token.into()),
             allow_http_loopback: false,
+            allow_private: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             retry_delays: DEFAULT_RETRY_DELAYS,
@@ -67,11 +70,30 @@ impl HttpRemoteConfig {
         self.allow_http_loopback = allow;
         self
     }
+
+    pub fn with_allow_private(mut self, allow: bool) -> Self {
+        self.allow_private = allow;
+        self
+    }
 }
 
 /// Return `true` if `ip` (after `to_canonical()`) is in a blocked private, link-local, CGNAT,
-/// unspecified, multicast, documentation, benchmarking, reserved, or disallowed loopback range.
+/// unspecified, multicast, documentation, benchmarking, reserved, IPv6 tunnel (6to4/Teredo/NAT64),
+/// or disallowed loopback range.
 pub fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    is_disallowed_ip_with_policy(ip, allow_loopback, false)
+}
+
+/// Return `true` if `ip` is disallowed under SSRF policy. When `allow_private` is `true`,
+/// RFC 1918 IPv4, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) are permitted (for LAN
+/// remotes), while link-local/IMDS (`169.254.0.0/16`, `fe80::/10`), unspecified, multicast,
+/// loopback (unless `allow_loopback`), and deprecated IPv6 transition tunnels (6to4 `2002::/16`,
+/// Teredo `2001:0000::/32`, NAT64 `64:ff9b::/96`) remain strictly blocked.
+pub fn is_disallowed_ip_with_policy(
+    ip: IpAddr,
+    allow_loopback: bool,
+    allow_private: bool,
+) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
             if v4.is_loopback() {
@@ -84,10 +106,13 @@ pub fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             let is_reserved = o[0] >= 240; // 240.0.0.0/4
             let is_this_net = o[0] == 0; // 0.0.0.0/8
 
+            let is_private_lan = v4.is_private() || is_cgnat;
+            if is_private_lan {
+                return !allow_private;
+            }
+
             is_this_net
-                || v4.is_private()
                 || v4.is_link_local()
-                || is_cgnat
                 || v4.is_unspecified()
                 || v4.is_multicast()
                 || v4.is_broadcast()
@@ -107,15 +132,22 @@ pub fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             let is_doc = s[0] == 0x2001 && s[1] == 0x0db8; // 2001:db8::/32
             let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0; // 100::/64
             let is_nat64 = s[0] == 0x0064 && s[1] == 0xff9b && s[2] <= 1; // 64:ff9b::/96 & /48
+            let is_6to4 = s[0] == 0x2002; // 2002::/16 (embeds IPv4 in s[1..=2], deprecated RFC 7526)
+            let is_teredo = s[0] == 0x2001 && s[1] == 0x0000; // 2001:0000::/32 (embeds obfuscated IPv4)
+
+            if is_ula {
+                return !allow_private;
+            }
 
             v6.is_unspecified()
                 || v6.is_multicast()
-                || is_ula
                 || is_link_local
                 || is_site_local
                 || is_doc
                 || is_discard
                 || is_nat64
+                || is_6to4
+                || is_teredo
         }
     }
 }
@@ -241,7 +273,11 @@ impl HttpObjectStore {
                         "plain HTTP is restricted strictly to loopback addresses".into(),
                     ));
                 }
-                if is_disallowed_ip(ip, config.allow_http_loopback) {
+                if is_disallowed_ip_with_policy(
+                    ip,
+                    config.allow_http_loopback,
+                    config.allow_private,
+                ) {
                     return Err(NetError::InvalidUrl(format!(
                         "remote IP {ip} is disallowed by SSRF policy"
                     )));
@@ -254,7 +290,11 @@ impl HttpObjectStore {
                         "plain HTTP is restricted strictly to loopback addresses".into(),
                     ));
                 }
-                if is_disallowed_ip(ip, config.allow_http_loopback) {
+                if is_disallowed_ip_with_policy(
+                    ip,
+                    config.allow_http_loopback,
+                    config.allow_private,
+                ) {
                     return Err(NetError::InvalidUrl(format!(
                         "remote IP {ip} is disallowed by SSRF policy"
                     )));
@@ -277,7 +317,11 @@ impl HttpObjectStore {
                             sa.ip()
                         )));
                     }
-                    if is_disallowed_ip(sa.ip(), config.allow_http_loopback) {
+                    if is_disallowed_ip_with_policy(
+                        sa.ip(),
+                        config.allow_http_loopback,
+                        config.allow_private,
+                    ) {
                         return Err(NetError::InvalidUrl(format!(
                             "resolved remote IP {} is disallowed by SSRF policy",
                             sa.ip()
@@ -616,6 +660,51 @@ mod tests {
         assert!(is_disallowed_ip("fc00::1".parse().unwrap(), true));
         assert!(is_disallowed_ip("fe80::1".parse().unwrap(), true));
         assert!(!is_disallowed_ip("93.184.216.34".parse().unwrap(), false));
+    }
+
+    #[test]
+    fn ssrf_blocks_6to4_teredo_and_supports_allow_private_override() {
+        // IPv6 6to4 (2002::/16) and Teredo (2001:0000::/32) are always blocked, even with
+        // allow_loopback=true and allow_private=true.
+        for ip_str in [
+            "2002:c0a8:0101::1",
+            "2002:a9fe:a9fe::1",
+            "2002:5db8:d822::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        ] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(
+                is_disallowed_ip_with_policy(ip, true, true),
+                "expected tunnel IP {ip_str} to remain blocked"
+            );
+        }
+
+        // Private RFC 1918 / CGNAT / IPv6 ULA are blocked by default, allowed with allow_private=true.
+        for ip_str in ["192.168.1.50", "10.0.0.5", "172.16.0.10", "100.64.1.2", "fc00::1"] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(is_disallowed_ip_with_policy(ip, false, false));
+            assert!(
+                !is_disallowed_ip_with_policy(ip, false, true),
+                "expected LAN IP {ip_str} to be allowed when allow_private=true"
+            );
+        }
+
+        // Link-local / cloud IMDS and loopback stay blocked even with allow_private=true!
+        assert!(is_disallowed_ip_with_policy(
+            "169.254.169.254".parse().unwrap(),
+            false,
+            true
+        ));
+        assert!(is_disallowed_ip_with_policy(
+            "fe80::1".parse().unwrap(),
+            false,
+            true
+        ));
+        assert!(is_disallowed_ip_with_policy(
+            "127.0.0.1".parse().unwrap(),
+            false,
+            true
+        ));
     }
 
     #[test]

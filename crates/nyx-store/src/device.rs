@@ -109,6 +109,9 @@ impl PeerEntry {
 pub struct RemoteConfig {
     pub url: String,
     pub token: String,
+    /// Explicitly allow private RFC 1918 / CGNAT / IPv6 ULA targets (e.g. a LAN NAS).
+    #[serde(default)]
+    pub allow_private: bool,
 }
 
 impl std::fmt::Debug for RemoteConfig {
@@ -116,6 +119,7 @@ impl std::fmt::Debug for RemoteConfig {
         f.debug_struct("RemoteConfig")
             .field("url", &self.url)
             .field("token", &"[REDACTED]")
+            .field("allow_private", &self.allow_private)
             .finish()
     }
 }
@@ -145,6 +149,19 @@ pub struct DeviceStatePayload {
 pub struct DeviceStore {
     root_dir: PathBuf,
     device_dir: PathBuf,
+}
+
+/// Result of unlocking `DeviceStore`, including whether a corrupt newer state generation was
+/// skipped during fallback.
+pub struct UnlockOutcome {
+    pub device_root: LockedSecret<32>,
+    pub identity: DeviceIdentity,
+    pub state: DeviceStatePayload,
+    pub generation: u64,
+    pub passphrase_slot: PassphraseSealed,
+    /// `true` when an on-disk `state-<g>.sealed` with `g > generation` existed but failed
+    /// validation/decryption, forcing fallback to an older committed generation.
+    pub fell_back_past_newer_state: bool,
 }
 
 impl DeviceStore {
@@ -216,12 +233,25 @@ impl DeviceStore {
         &self,
         passphrase: &[u8],
     ) -> Result<(LockedSecret<32>, DeviceIdentity, DeviceStatePayload, u64, PassphraseSealed)> {
+        let out = self.unlock_checked(passphrase)?;
+        Ok((
+            out.device_root,
+            out.identity,
+            out.state,
+            out.generation,
+            out.passphrase_slot,
+        ))
+    }
+
+    /// Unlock the device and report whether unlock fell back past a corrupt newer state generation.
+    pub fn unlock_checked(&self, passphrase: &[u8]) -> Result<UnlockOutcome> {
         let _guard = self.read_lock()?;
         let mut files = self.list_state_files()?;
         if files.is_empty() {
             return Err(StoreError::NotInitialized);
         }
         files.reverse();
+        let max_on_disk_gen = files.first().map(|(g, _)| *g).unwrap_or(0);
         let mut last_err: Option<StoreError> = None;
 
         for (expected_gen, path) in files {
@@ -262,13 +292,14 @@ impl DeviceStore {
                     let payload: DeviceStatePayload = ciborium::from_reader(pt.as_slice())
                         .map_err(|e| StoreError::Codec(e.to_string()))?;
                     let identity = DeviceIdentity::from_seed(payload.device_seed);
-                    return Ok((
+                    return Ok(UnlockOutcome {
                         device_root,
                         identity,
-                        payload,
-                        expected_gen,
-                        file.passphrase_slot,
-                    ));
+                        state: payload,
+                        generation: expected_gen,
+                        passphrase_slot: file.passphrase_slot,
+                        fell_back_past_newer_state: expected_gen < max_on_disk_gen,
+                    });
                 }
                 Err(e) => {
                     last_err = Some(e.into());
@@ -429,6 +460,7 @@ mod tests {
         let rc = RemoteConfig {
             url: "https://vault.example".into(),
             token: "super-secret-bearer-token".into(),
+            allow_private: false,
         };
         let dbg = format!("{rc:?}");
         assert!(dbg.contains("https://vault.example"));

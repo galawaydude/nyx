@@ -37,6 +37,30 @@ pub struct VaultStore {
     members_log: RecordLog,
 }
 
+/// Exclusive-locked handle to a `VaultStore` for atomic read-resolve-sign-append transactions.
+pub struct LockedVaultStore<'a> {
+    store: &'a VaultStore,
+    _guard: FileLock,
+}
+
+impl LockedVaultStore<'_> {
+    pub fn vault_id(&self) -> VaultId {
+        self.store.vault_id
+    }
+
+    pub fn read_member_frames(&self) -> Result<Vec<SignedFrame>> {
+        self.store.read_member_frames_unlocked()
+    }
+
+    pub fn append_member_frame(&self, frame: &SignedFrame) -> Result<FrameHash> {
+        self.store.append_member_frame_unlocked(frame)
+    }
+
+    pub fn read_data_frames(&self) -> Result<Vec<SignedFrame>> {
+        self.store.read_data_frames_unlocked()
+    }
+}
+
 impl VaultStore {
     pub fn open(root_dir: &Path, vault_id: VaultId) -> Result<Self> {
         let dir = root_dir.join("vaults").join(vault_id.to_hex());
@@ -121,6 +145,44 @@ impl VaultStore {
         Self::open(root_dir, vault_id)
     }
 
+    /// Remove a single vault directory (`vaults/<vault_id>`) and fsync `vaults/`.
+    /// Returns `true` if the directory existed and was removed.
+    pub fn remove_vault_dir(root_dir: &Path, vault_id: VaultId) -> Result<bool> {
+        let vaults_dir = root_dir.join("vaults");
+        let target = vaults_dir.join(vault_id.to_hex());
+        if !target.exists() {
+            return Ok(false);
+        }
+        std::fs::remove_dir_all(&target)?;
+        fsync_dir(&vaults_dir)?;
+        Ok(true)
+    }
+
+    /// Remove ONLY leftover `.tmp-*` staging directories without touching committed vault
+    /// directories. Safe to run even when unlock fell back past a corrupt newer state file.
+    pub fn prune_staging_vault_dirs(root_dir: &Path) -> Result<usize> {
+        let vaults_dir = root_dir.join("vaults");
+        if !vaults_dir.exists() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        for entry in std::fs::read_dir(&vaults_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".tmp-") {
+                std::fs::remove_dir_all(entry.path())?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            fsync_dir(&vaults_dir)?;
+        }
+        Ok(removed)
+    }
+
     /// Remove any leftover `.tmp-*` staging directories and any vault directories not present in
     /// `known_vaults`. Returns the number of removed directories.
     pub fn prune_orphan_vault_dirs(
@@ -170,8 +232,17 @@ impl VaultStore {
         FileLock::acquire_shared(&self.dir.join("LOCK"))
     }
 
-    pub fn append_member_frame(&self, frame: &SignedFrame) -> Result<FrameHash> {
+    /// Acquire the vault's exclusive OS file lock for an atomic read -> sign -> append
+    /// member-frame transaction so concurrent writers cannot sign duplicate `(author, seq)`.
+    pub fn lock_exclusive(&self) -> Result<LockedVaultStore<'_>> {
         let _guard = self.write_lock()?;
+        Ok(LockedVaultStore {
+            store: self,
+            _guard,
+        })
+    }
+
+    fn append_member_frame_unlocked(&self, frame: &SignedFrame) -> Result<FrameHash> {
         let h = frame.verify()?;
         let _ = self.members_log.repair_and_read_all()?;
         let bytes = frame.to_bytes()?;
@@ -179,9 +250,7 @@ impl VaultStore {
         Ok(h)
     }
 
-    /// Shared-locked read-only scan of `members.log` (never truncates).
-    pub fn read_member_frames(&self) -> Result<Vec<SignedFrame>> {
-        let _guard = self.read_lock()?;
+    fn read_member_frames_unlocked(&self) -> Result<Vec<SignedFrame>> {
         let recs = self.members_log.read_all_readonly()?;
         let mut out = Vec::with_capacity(recs.len());
         for r in recs {
@@ -190,6 +259,17 @@ impl VaultStore {
             out.push(f);
         }
         Ok(out)
+    }
+
+    pub fn append_member_frame(&self, frame: &SignedFrame) -> Result<FrameHash> {
+        let _guard = self.write_lock()?;
+        self.append_member_frame_unlocked(frame)
+    }
+
+    /// Shared-locked read-only scan of `members.log` (never truncates).
+    pub fn read_member_frames(&self) -> Result<Vec<SignedFrame>> {
+        let _guard = self.read_lock()?;
+        self.read_member_frames_unlocked()
     }
 
     pub fn append_data_frame(&self, frame: &SignedFrame) -> Result<FrameHash> {

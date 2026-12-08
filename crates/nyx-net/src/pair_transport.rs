@@ -14,9 +14,9 @@ use nyx_crypto::keys::{DeviceIdentity, KeyId, MemberPublicBundle};
 use nyx_crypto::spake2::normalize_pairing_code;
 use nyx_store::vault_store::VaultStore;
 pub use nyx_sync::pairing::PAIRING_TTL;
-use nyx_sync::pairing::{PairingOffer, WelcomeBundle, run_approver};
+use nyx_sync::pairing::{PairingOffer, WelcomeBundle, run_approver_with_addrs};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +34,8 @@ pub struct PairOutcome {
     pub vault_id: VaultId,
     pub role: MemberRole,
     pub updated_pins: BTreeMap<KeyId, FrameHash>,
+    pub joiner_sync_addrs: Vec<String>,
+    pub peer_ip: Option<IpAddr>,
 }
 
 #[derive(Debug)]
@@ -41,6 +43,7 @@ struct PairOfferInner {
     code: Zeroizing<String>,
     vault_id: VaultId,
     role: MemberRole,
+    sync_listen_addrs: Vec<String>,
     created_at: Instant,
     ttl: Duration,
     failed_confirms: u8,
@@ -70,6 +73,17 @@ impl PairOfferGate {
         initial_pins: BTreeMap<KeyId, FrameHash>,
         ttl: Duration,
     ) -> Result<Arc<Self>> {
+        Self::new_with_sync_addrs(raw_code, vault_id, role, initial_pins, Vec::new(), ttl)
+    }
+
+    pub fn new_with_sync_addrs(
+        raw_code: &str,
+        vault_id: VaultId,
+        role: MemberRole,
+        initial_pins: BTreeMap<KeyId, FrameHash>,
+        sync_listen_addrs: Vec<String>,
+        ttl: Duration,
+    ) -> Result<Arc<Self>> {
         let normalized = normalize_pairing_code(raw_code)?;
         Ok(Arc::new(Self {
             live_flag: AtomicBool::new(true),
@@ -77,6 +91,7 @@ impl PairOfferGate {
                 code: Zeroizing::new(normalized),
                 vault_id,
                 role,
+                sync_listen_addrs,
                 created_at: Instant::now(),
                 ttl,
                 failed_confirms: 0,
@@ -144,6 +159,13 @@ impl PairOfferGate {
         self.inner
             .lock()
             .map(|g| g.pins.clone())
+            .unwrap_or_default()
+    }
+
+    fn snapshot_sync_addrs(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|g| g.sync_listen_addrs.clone())
             .unwrap_or_default()
     }
 
@@ -230,6 +252,18 @@ impl PairOfferSlot {
         initial_pins: BTreeMap<KeyId, FrameHash>,
         ttl: Duration,
     ) -> Result<Arc<PairOfferGate>> {
+        self.reserve_with_sync_addrs(raw_code, vault_id, role, initial_pins, Vec::new(), ttl)
+    }
+
+    pub fn reserve_with_sync_addrs(
+        &self,
+        raw_code: &str,
+        vault_id: VaultId,
+        role: MemberRole,
+        initial_pins: BTreeMap<KeyId, FrameHash>,
+        sync_listen_addrs: Vec<String>,
+        ttl: Duration,
+    ) -> Result<Arc<PairOfferGate>> {
         let mut slot = self
             .active
             .lock()
@@ -241,7 +275,14 @@ impl PairOfferSlot {
                 "a pairing offer is already active on this daemon".into(),
             ));
         }
-        let gate = PairOfferGate::new(raw_code, vault_id, role, initial_pins, ttl)?;
+        let gate = PairOfferGate::new_with_sync_addrs(
+            raw_code,
+            vault_id,
+            role,
+            initial_pins,
+            sync_listen_addrs,
+            ttl,
+        )?;
         *slot = Some(gate.clone());
         Ok(gate)
     }
@@ -406,6 +447,7 @@ async fn handle_pair_conn(
     hs_guard: crate::limits::HandshakeGuard,
     conn_permit: OwnedSemaphorePermit,
 ) {
+    let peer_ip = tcp.peer_addr().ok().map(|sa| sa.ip().to_canonical());
     let hs = tokio::time::timeout(
         limits.handshake_timeout,
         accept_tls_with_alpn(tcp, server_cfg, ALPN_PAIR_V2),
@@ -447,10 +489,11 @@ async fn handle_pair_conn(
     let code = gate.code_copy();
     let role = gate.role();
     let mut pins = gate.snapshot_pins();
+    let approver_sync_addrs = gate.snapshot_sync_addrs();
 
     let res = tokio::time::timeout_at(
         wall_deadline,
-        run_approver(
+        run_approver_with_addrs(
             &mut bounded,
             peer_net_id,
             &code,
@@ -459,18 +502,21 @@ async fn handle_pair_conn(
             &mut pins,
             role,
             &binding,
+            &approver_sync_addrs,
         ),
     )
     .await;
 
     match res {
-        Ok(Ok((member, device_name))) => {
+        Ok(Ok((member, device_name, joiner_sync_addrs))) => {
             gate.record_success(PairOutcome {
                 member,
                 device_name,
                 vault_id: store.vault_id(),
                 role,
                 updated_pins: pins,
+                joiner_sync_addrs,
+                peer_ip,
             });
         }
         Ok(Err(_)) | Err(_) => {
@@ -490,6 +536,32 @@ pub async fn dial_and_pair<A: ToSocketAddrs>(
     addr: A,
     identity: Arc<DeviceIdentity>,
     device_name: String,
+    raw_code: &str,
+    expected_server_fp: Option<KeyId>,
+    pinned_recovery_rotations: BTreeMap<KeyId, FrameHash>,
+    limits: &NetLimits,
+) -> Result<(WelcomeBundle, KeyId, BTreeMap<KeyId, FrameHash>)> {
+    dial_and_pair_with_addrs(
+        addr,
+        identity,
+        device_name,
+        &[],
+        raw_code,
+        expected_server_fp,
+        pinned_recovery_rotations,
+        limits,
+    )
+    .await
+}
+
+/// Dial an approver over `nyx/pair/2`, advertising the joiner's sync listen addresses inside the
+/// authenticated pairing channel.
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_and_pair_with_addrs<A: ToSocketAddrs>(
+    addr: A,
+    identity: Arc<DeviceIdentity>,
+    device_name: String,
+    joiner_sync_addrs: &[String],
     raw_code: &str,
     expected_server_fp: Option<KeyId>,
     mut pinned_recovery_rotations: BTreeMap<KeyId, FrameHash>,
@@ -515,10 +587,11 @@ pub async fn dial_and_pair<A: ToSocketAddrs>(
 
     let welcome = tokio::time::timeout_at(
         wall_deadline,
-        offer.run_joiner_verified(
+        offer.run_joiner_verified_with_addrs(
             &mut bounded,
             &identity,
             device_name,
+            joiner_sync_addrs,
             &mut pinned_recovery_rotations,
             &binding,
             server_net_id,

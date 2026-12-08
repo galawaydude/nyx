@@ -51,14 +51,16 @@ pub type Result<T> = std::result::Result<T, NetError>;
 
 pub use discovery::{
     DecodedBeacon, LAN_BEACON_INTERVAL, LAN_BEACON_VERSION, LAN_DIAL_COOLDOWN,
-    LAN_MAX_VAULTS_PER_PACKET, LAN_MULTICAST_ADDR, LAN_MULTICAST_PORT, LanCooldownTracker,
-    LanDiscoveryHandle, compute_beacon_tag, decode_beacon, derive_discovery_key, encode_beacon,
-    match_beacon_tags, spawn_lan_discovery, spawn_lan_discovery_on,
+    LAN_MAX_CONCURRENT_DIALS, LAN_MAX_VAULTS_PER_PACKET, LAN_MULTICAST_ADDR, LAN_MULTICAST_PORT,
+    LAN_PACKET_RATE_MAX, LAN_PACKET_RATE_WINDOW, LanCooldownTracker, LanDiscoveryHandle,
+    LanPacketRateLimiter, compute_beacon_tag, decode_beacon, derive_discovery_key, encode_beacon,
+    encode_beacon_from_discovery_keys, match_beacon_discovery_tags, match_beacon_tags,
+    spawn_lan_discovery, spawn_lan_discovery_on,
 };
 pub use http_remote::{
     HttpObjectStore, HttpRemoteConfig, MAX_LIST_PAGE_BYTES, MAX_LIST_PAGE_KEYS, MAX_LIST_PAGES,
-    MAX_OBJECT_BYTES, MAX_RETRY_AFTER_SECS, is_disallowed_ip, is_valid_list_prefix,
-    is_valid_object_key,
+    MAX_OBJECT_BYTES, MAX_RETRY_AFTER_SECS, is_disallowed_ip, is_disallowed_ip_with_policy,
+    is_valid_list_prefix, is_valid_object_key,
 };
 pub use limits::{
     AuthSessionGuard, AuthSessionLimiter, BoundedStream, HANDSHAKE_TIMEOUT, HandshakeGuard,
@@ -68,7 +70,7 @@ pub use limits::{
 };
 pub use pair_transport::{
     PAIRING_MAX_FAILED_CONFIRMS, PairListenerHandle, PairOfferGate, PairOfferSlot, PairOutcome,
-    dial_and_pair, serve_pair_listener, start_pair_listener,
+    dial_and_pair, dial_and_pair_with_addrs, serve_pair_listener, start_pair_listener,
 };
 pub use sync_transport::{
     SimpleVaultProvider, SyncAllowSet, SyncServerHandle, SyncVaultContext, SyncVaultProvider,

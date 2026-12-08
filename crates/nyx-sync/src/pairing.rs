@@ -23,6 +23,25 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const PAIRING_TTL: Duration = Duration::from_secs(300);
 const MAX_PAIR_WIRE: usize = 16 * 1024 * 1024;
 const CHUNK_TARGET_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ADVERTISED_SYNC_ADDRS: usize = 8;
+const MAX_ADVERTISED_ADDR_LEN: usize = 256;
+
+fn sanitize_sync_addrs(addrs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for a in addrs {
+        let trimmed = a.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_ADVERTISED_ADDR_LEN {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_ADVERTISED_SYNC_ADDRS {
+                break;
+            }
+        }
+    }
+    out
+}
 
 fn pairing_aad(sender: &str, step: u32) -> Vec<u8> {
     format!("nyx/v2/pairing:{sender}:step-{step}").into_bytes()
@@ -42,6 +61,8 @@ struct ConfirmWire {
 struct JoinRequest {
     member: MemberPublicBundle,
     device_name: String,
+    #[serde(default)]
+    sync_listen_addrs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +83,8 @@ enum WelcomeChunk {
         vault_id: VaultId,
         vault_name: String,
         role: MemberRole,
+        #[serde(default)]
+        sync_listen_addrs: Vec<String>,
     },
     Members(Vec<SignedFrame>),
     Data(Vec<SignedFrame>),
@@ -74,6 +97,8 @@ pub struct WelcomeBundle {
     pub vault_name: String,
     pub member_frames: Vec<SignedFrame>,
     pub data_frames: Vec<SignedFrame>,
+    #[serde(default)]
+    pub approver_sync_addrs: Vec<String>,
 }
 
 async fn send_cbor<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, val: &T) -> Result<()> {
@@ -138,6 +163,7 @@ impl PairingOffer {
             stream,
             joiner,
             device_name,
+            &[],
             pinned_recovery_rotations,
             channel_binding,
             None,
@@ -158,6 +184,7 @@ impl PairingOffer {
             stream,
             joiner,
             device_name,
+            &[],
             pinned_recovery_rotations,
             channel_binding,
             Some(authenticated_server_net_id),
@@ -165,11 +192,36 @@ impl PairingOffer {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_joiner_verified_with_addrs<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut S,
+        joiner: &DeviceIdentity,
+        device_name: String,
+        joiner_sync_addrs: &[String],
+        pinned_recovery_rotations: &mut BTreeMap<KeyId, nyx_core::frame::FrameHash>,
+        channel_binding: &[u8],
+        authenticated_server_net_id: KeyId,
+    ) -> Result<WelcomeBundle> {
+        self.run_joiner_inner(
+            stream,
+            joiner,
+            device_name,
+            joiner_sync_addrs,
+            pinned_recovery_rotations,
+            channel_binding,
+            Some(authenticated_server_net_id),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_joiner_inner<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         stream: &mut S,
         joiner: &DeviceIdentity,
         device_name: String,
+        joiner_sync_addrs: &[String],
         pinned_recovery_rotations: &mut BTreeMap<KeyId, nyx_core::frame::FrameHash>,
         channel_binding: &[u8],
         expected_approver_net_id: Option<KeyId>,
@@ -203,6 +255,7 @@ impl PairingOffer {
         let req = JoinRequest {
             member: joiner.public_bundle(),
             device_name,
+            sync_listen_addrs: sanitize_sync_addrs(joiner_sync_addrs),
         };
         let mut req_raw = Vec::new();
         ciborium::into_writer(&req, &mut req_raw).map_err(|e| SyncError::Codec(e.to_string()))?;
@@ -236,6 +289,7 @@ impl PairingOffer {
         let vault_id = ch.vault_id;
         let vault_name = ch.vault_name;
         let admitted_role = ch.role;
+        let mut approver_sync_addrs = Vec::new();
         let mut member_frames = Vec::new();
         let mut data_frames = Vec::new();
         let mut total_bytes = 0usize;
@@ -259,12 +313,14 @@ impl PairingOffer {
                     vault_id: vid,
                     vault_name: vn,
                     role,
+                    sync_listen_addrs,
                 } => {
                     if vid != vault_id || vn != vault_name || role != admitted_role {
                         return Err(SyncError::Rejected(
                             "welcome Meta does not match signed ConsentChallenge".into(),
                         ));
                     }
+                    approver_sync_addrs = sanitize_sync_addrs(&sync_listen_addrs);
                 }
                 WelcomeChunk::Members(m) => member_frames.extend(m),
                 WelcomeChunk::Data(d) => data_frames.extend(d),
@@ -320,6 +376,7 @@ impl PairingOffer {
             vault_name,
             member_frames,
             data_frames,
+            approver_sync_addrs,
         })
     }
 }
@@ -330,6 +387,7 @@ impl Default for PairingOffer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     authenticated_peer_net_id: KeyId,
@@ -340,6 +398,33 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     role: MemberRole,
     channel_binding: &[u8],
 ) -> Result<(MemberPublicBundle, String)> {
+    let (member, device_name, _joiner_sync_addrs) = run_approver_with_addrs(
+        stream,
+        authenticated_peer_net_id,
+        raw_code,
+        approver,
+        store,
+        pinned_recovery_rotations,
+        role,
+        channel_binding,
+        &[],
+    )
+    .await?;
+    Ok((member, device_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_approver_with_addrs<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    authenticated_peer_net_id: KeyId,
+    raw_code: &str,
+    approver: &DeviceIdentity,
+    store: &nyx_store::vault_store::VaultStore,
+    pinned_recovery_rotations: &mut BTreeMap<KeyId, nyx_core::frame::FrameHash>,
+    role: MemberRole,
+    channel_binding: &[u8],
+    approver_sync_addrs: &[String],
+) -> Result<(MemberPublicBundle, String, Vec<String>)> {
     let code = normalize_pairing_code(raw_code)?;
     let (state, msg_b) = Spake2State::start(
         Spake2Role::Responder,
@@ -372,56 +457,32 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
             "join request net_key does not match authenticated transport peer".into(),
         ));
     }
+    let joiner_sync_addrs = sanitize_sync_addrs(&req.sync_listen_addrs);
 
     let vid = store.vault_id();
-    let member_frames = store.read_member_frames()?;
-    let membership = MembershipState::resolve_with_pins(
-        Some(vid),
-        &member_frames,
-        pinned_recovery_rotations,
-    )?;
-    for (old_rec, rot_h) in &membership.accepted_recovery_rotations {
-        if !membership.fraud_proofs.iter().any(|fp| fp.author == *old_rec) {
-            pinned_recovery_rotations.entry(*old_rec).or_insert(*rot_h);
+    // Fast pre-flight validation before sending ConsentChallenge.
+    // The authoritative re-read, re-resolve, seq allocation, signing, and append happen
+    // atomically under `store.lock_exclusive()` at Step 3 after `ConsentReply` arrives.
+    let pre_membership = {
+        let member_frames = store.read_member_frames()?;
+        let membership = MembershipState::resolve_with_pins(
+            Some(vid),
+            &member_frames,
+            pinned_recovery_rotations,
+        )?;
+        for (old_rec, rot_h) in &membership.accepted_recovery_rotations {
+            if !membership.fraud_proofs.iter().any(|fp| fp.author == *old_rec) {
+                pinned_recovery_rotations.entry(*old_rec).or_insert(*rot_h);
+            }
         }
-    }
-    if !membership
-        .role_of(approver.sign_id())
-        .is_some_and(|r| r.can_manage_members())
-    {
-        return Err(SyncError::Rejected(
-            "approver does not have permission to add members".into(),
-        ));
-    }
-    if membership.removed_members.contains(&req.member.sign_key) {
-        return Err(SyncError::Rejected(
-            "cannot pair a previously removed device".into(),
-        ));
-    }
-    if !membership.is_active_member(req.member.sign_key)
-        && membership.is_active_net_peer(req.member.net_key)
-    {
-        return Err(SyncError::Rejected(
-            "join request net_key is already in use by another active member".into(),
-        ));
-    }
-    if req.member.sign_key == membership.recovery_root.sign_key
-        || membership.retired_recovery_keys.contains(&req.member.sign_key)
-    {
-        return Err(SyncError::Rejected(
-            "join request sign_key conflicts with recovery root key".into(),
-        ));
-    }
-    let my_keys = membership.derive_epoch_keys(approver.kem_secret());
-    let cur_ep_id = membership.current_epoch_id;
-    let cur_key = my_keys
-        .get(&cur_ep_id)
-        .ok_or_else(|| SyncError::Rejected("approver missing current epoch key".into()))?;
+        validate_approver_admission(&membership, approver, &req.member, role)?;
+        membership
+    };
 
     // Step 2: ConsentChallenge
     let ch = ConsentChallenge {
-        vault_id: membership.vault_id,
-        vault_name: membership.vault_name.clone(),
+        vault_id: pre_membership.vault_id,
+        vault_name: pre_membership.vault_name.clone(),
         role,
     };
     let mut ch_raw = Vec::new();
@@ -437,42 +498,72 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     let rep_pt = open(&session.shared_key, &pairing_aad("joiner", 3), &sealed_rep)?;
     let rep: ConsentReply =
         ciborium::from_reader(rep_pt.as_slice()).map_err(|e| SyncError::Codec(e.to_string()))?;
-    verify_join_consent(&req.member, membership.vault_id, role, &rep.join_consent)
+    verify_join_consent(&req.member, vid, role, &rep.join_consent)
         .map_err(|e| SyncError::Rejected(format!("invalid join consent: {e}")))?;
 
-    if !membership.is_active_member(req.member.sign_key) {
-        // H1: Never wrap epoch key to BrokerOnly devices!
-        let rewrap = if role.can_read_raw_secrets() {
-            let aad = wrap_aad(cur_ep_id);
-            Some((
-                cur_ep_id,
-                hybrid_seal(&req.member.kem_key, &aad, cur_key.as_slice())?,
-            ))
-        } else {
-            None
-        };
-        let add_frame = SignedFrame::sign_device(
-            approver,
-            membership.vault_id,
-            membership.next_seq(approver.sign_id())?,
-            membership.heads.iter().copied().collect(),
-            FrameBody::Member(MemberOp::Add {
-                member: req.member.clone(),
-                role,
-                device_name: req.device_name.clone(),
-                join_consent: rep.join_consent,
-                rewrap,
-            }),
+    // Atomic exclusive-locked transaction: re-read members.log, re-resolve membership,
+    // compute fresh `(seq, parents)` and current epoch key, sign `Add`, and append before
+    // releasing the vault lock so concurrent member writes can NEVER produce duplicate seqs.
+    let (vault_id, vault_name, updated_members, data_frames) = {
+        let locked = store.lock_exclusive()?;
+        let mut member_frames = locked.read_member_frames()?;
+        let membership = MembershipState::resolve_with_pins(
+            Some(vid),
+            &member_frames,
+            pinned_recovery_rotations,
         )?;
-        store.append_member_frame(&add_frame)?;
-    }
+        for (old_rec, rot_h) in &membership.accepted_recovery_rotations {
+            if !membership.fraud_proofs.iter().any(|fp| fp.author == *old_rec) {
+                pinned_recovery_rotations.entry(*old_rec).or_insert(*rot_h);
+            }
+        }
+        validate_approver_admission(&membership, approver, &req.member, role)?;
 
-    let updated_members = store.read_member_frames()?;
-    // H1/C4: Never stream encrypted vault data frames to BrokerOnly joiners!
-    let data_frames = if role.can_read_raw_secrets() {
-        store.read_data_frames()?
-    } else {
-        Vec::new()
+        if !membership.is_active_member(req.member.sign_key) {
+            let my_keys = membership.derive_epoch_keys(approver.kem_secret());
+            let cur_ep_id = membership.current_epoch_id;
+            // H1: Never wrap epoch key to BrokerOnly devices!
+            let rewrap = if role.can_read_raw_secrets() {
+                let cur_key = my_keys
+                    .get(&cur_ep_id)
+                    .ok_or_else(|| SyncError::Rejected("approver missing current epoch key".into()))?;
+                let aad = wrap_aad(cur_ep_id);
+                Some((
+                    cur_ep_id,
+                    hybrid_seal(&req.member.kem_key, &aad, cur_key.as_slice())?,
+                ))
+            } else {
+                None
+            };
+            let add_frame = SignedFrame::sign_device(
+                approver,
+                membership.vault_id,
+                membership.next_seq(approver.sign_id())?,
+                membership.heads.iter().copied().collect(),
+                FrameBody::Member(MemberOp::Add {
+                    member: req.member.clone(),
+                    role,
+                    device_name: req.device_name.clone(),
+                    join_consent: rep.join_consent,
+                    rewrap,
+                }),
+            )?;
+            locked.append_member_frame(&add_frame)?;
+            member_frames.push(add_frame);
+        }
+
+        // H1/C4: Never stream encrypted vault data frames to BrokerOnly joiners!
+        let data_frames = if role.can_read_raw_secrets() {
+            locked.read_data_frames()?
+        } else {
+            Vec::new()
+        };
+        (
+            membership.vault_id,
+            membership.vault_name,
+            member_frames,
+            data_frames,
+        )
     };
 
     // Step 4+: Stream Welcome in bounded chunks (H11)
@@ -491,9 +582,10 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
         stream,
         &send_chunk(
             &WelcomeChunk::Meta {
-                vault_id: membership.vault_id,
-                vault_name: membership.vault_name,
+                vault_id,
+                vault_name,
                 role,
+                sync_listen_addrs: sanitize_sync_addrs(approver_sync_addrs),
             },
             step,
         )?,
@@ -511,7 +603,56 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     }
     send_cbor(stream, &send_chunk(&WelcomeChunk::End, step)?).await?;
 
-    Ok((req.member, req.device_name))
+    Ok((req.member, req.device_name, joiner_sync_addrs))
+}
+
+fn validate_approver_admission(
+    membership: &MembershipState,
+    approver: &DeviceIdentity,
+    joiner_member: &MemberPublicBundle,
+    role: MemberRole,
+) -> Result<()> {
+    if !membership.fraud_proofs.is_empty() {
+        return Err(SyncError::Rejected(
+            "cannot pair new member while vault has active fraud proofs".into(),
+        ));
+    }
+    if !membership
+        .role_of(approver.sign_id())
+        .is_some_and(|r| r.can_manage_members())
+    {
+        return Err(SyncError::Rejected(
+            "approver does not have permission to add members".into(),
+        ));
+    }
+    if membership.removed_members.contains(&joiner_member.sign_key) {
+        return Err(SyncError::Rejected(
+            "cannot pair a previously removed device".into(),
+        ));
+    }
+    if !membership.is_active_member(joiner_member.sign_key)
+        && membership.is_active_net_peer(joiner_member.net_key)
+    {
+        return Err(SyncError::Rejected(
+            "join request net_key is already in use by another active member".into(),
+        ));
+    }
+    if joiner_member.sign_key == membership.recovery_root.sign_key
+        || membership.retired_recovery_keys.contains(&joiner_member.sign_key)
+    {
+        return Err(SyncError::Rejected(
+            "join request sign_key conflicts with recovery root key".into(),
+        ));
+    }
+    if role.can_read_raw_secrets() {
+        let my_keys = membership.derive_epoch_keys(approver.kem_secret());
+        if !my_keys.contains_key(&membership.current_epoch_id) {
+            return Err(SyncError::Rejected(
+                "approver missing current epoch key".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn chunk_frames(frames: &[SignedFrame]) -> Vec<Vec<SignedFrame>> {
@@ -636,5 +777,150 @@ mod tests {
             // Pins must not be updated on rejection.
             assert!(join_pins.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn run_approver_re_resolves_under_lock_on_concurrent_member_op_and_exchanges_sync_addrs() {
+        use nyx_core::frame::EpochBundle;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let rec = RecoveryRoot::generate();
+        let alice = DeviceIdentity::generate();
+        let (create, vid, k0) =
+            SignedFrame::create_vault(&alice, &rec, "race-vault".into(), "alice".into()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(VaultStore::open(dir.path(), vid).unwrap());
+        store.append_member_frame(&create).unwrap();
+
+        let bob = DeviceIdentity::generate();
+        let mut offer = PairingOffer::new();
+        let code = offer.code.clone();
+
+        // Proxy between joiner and approver that pauses right after approver sends Step 2
+        // (ConsentChallenge) and before joiner's Step 3 (ConsentReply) reaches approver.
+        let (mut j_end, mut p_join) = tokio::io::duplex(64 * 1024);
+        let (mut p_app, mut a_end) = tokio::io::duplex(64 * 1024);
+
+        let paused_before_consent = Arc::new(Notify::new());
+        let resume_consent = Arc::new(Notify::new());
+        let paused_bg = paused_before_consent.clone();
+        let resume_bg = resume_consent.clone();
+
+        let proxy = tokio::spawn(async move {
+            async fn fwd_one(
+                r: &mut tokio::io::DuplexStream,
+                w: &mut tokio::io::DuplexStream,
+            ) -> std::io::Result<()> {
+                let mut len_buf = [0u8; 4];
+                r.read_exact(&mut len_buf).await?;
+                let len = u32::from_le_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                r.read_exact(&mut payload).await?;
+                w.write_all(&len_buf).await?;
+                w.write_all(&payload).await?;
+                w.flush().await?;
+                Ok(())
+            }
+
+            // SPAKE2 + confirm + Step 1 JoinRequest + Step 2 ConsentChallenge
+            fwd_one(&mut p_join, &mut p_app).await.unwrap(); // msg_a
+            fwd_one(&mut p_app, &mut p_join).await.unwrap(); // msg_b
+            fwd_one(&mut p_join, &mut p_app).await.unwrap(); // confirm_a
+            fwd_one(&mut p_app, &mut p_join).await.unwrap(); // confirm_b
+            fwd_one(&mut p_join, &mut p_app).await.unwrap(); // Step 1 JoinRequest
+            fwd_one(&mut p_app, &mut p_join).await.unwrap(); // Step 2 ConsentChallenge
+
+            // Hold Step 3 ConsentReply until the concurrent member op finishes!
+            paused_bg.notify_one();
+            resume_bg.notified().await;
+
+            // Forward ConsentReply and remaining Welcome chunks bidirectionally.
+            let _ = tokio::io::copy_bidirectional(&mut p_join, &mut p_app).await;
+        });
+
+        let alice_sync_addrs = vec!["127.0.0.1:47475".to_string()];
+        let bob_sync_addrs = vec!["127.0.0.1:48485".to_string()];
+        let store_bg = store.clone();
+        let alice_seed = *alice.seed_bytes();
+
+        let concurrent_op = tokio::spawn(async move {
+            paused_before_consent.notified().await;
+            let alice_op = DeviceIdentity::from_seed(alice_seed);
+            let locked = store_bg.lock_exclusive().unwrap();
+            let mf = locked.read_member_frames().unwrap();
+            let m = MembershipState::resolve_with_pins(Some(vid), &mf, &BTreeMap::new()).unwrap();
+            let recipients = m.active_kem_recipients();
+            let (ep1, _) = EpochBundle::mint(
+                m.current_epoch() + 1,
+                &recipients,
+                Some((m.current_epoch_id, &*k0)),
+            )
+            .unwrap();
+            let rot = SignedFrame::sign_device(
+                &alice_op,
+                vid,
+                m.next_seq(alice_op.sign_id()).unwrap(),
+                m.heads.iter().copied().collect(),
+                FrameBody::Member(MemberOp::RotateEpoch { new_epoch: ep1 }),
+            )
+            .unwrap();
+            locked.append_member_frame(&rot).unwrap();
+            drop(locked);
+            resume_consent.notify_one();
+        });
+
+        let mut join_pins = BTreeMap::new();
+        let mut app_pins = BTreeMap::new();
+        let (jr, ar) = tokio::join!(
+            offer.run_joiner_verified_with_addrs(
+                &mut j_end,
+                &bob,
+                "bob".into(),
+                &bob_sync_addrs,
+                &mut join_pins,
+                b"binding",
+                alice.net_id(),
+            ),
+            run_approver_with_addrs(
+                &mut a_end,
+                bob.net_id(),
+                &code,
+                &alice,
+                &store,
+                &mut app_pins,
+                MemberRole::Editor,
+                b"binding",
+                &alice_sync_addrs,
+            )
+        );
+        concurrent_op.await.unwrap();
+        proxy.abort();
+
+        let welcome = jr.expect("joiner must succeed despite concurrent member op");
+        let (member, device_name, received_bob_addrs) =
+            ar.expect("approver must succeed without seq collision");
+        assert_eq!(member.sign_key, bob.sign_id());
+        assert_eq!(device_name, "bob");
+        assert_eq!(welcome.approver_sync_addrs, alice_sync_addrs);
+        assert_eq!(received_bob_addrs, bob_sync_addrs);
+
+        // Verify ZERO equivocation / fraud proofs and monotonic seqs on disk!
+        let final_members = store.read_member_frames().unwrap();
+        let final_state =
+            MembershipState::resolve_with_pins(Some(vid), &final_members, &BTreeMap::new())
+                .unwrap();
+        assert!(
+            final_state.fraud_proofs.is_empty(),
+            "concurrent pairing + rotate must never cause equivocation: {:?}",
+            final_state.fraud_proofs
+        );
+        assert_eq!(final_state.current_epoch(), 1);
+        assert_eq!(final_state.role_of(bob.sign_id()), Some(MemberRole::Editor));
+        let bob_keys = final_state.derive_epoch_keys(bob.kem_secret());
+        assert!(
+            bob_keys.contains_key(&final_state.current_epoch_id),
+            "Add frame must wrap the newly rotated epoch 1 key to Bob"
+        );
     }
 }

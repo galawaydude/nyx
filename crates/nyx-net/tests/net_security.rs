@@ -2204,3 +2204,100 @@ fn beacon_has_no_vault_or_name_bytes() {
     let pkt_b = encode_beacon(47475, [0x02; 16], &vaults[..2]).unwrap();
     assert_ne!(&pkt_a[19..], &pkt_b[19..]);
 }
+
+#[tokio::test]
+async fn lan_unauthenticated_flood_is_rate_limited_and_uses_cached_discovery_keys() {
+    struct CountingLanProvider {
+        inner: Arc<SimpleVaultProvider>,
+        disc_keys: Vec<(VaultId, Zeroizing<[u8; 32]>)>,
+        epoch_key_calls: Arc<AtomicUsize>,
+        disc_key_calls: Arc<AtomicUsize>,
+    }
+
+    impl nyx_net::sync_transport::SyncVaultProvider for CountingLanProvider {
+        fn open_vault(&self, vault_id: VaultId) -> NetResult<Option<SyncVaultContext>> {
+            self.inner.open_vault(vault_id)
+        }
+
+        fn on_sync_complete(
+            &self,
+            vault_id: VaultId,
+            peer_net_id: KeyId,
+            updated_pins: BTreeMap<KeyId, FrameHash>,
+            stats: &nyx_sync::protocol::SyncStats,
+        ) -> NetResult<()> {
+            self.inner
+                .on_sync_complete(vault_id, peer_net_id, updated_pins, stats)
+        }
+    }
+
+    impl nyx_net::discovery::LanDiscoveryProvider for CountingLanProvider {
+        fn unlocked_vault_epoch_keys(&self) -> NetResult<Vec<(VaultId, Zeroizing<[u8; 32]>)>> {
+            self.epoch_key_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+
+        fn unlocked_vault_discovery_keys(&self) -> NetResult<Vec<(VaultId, Zeroizing<[u8; 32]>)>> {
+            self.disc_key_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.disc_keys.clone())
+        }
+    }
+
+    let alice = Arc::new(DeviceIdentity::generate());
+    let rec = RecoveryRoot::generate();
+    let (create, vid, k0) =
+        SignedFrame::create_vault(&alice, &rec, "lan-flood".into(), "alice".into()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = VaultStore::open(dir.path(), vid).unwrap();
+    store.append_member_frame(&create).unwrap();
+
+    let inner = Arc::new(SimpleVaultProvider::new(dir.path()));
+    inner.register_vault(vid, BTreeMap::new()).unwrap();
+    let epoch_calls = Arc::new(AtomicUsize::new(0));
+    let disc_calls = Arc::new(AtomicUsize::new(0));
+    let prov = Arc::new(CountingLanProvider {
+        inner: inner.clone(),
+        disc_keys: vec![(vid, nyx_net::discovery::derive_discovery_key(&k0, vid))],
+        epoch_key_calls: epoch_calls.clone(),
+        disc_key_calls: disc_calls.clone(),
+    });
+
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tmp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let recv_addr = tmp_sock.local_addr().unwrap();
+    drop(tmp_sock);
+
+    let handle = spawn_lan_discovery_on(
+        recv_addr,
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        None,
+        0,
+        alice.clone(),
+        inner.allow_set().clone(),
+        prov,
+        NetLimits::default(),
+    )
+    .await
+    .unwrap();
+
+    // Flood 100 valid-length unauthenticated beacons from 127.0.0.1.
+    let forged = encode_beacon(47475, [0xaa; 16], &[(vid, [0xff; 32])]).unwrap();
+    for _ in 0..100 {
+        probe.send_to(&forged, recv_addr).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    handle.shutdown();
+    handle.join().await;
+
+    assert_eq!(
+        epoch_calls.load(Ordering::SeqCst),
+        0,
+        "receiver must never invoke expensive unlocked_vault_epoch_keys()"
+    );
+    let hits = disc_calls.load(Ordering::SeqCst);
+    assert!(
+        hits > 0 && hits <= nyx_net::LAN_PACKET_RATE_MAX as usize,
+        "expected per-source rate limit to cap discovery key checks to <= {}, got {hits}",
+        nyx_net::LAN_PACKET_RATE_MAX
+    );
+}

@@ -27,11 +27,13 @@ use nyx_crypto::kdf::PassphraseSealed;
 use nyx_crypto::keys::{DeviceIdentity, KeyId, RecoveryRoot};
 use nyx_crypto::mem::LockedSecret;
 use nyx_crypto::spake2::generate_pairing_code;
-use nyx_net::discovery::{LanDiscoveryHandle, LanDiscoveryProvider, spawn_lan_discovery};
+use nyx_net::discovery::{
+    LanDiscoveryHandle, LanDiscoveryProvider, derive_discovery_key, spawn_lan_discovery,
+};
 use nyx_net::http_remote::{HttpObjectStore, HttpRemoteConfig};
 use nyx_net::limits::NetLimits;
 use nyx_net::pair_transport::{
-    PAIRING_TTL, PairListenerHandle, PairOfferSlot, dial_and_pair, serve_pair_listener,
+    PAIRING_TTL, PairListenerHandle, PairOfferSlot, dial_and_pair_with_addrs, serve_pair_listener,
 };
 use nyx_net::sync_transport::{
     SyncAllowSet, SyncServerHandle, SyncVaultContext, SyncVaultProvider, dial_and_sync,
@@ -43,7 +45,7 @@ use nyx_store::activity::{ActivityKind, ActivityLog, ActivityRow};
 use nyx_store::device::{
     AddrSource, DeviceStatePayload, DeviceStore, PeerAddr, PeerEntry, RemoteConfig,
 };
-use nyx_store::vault_store::VaultStore;
+use nyx_store::vault_store::{LockedVaultStore, VaultStore};
 use nyx_sync::protocol::SyncStats;
 use nyx_sync::remote::{DirObjectStore, RemoteSyncReport, sync_with_remote};
 use rand_core::{OsRng, RngCore};
@@ -51,7 +53,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -94,12 +96,15 @@ impl NetHandles {
     }
 }
 
+type DiscoveryKeyCache = Arc<RwLock<Vec<(VaultId, Zeroizing<[u8; 32]>)>>>;
+
 struct DaemonInner {
     data_dir: PathBuf,
     device_store: DeviceStore,
     session: Option<UnlockedSession>,
     taint: TaintTable,
     allow_set: SyncAllowSet,
+    discovery_keys: DiscoveryKeyCache,
     pair_slot: Arc<PairOfferSlot>,
     active_pair_handle: Option<PairListenerHandle>,
     pending_recovery: BTreeMap<String, PendingRecoveryRotate>,
@@ -121,6 +126,9 @@ impl DaemonInner {
 
     fn clear_unlocked_state(&mut self) -> NetHandles {
         self.allow_set.clear();
+        if let Ok(mut dk) = self.discovery_keys.write() {
+            dk.clear();
+        }
         self.pending_recovery.clear();
         self.pair_slot.cancel_active();
         if let Some(h) = self.active_pair_handle.take() {
@@ -128,6 +136,18 @@ impl DaemonInner {
         }
         self.session = None;
         std::mem::take(&mut self.net_handles)
+    }
+
+    fn active_sync_listen_addrs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for h in &self.net_handles.sync_handles {
+            for addr in normalize_listen_addrs(h.local_addr()) {
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+        }
+        out
     }
 
     fn log_activity(
@@ -186,12 +206,12 @@ impl DaemonInner {
         }
     }
 
-    fn load_vault(
+    fn resolve_membership_frames(
         &mut self,
         vid: VaultId,
-    ) -> std::result::Result<(VaultStore, MembershipState, VaultView), DaemonResponse> {
+        mf: &[SignedFrame],
+    ) -> std::result::Result<MembershipState, DaemonResponse> {
         let DaemonInner {
-            data_dir,
             device_store,
             session,
             ..
@@ -199,18 +219,13 @@ impl DaemonInner {
         let Some(s) = session.as_mut() else {
             return Err(err_resp("locked", "vault is locked"));
         };
-        let store =
-            VaultStore::open(data_dir, vid).map_err(|e| err_resp("store", &e.to_string()))?;
-        let mf = store
-            .read_member_frames()
-            .map_err(|e| err_resp("store", &e.to_string()))?;
         let empty_pins = BTreeMap::new();
         let pins = s
             .state
             .pinned_recovery_rotations
             .get(&vid)
             .unwrap_or(&empty_pins);
-        let membership = MembershipState::resolve_with_pins(Some(vid), &mf, pins)
+        let membership = MembershipState::resolve_with_pins(Some(vid), mf, pins)
             .map_err(|e| err_resp("core", &e.to_string()))?;
         // Durably pin any newly accepted conflict-free recovery rotation immediately on first resolve!
         // Guard per recovery key (not globally) so an unrelated member's equivocation cannot block pinning.
@@ -243,7 +258,39 @@ impl DaemonInner {
                 s.state_gen = new_gen;
             }
         }
-        let keys = membership.derive_epoch_keys(s.identity.kem_secret());
+        Ok(membership)
+    }
+
+    fn load_vault_membership_locked(
+        &mut self,
+        vid: VaultId,
+        locked: &LockedVaultStore<'_>,
+    ) -> std::result::Result<MembershipState, DaemonResponse> {
+        let mf = locked
+            .read_member_frames()
+            .map_err(|e| err_resp("store", &e.to_string()))?;
+        self.resolve_membership_frames(vid, &mf)
+    }
+
+    fn load_vault(
+        &mut self,
+        vid: VaultId,
+    ) -> std::result::Result<(VaultStore, MembershipState, VaultView), DaemonResponse> {
+        if self.session.is_none() {
+            return Err(err_resp("locked", "vault is locked"));
+        }
+        let store = VaultStore::open(&self.data_dir, vid)
+            .map_err(|e| err_resp("store", &e.to_string()))?;
+        let mf = store
+            .read_member_frames()
+            .map_err(|e| err_resp("store", &e.to_string()))?;
+        let membership = self.resolve_membership_frames(vid, &mf)?;
+        let keys = {
+            let Some(ref s) = self.session else {
+                return Err(err_resp("locked", "vault is locked"));
+            };
+            membership.derive_epoch_keys(s.identity.kem_secret())
+        };
         let df = store
             .read_data_frames()
             .map_err(|e| err_resp("store", &e.to_string()))?;
@@ -255,18 +302,37 @@ impl DaemonInner {
     fn rebuild_allow_set(&mut self) {
         let Some(ref s) = self.session else {
             self.allow_set.clear();
+            if let Ok(mut dk) = self.discovery_keys.write() {
+                dk.clear();
+            }
             return;
         };
         let vids: Vec<VaultId> = s.state.vault_names.keys().copied().collect();
+        let kem_seed = *s.identity.seed_bytes();
+        let id_tmp = DeviceIdentity::from_seed(kem_seed);
         let mut allowed = BTreeSet::new();
+        let mut cached_disc_keys = Vec::new();
         for vid in vids {
-            if let Ok((_, membership, _)) = self.load_vault(vid) {
+            let Ok(store) = VaultStore::open(&self.data_dir, vid) else {
+                continue;
+            };
+            let Ok(mf) = store.read_member_frames() else {
+                continue;
+            };
+            if let Ok(membership) = self.resolve_membership_frames(vid, &mf) {
                 for rec in membership.active_members.values() {
                     allowed.insert(rec.bundle.net_key);
+                }
+                let keys = membership.derive_epoch_keys(id_tmp.kem_secret());
+                if let Some(ek) = keys.get(&membership.current_epoch_id) {
+                    cached_disc_keys.push((vid, derive_discovery_key(ek, vid)));
                 }
             }
         }
         self.allow_set.replace(allowed);
+        if let Ok(mut dk) = self.discovery_keys.write() {
+            *dk = cached_disc_keys;
+        }
     }
 
     fn write_data_ops(
@@ -339,6 +405,7 @@ impl DaemonInner {
 
 struct DaemonSyncProvider {
     state: Arc<Mutex<DaemonInner>>,
+    discovery_keys: DiscoveryKeyCache,
 }
 
 impl SyncVaultProvider for DaemonSyncProvider {
@@ -412,28 +479,17 @@ impl SyncVaultProvider for DaemonSyncProvider {
 
 impl LanDiscoveryProvider for DaemonSyncProvider {
     fn unlocked_vault_epoch_keys(&self) -> nyx_net::Result<Vec<(VaultId, Zeroizing<[u8; 32]>)>> {
-        let mut inner = self
-            .state
-            .lock()
-            .map_err(|_| NetError::InvalidState("daemon lock poisoned".into()))?;
-        let expired_handles = inner.check_idle_lock();
-        expired_handles.shutdown_all();
-        let Some(ref s) = inner.session else {
-            return Ok(Vec::new());
-        };
-        let vids: Vec<VaultId> = s.state.vault_names.keys().copied().collect();
-        let kem_secret_bytes_seed = *s.identity.seed_bytes();
-        let id_tmp = DeviceIdentity::from_seed(kem_secret_bytes_seed);
-        let mut out = Vec::new();
-        for vid in vids {
-            if let Ok((_, membership, _)) = inner.load_vault(vid) {
-                let keys = membership.derive_epoch_keys(id_tmp.kem_secret());
-                if let Some(ek) = keys.get(&membership.current_epoch_id) {
-                    out.push((vid, ek.clone()));
-                }
-            }
-        }
-        Ok(out)
+        // LAN discovery uses the pre-derived `unlocked_vault_discovery_keys` cache so incoming
+        // UDP packets never lock the daemon mutex, read vault logs, or run KEM decapsulation.
+        Ok(Vec::new())
+    }
+
+    fn unlocked_vault_discovery_keys(&self) -> nyx_net::Result<Vec<(VaultId, Zeroizing<[u8; 32]>)>> {
+        let guard = self
+            .discovery_keys
+            .read()
+            .map_err(|_| NetError::InvalidState("discovery key cache poisoned".into()))?;
+        Ok(guard.clone())
     }
 }
 
@@ -532,6 +588,7 @@ pub async fn run_daemon(
         session: None,
         taint: TaintTable::default(),
         allow_set: SyncAllowSet::new(),
+        discovery_keys: Arc::new(RwLock::new(Vec::new())),
         pair_slot: Arc::new(PairOfferSlot::new()),
         active_pair_handle: None,
         pending_recovery: BTreeMap::new(),
@@ -725,6 +782,7 @@ async fn dispatch_request(
             listen_addrs: Vec<String>,
             lan_enabled: bool,
             allow_set: SyncAllowSet,
+            discovery_keys: DiscoveryKeyCache,
         },
         PairStart {
             vid: VaultId,
@@ -742,6 +800,7 @@ async fn dispatch_request(
             data_dir: PathBuf,
             identity: DeviceIdentity,
             device_name: String,
+            joiner_sync_addrs: Vec<String>,
             addr: String,
             code: Zeroizing<String>,
             expected_fp: Option<KeyId>,
@@ -751,6 +810,7 @@ async fn dispatch_request(
             url: String,
             token: Zeroizing<String>,
             allow_insecure_loopback: bool,
+            allow_private: bool,
         },
         SyncPeer {
             vid: VaultId,
@@ -775,6 +835,7 @@ async fn dispatch_request(
         Http {
             url: String,
             token: Zeroizing<String>,
+            allow_private: bool,
         },
         Dir {
             path: String,
@@ -843,15 +904,24 @@ async fn dispatch_request(
                 })
             }
             DaemonRequest::Unlock { passphrase } => {
-                match inner.device_store.unlock(passphrase.as_bytes()) {
-                    Ok((device_root, identity, dev_state, state_gen, passphrase_slot)) => {
+                match inner.device_store.unlock_checked(passphrase.as_bytes()) {
+                    Ok(outcome) => {
                         let old_handles = inner.clear_unlocked_state();
                         old_handles.shutdown_all();
                         inner.taint.reset_on_unlock();
 
                         let known_vids: BTreeSet<VaultId> =
-                            dev_state.vault_names.keys().copied().collect();
-                        if let Err(e) =
+                            outcome.state.vault_names.keys().copied().collect();
+                        if outcome.fell_back_past_newer_state {
+                            // Never prune committed vault dirs when falling back past a corrupt
+                            // newer state file, as those vaults may belong to the newer generation.
+                            if let Err(e) = VaultStore::prune_staging_vault_dirs(&inner.data_dir) {
+                                return err_resp(
+                                    "store",
+                                    &format!("failed pruning staging vault dirs: {e}"),
+                                );
+                            }
+                        } else if let Err(e) =
                             VaultStore::prune_orphan_vault_dirs(&inner.data_dir, &known_vids)
                         {
                             return err_resp(
@@ -860,13 +930,13 @@ async fn dispatch_request(
                             );
                         }
 
-                        let id_clone = DeviceIdentity::from_seed(*identity.seed_bytes());
+                        let id_clone = DeviceIdentity::from_seed(*outcome.identity.seed_bytes());
                         inner.session = Some(UnlockedSession {
-                            device_root,
-                            identity,
-                            state: dev_state,
-                            state_gen,
-                            passphrase_slot,
+                            device_root: outcome.device_root,
+                            identity: outcome.identity,
+                            state: outcome.state,
+                            state_gen: outcome.generation,
+                            passphrase_slot: outcome.passphrase_slot,
                             last_active: Instant::now(),
                         });
 
@@ -889,6 +959,7 @@ async fn dispatch_request(
                             listen_addrs: inner.listen_addrs.clone(),
                             lan_enabled: inner.lan_enabled,
                             allow_set: inner.allow_set.clone(),
+                            discovery_keys: inner.discovery_keys.clone(),
                         })
                     }
                     Err(e) => Err(err_resp("unlock-failed", &e.to_string())),
@@ -937,11 +1008,13 @@ async fn dispatch_request(
                 let identity = DeviceIdentity::from_seed(*s.identity.seed_bytes());
                 let approver_fp = s.identity.net_id().to_hex();
                 let code = generate_pairing_code();
-                let gate = match inner.pair_slot.reserve(
+                let sync_listen_addrs = inner.active_sync_listen_addrs();
+                let gate = match inner.pair_slot.reserve_with_sync_addrs(
                     &code,
                     vid,
                     parsed_role,
                     pins,
+                    sync_listen_addrs,
                     PAIRING_TTL,
                 ) {
                     Ok(g) => g,
@@ -995,10 +1068,12 @@ async fn dispatch_request(
                 let identity = DeviceIdentity::from_seed(*s.identity.seed_bytes());
                 let device_name = s.state.device_name.clone();
                 let data_dir = inner.data_dir.clone();
+                let joiner_sync_addrs = inner.active_sync_listen_addrs();
                 Ok(AsyncAction::PairJoin {
                     data_dir,
                     identity,
                     device_name,
+                    joiner_sync_addrs,
                     addr,
                     code,
                     expected_fp,
@@ -1009,6 +1084,7 @@ async fn dispatch_request(
                 url,
                 token,
                 allow_insecure_loopback,
+                allow_private,
             } => {
                 let Some(ref mut s) = inner.session else {
                     return err_resp("locked", "vault is locked");
@@ -1022,6 +1098,7 @@ async fn dispatch_request(
                     url,
                     token,
                     allow_insecure_loopback,
+                    allow_private,
                 })
             }
             DaemonRequest::SyncPeer {
@@ -1136,6 +1213,7 @@ async fn dispatch_request(
                         RemoteKind::Http {
                             url: rc.url.clone(),
                             token: Zeroizing::new(rc.token.clone()),
+                            allow_private: rc.allow_private,
                         },
                         (target.clone(), vid),
                     )
@@ -1184,6 +1262,7 @@ async fn dispatch_request(
                         RemoteKind::Http {
                             url: rc.url.clone(),
                             token: Zeroizing::new(rc.token.clone()),
+                            allow_private: rc.allow_private,
                         },
                         (remote_dir.clone(), vid),
                     )
@@ -1236,6 +1315,7 @@ async fn dispatch_request(
             listen_addrs,
             lan_enabled,
             allow_set,
+            discovery_keys,
         } => {
             if listen_addrs.is_empty() && !lan_enabled {
                 return DaemonResponse::Ok {
@@ -1244,6 +1324,7 @@ async fn dispatch_request(
             }
             let provider = Arc::new(DaemonSyncProvider {
                 state: state.clone(),
+                discovery_keys,
             });
             let id_arc = Arc::new(identity);
             let mut sync_handles = Vec::new();
@@ -1407,6 +1488,18 @@ async fn dispatch_request(
                         });
                     peer_entry.sign_key = outcome.member.sign_key;
                     peer_entry.device_name = outcome.device_name.clone();
+                    let peer_ip_str = outcome.peer_ip.map(|ip| ip.to_string());
+                    for (host, port) in resolve_peer_sync_addrs(
+                        &outcome.joiner_sync_addrs,
+                        peer_ip_str.as_deref(),
+                    ) {
+                        peer_entry.upsert_addr(PeerAddr {
+                            host,
+                            port,
+                            source: AddrSource::Pairing,
+                            last_ok_day: Some(today_day_num()),
+                        });
+                    }
 
                     if let Err(r) = inner.save_staged_state(staged) {
                         return r;
@@ -1436,16 +1529,18 @@ async fn dispatch_request(
             data_dir,
             identity,
             device_name,
+            joiner_sync_addrs,
             addr,
             code,
             expected_fp,
         } => {
             let my_sign_id = identity.sign_id();
             let id_arc = Arc::new(identity);
-            let pair_res = dial_and_pair(
+            let pair_res = dial_and_pair_with_addrs(
                 &addr,
                 id_arc,
                 device_name,
+                &joiner_sync_addrs,
                 &code,
                 expected_fp,
                 BTreeMap::new(),
@@ -1478,6 +1573,7 @@ async fn dispatch_request(
 
             let vid = welcome.vault_id;
             let vault_name = welcome.vault_name.clone();
+            let approver_sync_addrs = welcome.approver_sync_addrs.clone();
             let data_dir_clone = data_dir.clone();
             let install_res = tokio::task::spawn_blocking(move || {
                 VaultStore::install_vault_staged(
@@ -1497,8 +1593,8 @@ async fn dispatch_request(
 
             let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref s) = inner.session else {
-                let known: BTreeSet<VaultId> = BTreeSet::new();
-                let _ = VaultStore::prune_orphan_vault_dirs(&data_dir, &known);
+                // Only remove the single vault directory installed by this call; never prune other vaults.
+                let _ = VaultStore::remove_vault_dir(&data_dir, vid);
                 return err_resp("locked", "vault locked during pair join");
             };
             let mut staged = s.state.clone();
@@ -1523,7 +1619,12 @@ async fn dispatch_request(
                     });
                 peer_entry.sign_key = approver_sign;
                 peer_entry.device_name = approver_name;
-                if let Some((host, port)) = parse_host_port(&addr) {
+                // Store only the approver's advertised sync listen address(es), never the
+                // ephemeral pairing listener port.
+                let dial_host = parse_host_port(&addr).map(|(h, _)| h);
+                for (host, port) in
+                    resolve_peer_sync_addrs(&approver_sync_addrs, dial_host.as_deref())
+                {
                     peer_entry.upsert_addr(PeerAddr {
                         host,
                         port,
@@ -1533,12 +1634,7 @@ async fn dispatch_request(
                 }
             }
             if let Err(r) = inner.save_staged_state(staged) {
-                let known: BTreeSet<VaultId> = inner
-                    .session
-                    .as_ref()
-                    .map(|s| s.state.vault_names.keys().copied().collect())
-                    .unwrap_or_default();
-                let _ = VaultStore::prune_orphan_vault_dirs(&data_dir, &known);
+                let _ = VaultStore::remove_vault_dir(&data_dir, vid);
                 return r;
             }
             inner.rebuild_allow_set();
@@ -1561,9 +1657,11 @@ async fn dispatch_request(
             url,
             token,
             allow_insecure_loopback,
+            allow_private,
         } => {
             let cfg = HttpRemoteConfig::new(url.clone(), token.as_str())
-                .with_allow_http_loopback(allow_insecure_loopback);
+                .with_allow_http_loopback(allow_insecure_loopback)
+                .with_allow_private(allow_private);
             if let Err(e) = HttpObjectStore::connect(cfg).await {
                 return err_resp("remote-invalid", &e.to_string());
             }
@@ -1578,6 +1676,7 @@ async fn dispatch_request(
                 RemoteConfig {
                     url,
                     token: token.to_string(),
+                    allow_private,
                 },
             );
             if let Err(r) = inner.save_staged_state(staged) {
@@ -1808,10 +1907,15 @@ async fn dispatch_request(
                 let store = VaultStore::open(&data_dir, vid)
                     .map_err(|e| nyx_sync::SyncError::Io(std::io::Error::other(e.to_string())))?;
                 let sync_res: nyx_sync::Result<RemoteSyncReport> = match remote_kind {
-                    RemoteKind::Http { url, token } => {
+                    RemoteKind::Http {
+                        url,
+                        token,
+                        allow_private,
+                    } => {
                         let allow_loopback = url_is_explicit_loopback(&url);
                         let cfg = HttpRemoteConfig::new(url, token.as_str())
-                            .with_allow_http_loopback(allow_loopback);
+                            .with_allow_http_loopback(allow_loopback)
+                            .with_allow_private(allow_private);
                         let mut remote = HttpObjectStore::new(cfg).map_err(|e| {
                             nyx_sync::SyncError::Rejected(e.to_string())
                         })?;
@@ -1906,10 +2010,15 @@ async fn dispatch_request(
                         nyx_sync::SyncError::Io(std::io::Error::other(e.to_string()))
                     })?;
                     let sync_res2: nyx_sync::Result<RemoteSyncReport> = match rk_clone {
-                        RemoteKind::Http { url, token } => {
+                        RemoteKind::Http {
+                            url,
+                            token,
+                            allow_private,
+                        } => {
                             let allow_loopback = url_is_explicit_loopback(&url);
                             let cfg = HttpRemoteConfig::new(url, token.as_str())
-                                .with_allow_http_loopback(allow_loopback);
+                                .with_allow_http_loopback(allow_loopback)
+                                .with_allow_private(allow_private);
                             let mut remote = HttpObjectStore::new(cfg)
                                 .map_err(|e| nyx_sync::SyncError::Rejected(e.to_string()))?;
                             sync_with_remote(
@@ -2674,85 +2783,104 @@ fn dispatch_sync_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let (store, membership, view) = match inner.load_vault(vid) {
-                Ok(v) => v,
-                Err(r) => return r,
+            let store = match VaultStore::open(&inner.data_dir, vid) {
+                Ok(st) => st,
+                Err(e) => return err_resp("store", &e.to_string()),
             };
-            let target = match resolve_active_member_key(&membership, &who) {
-                Ok(k) => k,
-                Err(r) => return r,
-            };
-            let Some(ref mut s) = inner.session else {
-                return err_resp("locked", "vault is locked");
-            };
-            s.last_active = Instant::now();
-            let my_id = s.identity.sign_id();
-            let keys = membership.derive_epoch_keys(s.identity.kem_secret());
-            if let Some(reason) = membership.check_parking(my_id, &keys) {
-                return err_resp(
-                    "parked",
-                    &format!("member remove refused while parked: {}", format_parking_reason(&reason)),
-                );
-            }
-            if let Err(r) = check_owner_authority(&membership, my_id, target, None) {
-                return r;
-            }
-            let cur_ep_id = membership.current_epoch_id;
-            let Some(cur_key) = keys.get(&cur_ep_id) else {
-                return err_resp("missing-key", "device missing current epoch key");
-            };
-            let cutoff_data_head = match find_cutoff_data_head(&store, &view, target) {
-                Ok(c) => c,
-                Err(r) => return r,
-            };
-            let mut recipients: Vec<_> = membership
-                .active_members
-                .values()
-                .filter(|m| m.bundle.sign_key != target && m.role.can_read_raw_secrets())
-                .map(|m| &m.bundle.kem_key)
-                .collect();
-            recipients.push(&membership.recovery_root.kem_key);
+            let (vault_name, target, target_name) = {
+                let locked = match store.lock_exclusive() {
+                    Ok(l) => l,
+                    Err(e) => return err_resp("store", &e.to_string()),
+                };
+                let membership = match inner.load_vault_membership_locked(vid, &locked) {
+                    Ok(m) => m,
+                    Err(r) => return r,
+                };
+                let target = match resolve_active_member_key(&membership, &who) {
+                    Ok(k) => k,
+                    Err(r) => return r,
+                };
+                let Some(ref mut s) = inner.session else {
+                    return err_resp("locked", "vault is locked");
+                };
+                s.last_active = Instant::now();
+                let my_id = s.identity.sign_id();
+                let keys = membership.derive_epoch_keys(s.identity.kem_secret());
+                if let Some(reason) = membership.check_parking(my_id, &keys) {
+                    return err_resp(
+                        "parked",
+                        &format!(
+                            "member remove refused while parked: {}",
+                            format_parking_reason(&reason)
+                        ),
+                    );
+                }
+                if let Err(r) = check_owner_authority(&membership, my_id, target, None) {
+                    return r;
+                }
+                let cur_ep_id = membership.current_epoch_id;
+                let Some(cur_key) = keys.get(&cur_ep_id) else {
+                    return err_resp("missing-key", "device missing current epoch key");
+                };
+                let data_frames = match locked.read_data_frames() {
+                    Ok(df) => df,
+                    Err(e) => return err_resp("store", &e.to_string()),
+                };
+                let view = match VaultView::fold(&membership, &data_frames, &keys) {
+                    Ok(v) => v,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                let cutoff_data_head = find_cutoff_data_head_in_frames(vid, &data_frames, &view, target);
+                let mut recipients: Vec<_> = membership
+                    .active_members
+                    .values()
+                    .filter(|m| m.bundle.sign_key != target && m.role.can_read_raw_secrets())
+                    .map(|m| &m.bundle.kem_key)
+                    .collect();
+                recipients.push(&membership.recovery_root.kem_key);
 
-            let (new_epoch, _) = match EpochBundle::mint(
-                membership.current_epoch() + 1,
-                &recipients,
-                Some((cur_ep_id, &**cur_key)),
-            ) {
-                Ok(e) => e,
-                Err(e) => return err_resp("core", &e.to_string()),
+                let (new_epoch, _) = match EpochBundle::mint(
+                    membership.current_epoch() + 1,
+                    &recipients,
+                    Some((cur_ep_id, &**cur_key)),
+                ) {
+                    Ok(e) => e,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                let seq = match membership.next_seq(my_id) {
+                    Ok(n) => n,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
+                let frame = match SignedFrame::sign_device(
+                    &s.identity,
+                    vid,
+                    seq,
+                    parents,
+                    FrameBody::Member(MemberOp::Remove {
+                        target,
+                        cutoff_data_head,
+                        new_epoch,
+                    }),
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                if let Err(e) = locked.append_member_frame(&frame) {
+                    return err_resp("store", &e.to_string());
+                }
+                let target_name = membership
+                    .active_members
+                    .get(&target)
+                    .map(|m| m.device_name.clone())
+                    .unwrap_or_else(|| target.short_hex());
+                (membership.vault_name, target, target_name)
             };
-            let seq = match membership.next_seq(my_id) {
-                Ok(n) => n,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
-            let frame = match SignedFrame::sign_device(
-                &s.identity,
-                vid,
-                seq,
-                parents,
-                FrameBody::Member(MemberOp::Remove {
-                    target,
-                    cutoff_data_head,
-                    new_epoch,
-                }),
-            ) {
-                Ok(f) => f,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            if let Err(e) = store.append_member_frame(&frame) {
-                return err_resp("store", &e.to_string());
-            }
-            let target_name = membership
-                .active_members
-                .get(&target)
-                .map(|m| m.device_name.clone())
-                .unwrap_or_else(|| target.short_hex());
             inner.rebuild_allow_set();
             inner.log_activity(
                 ActivityKind::MemberChange,
                 Some(caller_pid),
-                Some(membership.vault_name),
+                Some(vault_name),
                 &target_name,
                 "removed member and rotated epoch",
                 "ok",
@@ -2770,108 +2898,127 @@ fn dispatch_sync_request(
                 Ok(r) => r,
                 Err(e) => return err_resp("bad-role", &e.to_string()),
             };
-            let (store, membership, view) = match inner.load_vault(vid) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            let target = match resolve_active_member_key(&membership, &who) {
-                Ok(k) => k,
-                Err(r) => return r,
-            };
-            let Some(ref mut s) = inner.session else {
-                return err_resp("locked", "vault is locked");
-            };
-            s.last_active = Instant::now();
-            let my_id = s.identity.sign_id();
-            let keys = membership.derive_epoch_keys(s.identity.kem_secret());
-            if let Some(reason) = membership.check_parking(my_id, &keys) {
-                return err_resp(
-                    "parked",
-                    &format!("member role change refused while parked: {}", format_parking_reason(&reason)),
-                );
-            }
-            if let Err(r) = check_owner_authority(&membership, my_id, target, Some(new_role)) {
-                return r;
-            }
-            let old_role = membership.active_members[&target].role;
-            if new_role == old_role {
-                return err_resp("no-changes", "member already has that role");
-            }
-            let cur_ep_id = membership.current_epoch_id;
-            let Some(cur_key) = keys.get(&cur_ep_id) else {
-                return err_resp("missing-key", "device missing current epoch key");
-            };
-            let is_demotion = new_role > old_role;
-            let cutoff_data_head = if is_demotion {
-                match find_cutoff_data_head(&store, &view, target) {
-                    Ok(c) => c,
-                    Err(r) => return r,
-                }
-            } else {
-                None
-            };
-            let set_role_seq = match membership.next_seq(my_id) {
-                Ok(n) => n,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
-            let set_role_frame = match SignedFrame::sign_device(
-                &s.identity,
-                vid,
-                set_role_seq,
-                parents,
-                FrameBody::Member(MemberOp::SetRole {
-                    target,
-                    role: new_role,
-                    cutoff_data_head,
-                }),
-            ) {
-                Ok(f) => f,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            let set_role_hash = match store.append_member_frame(&set_role_frame) {
-                Ok(h) => h,
+            let store = match VaultStore::open(&inner.data_dir, vid) {
+                Ok(st) => st,
                 Err(e) => return err_resp("store", &e.to_string()),
             };
-
-            if old_role.can_read_raw_secrets() && !new_role.can_read_raw_secrets() {
-                let mut recipients: Vec<_> = membership
-                    .active_members
-                    .values()
-                    .filter(|m| m.bundle.sign_key != target && m.role.can_read_raw_secrets())
-                    .map(|m| &m.bundle.kem_key)
-                    .collect();
-                recipients.push(&membership.recovery_root.kem_key);
-
-                let (new_epoch, _) = match EpochBundle::mint(
-                    membership.current_epoch() + 1,
-                    &recipients,
-                    Some((cur_ep_id, &**cur_key)),
-                ) {
-                    Ok(e) => e,
+            let (vault_name, target_name, old_role) = {
+                let locked = match store.lock_exclusive() {
+                    Ok(l) => l,
+                    Err(e) => return err_resp("store", &e.to_string()),
+                };
+                let membership = match inner.load_vault_membership_locked(vid, &locked) {
+                    Ok(m) => m,
+                    Err(r) => return r,
+                };
+                let target = match resolve_active_member_key(&membership, &who) {
+                    Ok(k) => k,
+                    Err(r) => return r,
+                };
+                let Some(ref mut s) = inner.session else {
+                    return err_resp("locked", "vault is locked");
+                };
+                s.last_active = Instant::now();
+                let my_id = s.identity.sign_id();
+                let keys = membership.derive_epoch_keys(s.identity.kem_secret());
+                if let Some(reason) = membership.check_parking(my_id, &keys) {
+                    return err_resp(
+                        "parked",
+                        &format!(
+                            "member role change refused while parked: {}",
+                            format_parking_reason(&reason)
+                        ),
+                    );
+                }
+                if let Err(r) = check_owner_authority(&membership, my_id, target, Some(new_role)) {
+                    return r;
+                }
+                let old_role = membership.active_members[&target].role;
+                if new_role == old_role {
+                    return err_resp("no-changes", "member already has that role");
+                }
+                let cur_ep_id = membership.current_epoch_id;
+                let Some(cur_key) = keys.get(&cur_ep_id) else {
+                    return err_resp("missing-key", "device missing current epoch key");
+                };
+                let is_demotion = new_role > old_role;
+                let cutoff_data_head = if is_demotion {
+                    let data_frames = match locked.read_data_frames() {
+                        Ok(df) => df,
+                        Err(e) => return err_resp("store", &e.to_string()),
+                    };
+                    let view = match VaultView::fold(&membership, &data_frames, &keys) {
+                        Ok(v) => v,
+                        Err(e) => return err_resp("core", &e.to_string()),
+                    };
+                    find_cutoff_data_head_in_frames(vid, &data_frames, &view, target)
+                } else {
+                    None
+                };
+                let set_role_seq = match membership.next_seq(my_id) {
+                    Ok(n) => n,
                     Err(e) => return err_resp("core", &e.to_string()),
                 };
-                let rot_frame = match SignedFrame::sign_device(
+                let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
+                let set_role_frame = match SignedFrame::sign_device(
                     &s.identity,
                     vid,
-                    set_role_seq + 1,
-                    vec![set_role_hash],
-                    FrameBody::Member(MemberOp::RotateEpoch { new_epoch }),
+                    set_role_seq,
+                    parents,
+                    FrameBody::Member(MemberOp::SetRole {
+                        target,
+                        role: new_role,
+                        cutoff_data_head,
+                    }),
                 ) {
                     Ok(f) => f,
                     Err(e) => return err_resp("core", &e.to_string()),
                 };
-                if let Err(e) = store.append_member_frame(&rot_frame) {
-                    return err_resp("store", &e.to_string());
-                }
-            }
+                let set_role_hash = match locked.append_member_frame(&set_role_frame) {
+                    Ok(h) => h,
+                    Err(e) => return err_resp("store", &e.to_string()),
+                };
 
-            let target_name = membership.active_members[&target].device_name.clone();
+                if old_role.can_read_raw_secrets() && !new_role.can_read_raw_secrets() {
+                    let mut recipients: Vec<_> = membership
+                        .active_members
+                        .values()
+                        .filter(|m| m.bundle.sign_key != target && m.role.can_read_raw_secrets())
+                        .map(|m| &m.bundle.kem_key)
+                        .collect();
+                    recipients.push(&membership.recovery_root.kem_key);
+
+                    let (new_epoch, _) = match EpochBundle::mint(
+                        membership.current_epoch() + 1,
+                        &recipients,
+                        Some((cur_ep_id, &**cur_key)),
+                    ) {
+                        Ok(e) => e,
+                        Err(e) => return err_resp("core", &e.to_string()),
+                    };
+                    let rot_frame = match SignedFrame::sign_device(
+                        &s.identity,
+                        vid,
+                        set_role_seq + 1,
+                        vec![set_role_hash],
+                        FrameBody::Member(MemberOp::RotateEpoch { new_epoch }),
+                    ) {
+                        Ok(f) => f,
+                        Err(e) => return err_resp("core", &e.to_string()),
+                    };
+                    if let Err(e) = locked.append_member_frame(&rot_frame) {
+                        return err_resp("store", &e.to_string());
+                    }
+                }
+
+                let target_name = membership.active_members[&target].device_name.clone();
+                (membership.vault_name, target_name, old_role)
+            };
             inner.rebuild_allow_set();
             inner.log_activity(
                 ActivityKind::MemberChange,
                 Some(caller_pid),
-                Some(membership.vault_name),
+                Some(vault_name),
                 &target_name,
                 format!("role {} -> {}", role_str(old_role), role_str(new_role)),
                 "ok",
@@ -2888,65 +3035,79 @@ fn dispatch_sync_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let (store, membership, _) = match inner.load_vault(vid) {
-                Ok(v) => v,
-                Err(r) => return r,
+            let store = match VaultStore::open(&inner.data_dir, vid) {
+                Ok(st) => st,
+                Err(e) => return err_resp("store", &e.to_string()),
             };
-            let Some(ref mut s) = inner.session else {
-                return err_resp("locked", "vault is locked");
-            };
-            s.last_active = Instant::now();
-            let my_id = s.identity.sign_id();
-            if membership.role_of(my_id) != Some(MemberRole::Owner) {
-                return err_resp("forbidden", "only Owner can rotate vault epoch");
-            }
-            let keys = membership.derive_epoch_keys(s.identity.kem_secret());
-            match membership.check_parking(my_id, &keys) {
-                None | Some(ParkingReason::NeedsCleanTipRotation) => {}
-                Some(other) => {
-                    return err_resp(
-                        "parked",
-                        &format!("epoch rotation refused while parked: {}", format_parking_reason(&other)),
-                    );
+            let (vault_name, next_epoch) = {
+                let locked = match store.lock_exclusive() {
+                    Ok(l) => l,
+                    Err(e) => return err_resp("store", &e.to_string()),
+                };
+                let membership = match inner.load_vault_membership_locked(vid, &locked) {
+                    Ok(m) => m,
+                    Err(r) => return r,
+                };
+                let Some(ref mut s) = inner.session else {
+                    return err_resp("locked", "vault is locked");
+                };
+                s.last_active = Instant::now();
+                let my_id = s.identity.sign_id();
+                if membership.role_of(my_id) != Some(MemberRole::Owner) {
+                    return err_resp("forbidden", "only Owner can rotate vault epoch");
                 }
-            }
-            let cur_ep_id = membership.current_epoch_id;
-            let Some(cur_key) = keys.get(&cur_ep_id) else {
-                return err_resp("missing-key", "device missing current epoch key");
+                let keys = membership.derive_epoch_keys(s.identity.kem_secret());
+                match membership.check_parking(my_id, &keys) {
+                    None | Some(ParkingReason::NeedsCleanTipRotation) => {}
+                    Some(other) => {
+                        return err_resp(
+                            "parked",
+                            &format!(
+                                "epoch rotation refused while parked: {}",
+                                format_parking_reason(&other)
+                            ),
+                        );
+                    }
+                }
+                let cur_ep_id = membership.current_epoch_id;
+                let Some(cur_key) = keys.get(&cur_ep_id) else {
+                    return err_resp("missing-key", "device missing current epoch key");
+                };
+                let recipients = membership.active_kem_recipients();
+                let next_epoch = membership.current_epoch() + 1;
+                let (new_epoch, _) = match EpochBundle::mint(
+                    next_epoch,
+                    &recipients,
+                    Some((cur_ep_id, &**cur_key)),
+                ) {
+                    Ok(e) => e,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                let seq = match membership.next_seq(my_id) {
+                    Ok(n) => n,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
+                let frame = match SignedFrame::sign_device(
+                    &s.identity,
+                    vid,
+                    seq,
+                    parents,
+                    FrameBody::Member(MemberOp::RotateEpoch { new_epoch }),
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                if let Err(e) = locked.append_member_frame(&frame) {
+                    return err_resp("store", &e.to_string());
+                }
+                (membership.vault_name, next_epoch)
             };
-            let recipients = membership.active_kem_recipients();
-            let (new_epoch, _) = match EpochBundle::mint(
-                membership.current_epoch() + 1,
-                &recipients,
-                Some((cur_ep_id, &**cur_key)),
-            ) {
-                Ok(e) => e,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            let seq = match membership.next_seq(my_id) {
-                Ok(n) => n,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
-            let frame = match SignedFrame::sign_device(
-                &s.identity,
-                vid,
-                seq,
-                parents,
-                FrameBody::Member(MemberOp::RotateEpoch { new_epoch }),
-            ) {
-                Ok(f) => f,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            if let Err(e) = store.append_member_frame(&frame) {
-                return err_resp("store", &e.to_string());
-            }
-            let next_epoch = membership.current_epoch() + 1;
             inner.rebuild_allow_set();
             inner.log_activity(
                 ActivityKind::MemberChange,
                 Some(caller_pid),
-                Some(membership.vault_name),
+                Some(vault_name),
                 "epoch-rotate",
                 format!("epoch {next_epoch}"),
                 "ok",
@@ -3031,78 +3192,92 @@ fn dispatch_sync_request(
                 return err_resp("expired", "recovery rotation prepare expired (10-min TTL)");
             }
             let vid = pending.vault_id;
-            let (store, membership, _) = match inner.load_vault(vid) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            let Some(ref mut s) = inner.session else {
-                return err_resp("locked", "vault is locked");
-            };
-            s.last_active = Instant::now();
-            if pending.old_recovery.sign_id() != membership.recovery_root.sign_key {
-                return err_resp(
-                    "stale",
-                    "vault recovery root changed before commit",
-                );
-            }
-            let dev_keys = membership.derive_epoch_keys(s.identity.kem_secret());
-            if let Some(reason) = membership.check_parking(s.identity.sign_id(), &dev_keys) {
-                return err_resp(
-                    "parked",
-                    &format!(
-                        "recovery rotation refused while parked: {}",
-                        format_parking_reason(&reason)
-                    ),
-                );
-            }
-            let cur_ep_id = membership.current_epoch_id;
-            let rec_keys = membership.derive_epoch_keys(pending.old_recovery.kem_secret());
-            let Some(cur_key) = rec_keys.get(&cur_ep_id).or_else(|| dev_keys.get(&cur_ep_id))
-            else {
-                return err_resp("missing-key", "missing current epoch key for recovery rotation");
-            };
-
-            // Explicitly exclude old recovery root; include new recovery root + readable active members.
-            let new_rec_bundle = pending.new_recovery.public_bundle();
-            let mut recipients: Vec<_> = membership
-                .active_members
-                .values()
-                .filter(|m| m.role.can_read_raw_secrets())
-                .map(|m| &m.bundle.kem_key)
-                .collect();
-            recipients.push(&new_rec_bundle.kem_key);
-
-            let (new_epoch, _) = match EpochBundle::mint(
-                membership.current_epoch() + 1,
-                &recipients,
-                Some((cur_ep_id, &**cur_key)),
-            ) {
-                Ok(e) => e,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            let seq = match membership.next_seq(pending.old_recovery.sign_id()) {
-                Ok(n) => n,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
-            let rot_frame = match SignedFrame::sign_recovery(
-                &pending.old_recovery,
-                vid,
-                seq,
-                parents,
-                FrameBody::Member(MemberOp::RotateRecovery {
-                    new_recovery: new_rec_bundle,
-                    new_epoch,
-                }),
-            ) {
-                Ok(f) => f,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            let rot_hash = match store.append_member_frame(&rot_frame) {
-                Ok(h) => h,
+            let store = match VaultStore::open(&inner.data_dir, vid) {
+                Ok(st) => st,
                 Err(e) => return err_resp("store", &e.to_string()),
             };
+            let (vault_name, rot_hash) = {
+                let locked = match store.lock_exclusive() {
+                    Ok(l) => l,
+                    Err(e) => return err_resp("store", &e.to_string()),
+                };
+                let membership = match inner.load_vault_membership_locked(vid, &locked) {
+                    Ok(m) => m,
+                    Err(r) => return r,
+                };
+                let Some(ref mut s) = inner.session else {
+                    return err_resp("locked", "vault is locked");
+                };
+                s.last_active = Instant::now();
+                if pending.old_recovery.sign_id() != membership.recovery_root.sign_key {
+                    return err_resp("stale", "vault recovery root changed before commit");
+                }
+                let dev_keys = membership.derive_epoch_keys(s.identity.kem_secret());
+                if let Some(reason) = membership.check_parking(s.identity.sign_id(), &dev_keys) {
+                    return err_resp(
+                        "parked",
+                        &format!(
+                            "recovery rotation refused while parked: {}",
+                            format_parking_reason(&reason)
+                        ),
+                    );
+                }
+                let cur_ep_id = membership.current_epoch_id;
+                let rec_keys = membership.derive_epoch_keys(pending.old_recovery.kem_secret());
+                let Some(cur_key) = rec_keys.get(&cur_ep_id).or_else(|| dev_keys.get(&cur_ep_id))
+                else {
+                    return err_resp(
+                        "missing-key",
+                        "missing current epoch key for recovery rotation",
+                    );
+                };
 
+                // Explicitly exclude old recovery root; include new recovery root + readable active members.
+                let new_rec_bundle = pending.new_recovery.public_bundle();
+                let mut recipients: Vec<_> = membership
+                    .active_members
+                    .values()
+                    .filter(|m| m.role.can_read_raw_secrets())
+                    .map(|m| &m.bundle.kem_key)
+                    .collect();
+                recipients.push(&new_rec_bundle.kem_key);
+
+                let (new_epoch, _) = match EpochBundle::mint(
+                    membership.current_epoch() + 1,
+                    &recipients,
+                    Some((cur_ep_id, &**cur_key)),
+                ) {
+                    Ok(e) => e,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                let seq = match membership.next_seq(pending.old_recovery.sign_id()) {
+                    Ok(n) => n,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
+                let rot_frame = match SignedFrame::sign_recovery(
+                    &pending.old_recovery,
+                    vid,
+                    seq,
+                    parents,
+                    FrameBody::Member(MemberOp::RotateRecovery {
+                        new_recovery: new_rec_bundle,
+                        new_epoch,
+                    }),
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                let rot_hash = match locked.append_member_frame(&rot_frame) {
+                    Ok(h) => h,
+                    Err(e) => return err_resp("store", &e.to_string()),
+                };
+                (membership.vault_name, rot_hash)
+            };
+
+            let Some(ref s) = inner.session else {
+                return err_resp("locked", "vault is locked");
+            };
             let mut staged = s.state.clone();
             staged
                 .pinned_recovery_rotations
@@ -3116,7 +3291,7 @@ fn dispatch_sync_request(
             inner.log_activity(
                 ActivityKind::MemberChange,
                 Some(caller_pid),
-                Some(membership.vault_name),
+                Some(vault_name),
                 "recovery-rotate",
                 format!("new recovery {}", pending.new_recovery.sign_id().short_hex()),
                 "ok",
@@ -3137,68 +3312,80 @@ fn dispatch_sync_request(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let (store, membership, _) = match inner.load_vault(vid) {
-                Ok(v) => v,
-                Err(r) => return r,
+            let store = match VaultStore::open(&inner.data_dir, vid) {
+                Ok(st) => st,
+                Err(e) => return err_resp("store", &e.to_string()),
             };
-            let Some(ref mut s) = inner.session else {
-                return err_resp("locked", "vault is locked");
-            };
-            s.last_active = Instant::now();
-            let rec = match RecoveryRoot::from_mnemonic(&mnemonic) {
-                Ok(r) => r,
-                Err(e) => return err_resp("bad-mnemonic", &e.to_string()),
-            };
-            if rec.sign_id() != membership.recovery_root.sign_key {
-                return err_resp(
-                    "unauthorized",
-                    "mnemonic does not match vault's current recovery root",
-                );
-            }
-            let target = match resolve_fraud_target(&membership, &who) {
-                Ok(t) => t,
-                Err(r) => return r,
-            };
-            if target == rec.sign_id() {
-                return err_resp("forbidden", "recovery root cannot clear fraud for itself");
-            }
-            let matching_fps: Vec<_> = membership
-                .fraud_proofs
-                .iter()
-                .filter(|fp| fp.author == target)
-                .collect();
-            if matching_fps.is_empty() {
-                return err_resp("not-found", "no active fraud proofs for target");
-            }
+            let (vault_name, target) = {
+                let locked = match store.lock_exclusive() {
+                    Ok(l) => l,
+                    Err(e) => return err_resp("store", &e.to_string()),
+                };
+                let membership = match inner.load_vault_membership_locked(vid, &locked) {
+                    Ok(m) => m,
+                    Err(r) => return r,
+                };
+                let Some(ref mut s) = inner.session else {
+                    return err_resp("locked", "vault is locked");
+                };
+                s.last_active = Instant::now();
+                let rec = match RecoveryRoot::from_mnemonic(&mnemonic) {
+                    Ok(r) => r,
+                    Err(e) => return err_resp("bad-mnemonic", &e.to_string()),
+                };
+                if rec.sign_id() != membership.recovery_root.sign_key {
+                    return err_resp(
+                        "unauthorized",
+                        "mnemonic does not match vault's current recovery root",
+                    );
+                }
+                let target = match resolve_fraud_target(&membership, &who) {
+                    Ok(t) => t,
+                    Err(r) => return r,
+                };
+                if target == rec.sign_id() {
+                    return err_resp("forbidden", "recovery root cannot clear fraud for itself");
+                }
+                let matching_fps: Vec<_> = membership
+                    .fraud_proofs
+                    .iter()
+                    .filter(|fp| fp.author == target)
+                    .collect();
+                if matching_fps.is_empty() {
+                    return err_resp("not-found", "no active fraud proofs for target");
+                }
 
-            let mut parents_set: BTreeSet<FrameHash> = membership.heads.iter().copied().collect();
-            for fp in matching_fps {
-                parents_set.insert(fp.frame_a);
-                parents_set.insert(fp.frame_b);
-            }
-            let parents: Vec<FrameHash> = parents_set.into_iter().collect();
-            let seq = match membership.next_seq(rec.sign_id()) {
-                Ok(n) => n,
-                Err(e) => return err_resp("core", &e.to_string()),
+                let mut parents_set: BTreeSet<FrameHash> =
+                    membership.heads.iter().copied().collect();
+                for fp in matching_fps {
+                    parents_set.insert(fp.frame_a);
+                    parents_set.insert(fp.frame_b);
+                }
+                let parents: Vec<FrameHash> = parents_set.into_iter().collect();
+                let seq = match membership.next_seq(rec.sign_id()) {
+                    Ok(n) => n,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                let frame = match SignedFrame::sign_recovery(
+                    &rec,
+                    vid,
+                    seq,
+                    parents,
+                    FrameBody::Member(MemberOp::ClearFraud { target }),
+                ) {
+                    Ok(f) => f,
+                    Err(e) => return err_resp("core", &e.to_string()),
+                };
+                if let Err(e) = locked.append_member_frame(&frame) {
+                    return err_resp("store", &e.to_string());
+                }
+                (membership.vault_name, target)
             };
-            let frame = match SignedFrame::sign_recovery(
-                &rec,
-                vid,
-                seq,
-                parents,
-                FrameBody::Member(MemberOp::ClearFraud { target }),
-            ) {
-                Ok(f) => f,
-                Err(e) => return err_resp("core", &e.to_string()),
-            };
-            if let Err(e) = store.append_member_frame(&frame) {
-                return err_resp("store", &e.to_string());
-            }
             inner.rebuild_allow_set();
             inner.log_activity(
                 ActivityKind::MemberChange,
                 Some(caller_pid),
-                Some(membership.vault_name),
+                Some(vault_name),
                 "clear-fraud",
                 format!("target {}", target.short_hex()),
                 "ok",
@@ -3288,64 +3475,73 @@ fn dispatch_sync_request(
 }
 
 fn maybe_auto_rotate(inner: &mut DaemonInner, vid: VaultId) -> bool {
-    let Ok((store, membership, _)) = inner.load_vault(vid) else {
+    let Ok(store) = VaultStore::open(&inner.data_dir, vid) else {
         return false;
     };
-    let Some(ref s) = inner.session else {
-        return false;
-    };
-    if !membership.fraud_proofs.is_empty() || !membership.needs_rotation {
-        return false;
-    }
-    let keys = membership.derive_epoch_keys(s.identity.kem_secret());
-    let cur_ep_id = membership.current_epoch_id;
-    let Some(cur_key) = keys.get(&cur_ep_id) else {
-        return false;
-    };
-    let my_id = s.identity.sign_id();
-    let lowest_owner = membership
-        .active_members
-        .values()
-        .filter(|m| m.role == MemberRole::Owner)
-        .min_by(|a, b| a.rank.cmp(&b.rank));
-    if lowest_owner.is_none_or(|m| m.bundle.sign_key != my_id) {
-        return false;
-    }
+    let (vault_name, next_epoch) = {
+        let Ok(locked) = store.lock_exclusive() else {
+            return false;
+        };
+        let Ok(membership) = inner.load_vault_membership_locked(vid, &locked) else {
+            return false;
+        };
+        let Some(ref s) = inner.session else {
+            return false;
+        };
+        if !membership.fraud_proofs.is_empty() || !membership.needs_rotation {
+            return false;
+        }
+        let keys = membership.derive_epoch_keys(s.identity.kem_secret());
+        let cur_ep_id = membership.current_epoch_id;
+        let Some(cur_key) = keys.get(&cur_ep_id) else {
+            return false;
+        };
+        let my_id = s.identity.sign_id();
+        let lowest_owner = membership
+            .active_members
+            .values()
+            .filter(|m| m.role == MemberRole::Owner)
+            .min_by(|a, b| a.rank.cmp(&b.rank));
+        if lowest_owner.is_none_or(|m| m.bundle.sign_key != my_id) {
+            return false;
+        }
 
-    let recipients = membership.active_kem_recipients();
-    let Ok((new_epoch, _)) = EpochBundle::mint(
-        membership.current_epoch() + 1,
-        &recipients,
-        Some((cur_ep_id, &**cur_key)),
-    ) else {
-        return false;
-    };
-    let Ok(seq) = membership.next_seq(my_id) else {
-        return false;
-    };
-    let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
-    let Ok(frame) = SignedFrame::sign_device(
-        &s.identity,
-        vid,
-        seq,
-        parents,
-        FrameBody::Member(MemberOp::RotateEpoch { new_epoch }),
-    ) else {
-        return false;
-    };
-    if store.append_member_frame(&frame).is_ok() {
+        let recipients = membership.active_kem_recipients();
         let next_epoch = membership.current_epoch() + 1;
-        inner.log_activity(
-            ActivityKind::MemberChange,
-            None,
-            Some(membership.vault_name),
-            "epoch-auto-rotate",
-            format!("epoch {next_epoch}"),
-            "ok",
-        );
-        return true;
-    }
-    false
+        let Ok((new_epoch, _)) = EpochBundle::mint(
+            next_epoch,
+            &recipients,
+            Some((cur_ep_id, &**cur_key)),
+        ) else {
+            return false;
+        };
+        let Ok(seq) = membership.next_seq(my_id) else {
+            return false;
+        };
+        let parents: Vec<FrameHash> = membership.heads.iter().copied().collect();
+        let Ok(frame) = SignedFrame::sign_device(
+            &s.identity,
+            vid,
+            seq,
+            parents,
+            FrameBody::Member(MemberOp::RotateEpoch { new_epoch }),
+        ) else {
+            return false;
+        };
+        if locked.append_member_frame(&frame).is_err() {
+            return false;
+        }
+        (membership.vault_name, next_epoch)
+    };
+    inner.log_activity(
+        ActivityKind::MemberChange,
+        None,
+        Some(vault_name),
+        "epoch-auto-rotate",
+        format!("epoch {next_epoch}"),
+        "ok",
+    );
+    true
 }
 
 fn check_owner_authority(
@@ -3460,29 +3656,73 @@ fn resolve_fraud_target(
     }
 }
 
-fn find_cutoff_data_head(
-    store: &VaultStore,
+fn find_cutoff_data_head_in_frames(
+    vault_id: VaultId,
+    frames: &[SignedFrame],
     view: &VaultView,
     target: KeyId,
-) -> std::result::Result<Option<FrameHash>, DaemonResponse> {
-    let Some(&max_seq) = view.max_author_seq.get(&target) else {
-        return Ok(None);
-    };
-    let frames = store
-        .read_data_frames()
-        .map_err(|e| err_resp("store", &e.to_string()))?;
+) -> Option<FrameHash> {
+    let max_seq = *view.max_author_seq.get(&target)?;
     for f in frames {
         if let Ok((h, p)) = f.verify_and_decode() {
-            if p.vault_id == store.vault_id()
+            if p.vault_id == vault_id
                 && p.author == target
                 && p.seq == max_seq
                 && matches!(p.body, FrameBody::Data(_))
             {
-                return Ok(Some(h));
+                return Some(h);
             }
         }
     }
-    Ok(None)
+    None
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+fn is_unspecified_host(host: &str) -> bool {
+    host.parse::<IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_unspecified())
+}
+
+/// Resolve advertised sync listen addresses into concrete `(host, port)` pairs.
+/// If a peer advertised a wildcard address (`0.0.0.0`/`::`), or only a loopback address when
+/// we reached it over a non-loopback `fallback_host`, substitute `fallback_host` while keeping
+/// the peer's advertised sync port (never the ephemeral pairing port).
+fn resolve_peer_sync_addrs(
+    advertised: &[String],
+    fallback_host: Option<&str>,
+) -> Vec<(String, u16)> {
+    let fallback_is_remote = fallback_host
+        .is_some_and(|fh| !is_loopback_host(fh) && !is_unspecified_host(fh));
+    let mut out: Vec<(String, u16)> = Vec::new();
+    for raw in advertised {
+        let Some((host, port)) = parse_host_port(raw) else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let resolved_host = if is_unspecified_host(&host)
+            || (is_loopback_host(&host) && fallback_is_remote)
+        {
+            match fallback_host {
+                Some(fh) if !is_unspecified_host(fh) => fh.to_string(),
+                _ => continue,
+            }
+        } else {
+            host
+        };
+        let pair = (resolved_host, port);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
 }
 
 fn group_missing_peer_refs(
