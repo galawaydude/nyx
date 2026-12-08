@@ -10,7 +10,7 @@ makedepends=('cargo' 'cmake')
 optdepends=('pinentry: daemon-owned approval prompts')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('548b31ef45741a685ea81eca93dd7a1917664aead3dab42be4ed212b6179cef8')
 
 prepare() {
   cd "$pkgname-$pkgver"

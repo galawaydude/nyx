@@ -2,7 +2,7 @@ class Nyx < Formula
   desc "Post-quantum, local-first password manager"
   homepage "https://github.com/galawaydude/nyx"
   url "https://github.com/galawaydude/nyx/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
+  sha256 "548b31ef45741a685ea81eca93dd7a1917664aead3dab42be4ed212b6179cef8"
   license any_of: ["MIT", "Apache-2.0"]
   head "https://github.com/galawaydude/nyx.git", branch: "main"
 
