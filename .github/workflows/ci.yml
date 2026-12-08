@@ -15,7 +15,7 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -45,20 +45,20 @@ jobs:
   extension:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 24
       - name: Syntax
         run: for f in extensions/browser/*.js; do node --check "$f"; done
       - name: Tests
-        run: node --test extensions/browser/test/
+        run: node --test extensions/browser/test/*.test.js
 
   deb:
     runs-on: ubuntu-latest
     needs: rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-deb
@@ -67,7 +67,7 @@ jobs:
         run: |
           cargo build --release --locked -p nyx-cli -p nyx-remote-server
           cargo deb -p nyx-cli --no-build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: nyx-deb
           path: target/debian/*.deb

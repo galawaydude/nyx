@@ -22,7 +22,7 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Tag matches crate version
         run: |
@@ -48,7 +48,7 @@ jobs:
           cargo install cargo-deb --locked
           cargo deb -p nyx-cli --no-build
           cp target/debian/*.deb .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: dist-${{ matrix.arch }}
           path: |
@@ -58,12 +58,12 @@ jobs:
   extension:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Zip extension
         run: |
           cd extensions/browser
           zip -r "../../nyx-browser-extension-${GITHUB_REF_NAME}.zip" . -x 'test/*'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: dist-extension
           path: "*.zip"
@@ -74,7 +74,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           pattern: dist-*
           merge-multiple: true
