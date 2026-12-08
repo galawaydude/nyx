@@ -20,6 +20,5 @@ ksni = "0.3"
 nyx-cli = { path = "../nyx-cli" }
 nyx-core = { path = "../nyx-core" }
 nyx-crypto = { path = "../nyx-crypto" }
-png = "0.17"
 tokio.workspace = true
 zeroize.workspace = true

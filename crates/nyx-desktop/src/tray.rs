@@ -17,33 +17,40 @@ pub struct NyxTray {
     pub device: String,
 }
 
-const ICON_PNG: &[u8] = include_bytes!("../../../extensions/browser/icons/icon-48.png");
-
-fn icon() -> Vec<Icon> {
-    static ICON: OnceLock<Vec<Icon>> = OnceLock::new();
-    ICON.get_or_init(|| decode(ICON_PNG).into_iter().collect()).clone()
+fn inside(x: f32, y: f32) -> bool {
+    let d = |cx: f32, cy: f32| (x - cx).powi(2) + (y - cy).powi(2);
+    let crescent = d(0.46, 0.54) <= 0.36f32.powi(2) && d(0.68, 0.36) > 0.30f32.powi(2);
+    let star = d(0.80, 0.20) <= 0.065f32.powi(2);
+    crescent || star
 }
 
-fn decode(bytes: &[u8]) -> Option<Icon> {
-    let mut decoder = png::Decoder::new(bytes);
-    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let rgba = &buf[..info.buffer_size()];
-    let channels = info.color_type.samples();
-    if channels != 4 {
-        return None;
+fn moon(size: i32, alpha: f32) -> Icon {
+    const SS: i32 = 4;
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    for py in 0..size {
+        for px in 0..size {
+            let mut hits = 0;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let x = (px as f32 + (sx as f32 + 0.5) / SS as f32) / size as f32;
+                    let y = (py as f32 + (sy as f32 + 0.5) / SS as f32) / size as f32;
+                    if inside(x, y) {
+                        hits += 1;
+                    }
+                }
+            }
+            let a = (hits as f32 / (SS * SS) as f32 * alpha * 255.0).round() as u8;
+            data.extend_from_slice(&[a, 255, 255, 255]);
+        }
     }
-    let mut argb = Vec::with_capacity(rgba.len());
-    for px in rgba.as_chunks::<4>().0 {
-        argb.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
-    }
-    Some(Icon {
-        width: i32::try_from(info.width).ok()?,
-        height: i32::try_from(info.height).ok()?,
-        data: argb,
-    })
+    Icon { width: size, height: size, data }
+}
+
+fn icons(unlocked: bool) -> Vec<Icon> {
+    static ON: OnceLock<Vec<Icon>> = OnceLock::new();
+    static OFF: OnceLock<Vec<Icon>> = OnceLock::new();
+    let (cell, alpha) = if unlocked { (&ON, 1.0) } else { (&OFF, 0.42) };
+    cell.get_or_init(|| [16, 22, 24, 32, 48, 64].into_iter().map(|s| moon(s, alpha)).collect()).clone()
 }
 
 impl NyxTray {
@@ -66,7 +73,7 @@ impl Tray for NyxTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        icon()
+        icons(self.unlocked)
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -134,9 +141,15 @@ impl Tray for NyxTray {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_tray_icon_decodes_to_argb() {
-        let icon = super::decode(super::ICON_PNG).expect("icon decodes");
-        assert_eq!(icon.width, 48);
-        assert_eq!(icon.data.len(), 48 * 48 * 4);
+    fn tray_icons_are_white_and_dim_when_locked() {
+        let on = super::icons(true);
+        let off = super::icons(false);
+        let big = |v: &[ksni::Icon]| v.iter().find(|i| i.width == 32).cloned().expect("32px icon");
+        let (on, off) = (big(&on), big(&off));
+        assert_eq!(on.data.len(), 32 * 32 * 4);
+        let max_alpha = |i: &ksni::Icon| i.data.iter().step_by(4).copied().max().unwrap_or(0);
+        assert_eq!(max_alpha(&on), 255);
+        assert!(max_alpha(&off) < 120);
+        assert!(on.data.chunks(4).all(|p| p[1] == 255 && p[2] == 255 && p[3] == 255));
     }
 }
