@@ -13,7 +13,7 @@ use nyx_crypto::kdf::{
 use nyx_crypto::keys::{DeviceIdentity, KeyId};
 use nyx_crypto::mem::LockedSecret;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -249,6 +249,8 @@ pub struct DeviceStatePayload {
     pub approve_tainted: bool,
     #[serde(default)]
     pub approval_prompt: bool,
+    #[serde(default)]
+    pub never_save_origins: BTreeSet<String>,
 }
 
 pub struct DeviceStore {
@@ -329,6 +331,7 @@ impl DeviceStore {
             approve_mcp: true,
             approve_tainted: false,
             approval_prompt: false,
+            never_save_origins: BTreeSet::new(),
         };
         let passphrase_slot =
             seal_with_passphrase(passphrase, ROOT_AAD, device_root.as_bytes(), argon2)?;

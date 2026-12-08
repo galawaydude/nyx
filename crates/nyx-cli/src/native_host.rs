@@ -47,6 +47,15 @@ pub enum HostRequest {
         #[serde(default)]
         item_id: Option<String>,
     },
+    SaveCheck {
+        origin: String,
+        username: String,
+        #[serde(with = "crate::proto::serde_zeroizing_string")]
+        password: Zeroizing<String>,
+    },
+    NeverSave {
+        origin: String,
+    },
     PasskeyCandidates {
         origin: String,
         rp_id: String,
@@ -77,6 +86,8 @@ enum Kind {
     MatchLogins,
     Fill,
     Save,
+    SaveCheck,
+    NeverSave,
     PasskeyCandidates,
     PasskeyCreate,
     PasskeyGet,
@@ -156,6 +167,25 @@ fn translate(req: &HostRequest) -> Result<(Kind, DaemonRequest), HostError> {
                     .as_deref()
                     .map(|s| bounded(s, MAX_ID_CHARS, "item_id"))
                     .transpose()?,
+            },
+        ),
+        HostRequest::SaveCheck {
+            origin,
+            username,
+            password,
+        } => (
+            Kind::SaveCheck,
+            DaemonRequest::LoginSaveCheck {
+                origin: web_origin(origin)?,
+                username: bounded(username, 1024, "username")?,
+                password: password.clone(),
+            },
+        ),
+        HostRequest::NeverSave { origin } => (
+            Kind::NeverSave,
+            DaemonRequest::NeverSave {
+                origin: web_origin(origin)?,
+                never: true,
             },
         ),
         HostRequest::PasskeyCandidates { origin, rp_id } => (
@@ -298,6 +328,15 @@ fn render(kind: Kind, resp: &DaemonResponse) -> Result<ResultOut<'_>, HostError>
         (Kind::Save, DaemonResponse::LoginSaved { item_id, created }) => {
             json!({ "item_id": item_id, "created": created })
         }
+        (
+            Kind::SaveCheck,
+            DaemonResponse::SaveCheck {
+                outcome,
+                item_id,
+                username,
+            },
+        ) => json!({ "outcome": outcome.as_str(), "item_id": item_id, "username": username }),
+        (Kind::NeverSave, DaemonResponse::Ok { .. }) => json!({ "never": true }),
         (Kind::PasskeyCandidates, DaemonResponse::PasskeyCandidates { candidates }) => {
             json!({ "candidates": candidates })
         }

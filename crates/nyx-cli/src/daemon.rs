@@ -17,7 +17,7 @@ use crate::proto::{
     AutoSyncTargetStatus, DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse,
     FieldHistoryEntry, FilledCredential, FraudProofSummary, ItemDetail, ItemSummary,
     LoginMatchDetail, MemberSummary, MissingPeerRefGroup, PasskeyCandidate, PendingApprovalSummary,
-    ResolvedSecret, VaultSummary,
+    ResolvedSecret, SaveCheckOutcome, VaultSummary,
 };
 use anyhow::{Context, Result};
 use nyx_broker::proc_guard::{
@@ -79,6 +79,7 @@ const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 const RECOVERY_ROTATE_TTL: Duration = Duration::from_secs(600);
 const APPROVAL_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_APPROVALS: usize = 16;
+const MAX_NEVER_SAVE_ORIGINS: usize = 2000;
 const MAX_APPROVAL_PASSPHRASE_ATTEMPTS: u8 = 3;
 const MAX_APPROVAL_FAILS_BEFORE_LOCK: u8 = 5;
 const PROMPT_DENY_COOLDOWN: Duration = Duration::from_secs(60);
@@ -4533,6 +4534,124 @@ fn dispatch_sync_request(
                         created: true,
                     }
                 }
+            }
+        }
+        DaemonRequest::LoginSaveCheck {
+            origin,
+            username,
+            password,
+        } => {
+            let Some(page) = NormalizedOrigin::parse(&origin).filter(NormalizedOrigin::is_web) else {
+                return err_resp("bad-origin", "invalid web origin");
+            };
+            if password.is_empty() || password.len() > 4096 || username.len() > 1024 {
+                return err_resp("bad-request", "username or password is empty or too long");
+            }
+            let vids: Vec<VaultId> = match inner.session {
+                Some(ref mut s) => {
+                    s.last_active = Instant::now();
+                    if s.state.never_save_origins.contains(&page.origin_string()) {
+                        return DaemonResponse::SaveCheck {
+                            outcome: SaveCheckOutcome::Never,
+                            item_id: None,
+                            username: None,
+                        };
+                    }
+                    s.state.vault_names.keys().copied().collect()
+                }
+                None => return err_resp("locked", "vault is locked"),
+            };
+            let wanted = username.trim();
+            let mut same_user: Option<(String, Option<String>)> = None;
+            let mut nameless: Vec<(String, Option<String>)> = Vec::new();
+            for vid in vids {
+                let Ok((_, membership, view)) = inner.load_vault(vid) else {
+                    continue;
+                };
+                if !inner.can_read_raw(&membership) {
+                    continue;
+                }
+                for item in view.live_items() {
+                    if item.kind != ItemKind::Login || best_login_match(item, &page).is_none() {
+                        continue;
+                    }
+                    let saved_user = login_username(item);
+                    let same_password = item
+                        .fields
+                        .get("password")
+                        .and_then(FieldValue::as_str)
+                        .is_some_and(|p| nyx_crypto::mem::ct_eq(p.as_bytes(), password.as_bytes()));
+                    let user_matches = saved_user
+                        .as_deref()
+                        .is_some_and(|u| u.trim().eq_ignore_ascii_case(wanted));
+                    if wanted.is_empty() || user_matches {
+                        if same_password {
+                            return DaemonResponse::SaveCheck {
+                                outcome: SaveCheckOutcome::Unchanged,
+                                item_id: Some(item.id.to_hex()),
+                                username: saved_user,
+                            };
+                        }
+                        if wanted.is_empty() {
+                            nameless.push((item.id.to_hex(), saved_user));
+                        } else if same_user.is_none() {
+                            same_user = Some((item.id.to_hex(), saved_user));
+                        }
+                    }
+                }
+            }
+            let update = same_user.or_else(|| if nameless.len() == 1 { nameless.pop() } else { None });
+            match update {
+                Some((item_id, username)) => DaemonResponse::SaveCheck {
+                    outcome: SaveCheckOutcome::Update,
+                    item_id: Some(item_id),
+                    username,
+                },
+                None => DaemonResponse::SaveCheck {
+                    outcome: SaveCheckOutcome::New,
+                    item_id: None,
+                    username: None,
+                },
+            }
+        }
+        DaemonRequest::NeverSave { origin, never } => {
+            let Some(page) = NormalizedOrigin::parse(&origin).filter(NormalizedOrigin::is_web) else {
+                return err_resp("bad-origin", "invalid web origin");
+            };
+            let Some(ref s) = inner.session else {
+                return err_resp("locked", "vault is locked");
+            };
+            let key = page.origin_string();
+            let mut staged = s.state.clone();
+            let changed = if never {
+                if !staged.never_save_origins.contains(&key)
+                    && staged.never_save_origins.len() >= MAX_NEVER_SAVE_ORIGINS
+                {
+                    return err_resp("limit", "too many sites on the never-save list");
+                }
+                staged.never_save_origins.insert(key.clone())
+            } else {
+                staged.never_save_origins.remove(&key)
+            };
+            if changed && let Err(r) = inner.save_staged_state(staged) {
+                return r;
+            }
+            let message = match (never, changed) {
+                (true, true) => format!("Nyx will no longer offer to save logins for {key}"),
+                (true, false) => format!("{key} was already on the never-save list"),
+                (false, true) => format!("Nyx will offer to save logins for {key} again"),
+                (false, false) => format!("{key} was not on the never-save list"),
+            };
+            DaemonResponse::Ok {
+                message: Some(message),
+            }
+        }
+        DaemonRequest::NeverSaveList => {
+            let Some(ref s) = inner.session else {
+                return err_resp("locked", "vault is locked");
+            };
+            DaemonResponse::NeverSaveList {
+                origins: s.state.never_save_origins.iter().cloned().collect(),
             }
         }
         DaemonRequest::ImportChunk {

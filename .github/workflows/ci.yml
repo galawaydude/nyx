@@ -58,6 +58,26 @@ jobs:
       - name: Lint Firefox package
         run: npx --yes web-ext@8 lint --source-dir target/extension/firefox
 
+  browser-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Build nyx
+        run: cargo build --locked -p nyx-cli
+      - name: Install Chrome for Testing
+        run: |
+          npx --yes @puppeteer/browsers@2 install chrome@stable --path "$RUNNER_TEMP/cft" | tee cft.txt
+          echo "CHROMIUM_BIN=$(tail -n 1 cft.txt | awk '{print $2}')" >> "$GITHUB_ENV"
+      - name: Save flow in a real browser
+        env:
+          NYX_E2E_NO_SANDBOX: "1"
+        run: node extensions/browser/test/browser-e2e.mjs
+
   deb:
     runs-on: ubuntu-latest
     needs: rust

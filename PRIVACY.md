@@ -11,7 +11,8 @@ Nyx is a local-first password manager. This policy covers the Nyx browser extens
 - It reads the address of the current tab and the login forms on the page so it can show matching logins and offer to save new ones. That happens inside your browser, and nothing about the pages you visit is recorded.
 - When you choose a login, the username, password and one-time code for that one login are passed from Nyx on your computer into the page. Nothing is filled without a click or the keyboard shortcut.
 - Passkey requests from websites are forwarded to Nyx on your computer and need your approval there.
-- The extension stores nothing in browser storage, and it has no analytics, telemetry, advertising or tracking.
+- After you sign in, the extension keeps the login in memory for up to 5 minutes so it can ask whether to save it, and then forgets it. It stores nothing in browser storage, and it has no analytics, telemetry, advertising or tracking.
+- If you choose "Never for this site", that site's address is stored in Nyx's encrypted settings on your computer, not in the browser.
 
 ## The Nyx program
 

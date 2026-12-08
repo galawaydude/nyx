@@ -55,6 +55,7 @@ header {
 }
 
 .row {
+  flex-wrap: wrap;
   display: flex;
   gap: 8px;
 }

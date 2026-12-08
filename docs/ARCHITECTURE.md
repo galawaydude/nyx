@@ -251,9 +251,31 @@ webauthn-shim.js  --"nyx-req:"JSON-->  content.js  --runtime.sendMessage-->  bac
   the one the popup was rendered for, gets the credential from the host, and sends it to frame 0. The content script
   refuses if `location.origin` changed and fills only visible, enabled inputs. React-style inputs get the native
   value setter plus `input`/`change` events.
-- **Save**: trusted `submit`/Enter/click events record `{origin, username, password}` per tab in background memory
-  (5 min TTL, dropped on cross-origin navigation or tab close). The host `save` request is sent only after the user
-  confirms in the popup.
+- **Save**:
+  - **Capture.** Trusted `submit`, Enter, and clicks on submit-like controls (including `role=button` and
+    form-less buttons) build a capture through `NyxLib.buildCapture`. It classifies login, sign-up and change-password
+    forms: `new-password` fields or a repeated value win, mismatched confirmations are dropped, and OTP-looking
+    password fields are ignored. Leaving a page also captures, but only for a password the user typed and only within
+    3 s of a non-link button click, so following "Forgot password?" offers nothing.
+  - **Two-step logins.** A username-only step sends `remember-username`; the background pairs it with a password-only
+    capture from the same tab and origin within 10 minutes.
+  - **Save check.** The background asks the daemon `save-check` (`LoginSaveCheck`). It answers `new`, `update` (with
+    the item id and saved username), `unchanged` (password compared with `ct_eq`, usernames case-insensitively) or
+    `never`. Only `new` and `update` become an offer; a password-only capture updates the site's single login.
+  - **Offers.** Per tab, in background memory only, with a random id and a 5 min TTL enforced by a timer; dropped when
+    the tab closes. Pages receive only `{id, origin, username, outcome, kind}`, never the password.
+  - **In-page bar.** It lives in a closed shadow root on a `nyx-save-prompt` host with `!important` inline
+    positioning, and its buttons act only on trusted clicks. On the capture page it waits while the captured password
+    field is still showing and holds (badge only) if the field was cleared, which suggests a failed login. After a
+    navigation it holds if the new page shows an empty password field. An offer follows the tab across at most two
+    page loads, then stays in the popup until it expires.
+  - **Decisions.** Save, Not now and Never must quote the current offer id. Never adds the origin to
+    `DeviceStatePayload.never_save_origins` (encrypted device state, capped at 2000). The extension can only add to
+    that list; `nyx browser never-save list|add|remove` manages it.
+  - **Older daemons.** A daemon that rejects `save-check` falls back to `match-logins` by username.
+  - **Tests.** `test/browser-e2e.mjs` drives headless Chromium with the unpacked extension against local test sites
+    (classic, failed then successful, two-step, form-less, change password, unchanged, forgot-link, Not now). CI runs
+    it with Chrome for Testing.
 - **Known limitations**: logins inside cross-origin iframes are not filled. With several discoverable passkeys for
   one RP and no `allowCredentials`, the first is used.
 

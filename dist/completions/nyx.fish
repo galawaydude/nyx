@@ -389,18 +389,26 @@ complete -c nyx -n "__fish_nyx_using_subcommand approval; and __fish_seen_subcom
 complete -c nyx -n "__fish_nyx_using_subcommand approval; and __fish_seen_subcommand_from help" -f -a "prompt"
 complete -c nyx -n "__fish_nyx_using_subcommand approval; and __fish_seen_subcommand_from help" -f -a "policy"
 complete -c nyx -n "__fish_nyx_using_subcommand approval; and __fish_seen_subcommand_from help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
-complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall help" -l data-dir -d 'Override data directory (defaults to $NYX_DATA_DIR or ~/.local/share/nyx)' -r -F
-complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall help" -s h -l help -d 'Print help'
-complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall help" -f -a "install"
-complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall help" -f -a "uninstall"
-complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall never-save help" -l data-dir -d 'Override data directory (defaults to $NYX_DATA_DIR or ~/.local/share/nyx)' -r -F
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall never-save help" -s h -l help -d 'Print help'
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall never-save help" -f -a "install"
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall never-save help" -f -a "uninstall"
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall never-save help" -f -a "never-save"
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and not __fish_seen_subcommand_from install uninstall never-save help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from install" -l extension-id -r
 complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from install" -l data-dir -d 'Override data directory (defaults to $NYX_DATA_DIR or ~/.local/share/nyx)' -r -F
 complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from install" -s h -l help -d 'Print help'
 complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from uninstall" -l data-dir -d 'Override data directory (defaults to $NYX_DATA_DIR or ~/.local/share/nyx)' -r -F
 complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from uninstall" -s h -l help -d 'Print help'
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from never-save" -l data-dir -d 'Override data directory (defaults to $NYX_DATA_DIR or ~/.local/share/nyx)' -r -F
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from never-save" -s h -l help -d 'Print help'
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from never-save" -f -a "list"
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from never-save" -f -a "add"
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from never-save" -f -a "remove"
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from never-save" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from help" -f -a "install"
 complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from help" -f -a "uninstall"
+complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from help" -f -a "never-save"
 complete -c nyx -n "__fish_nyx_using_subcommand browser; and __fish_seen_subcommand_from help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c nyx -n "__fish_nyx_using_subcommand native-host" -l allow-extension -r
 complete -c nyx -n "__fish_nyx_using_subcommand native-host" -l data-dir -d 'Override data directory (defaults to $NYX_DATA_DIR or ~/.local/share/nyx)' -r -F
@@ -482,3 +490,4 @@ complete -c nyx -n "__fish_nyx_using_subcommand help; and __fish_seen_subcommand
 complete -c nyx -n "__fish_nyx_using_subcommand help; and __fish_seen_subcommand_from approval" -f -a "policy"
 complete -c nyx -n "__fish_nyx_using_subcommand help; and __fish_seen_subcommand_from browser" -f -a "install"
 complete -c nyx -n "__fish_nyx_using_subcommand help; and __fish_seen_subcommand_from browser" -f -a "uninstall"
+complete -c nyx -n "__fish_nyx_using_subcommand help; and __fish_seen_subcommand_from browser" -f -a "never-save"

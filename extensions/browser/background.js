@@ -10,11 +10,14 @@ const POPUP_URL = api.runtime.getURL("popup.html");
 const SHORT_TIMEOUT_MS = 15000;
 const APPROVAL_TIMEOUT_MS = 75000;
 const SAVE_OFFER_TTL_MS = 5 * 60 * 1000;
+const MAX_BAR_PAGES = 2;
+const KINDS = new Set(["login", "signup", "change"]);
 
 let port = null;
 let seq = 0;
 const pending = new Map();
 const saveOffers = new Map();
+const rememberedUsernames = new Map();
 
 function failAll(code, message) {
   for (const [id, p] of pending) {
@@ -66,15 +69,120 @@ function setBadge(tabId) {
   api.action.setBadgeText({ tabId, text: has ? "1" : "" }).catch(() => {});
 }
 
+function clearOffer(tabId) {
+  if (saveOffers.delete(tabId)) setBadge(tabId);
+}
+
 function liveOffer(tabId) {
   const o = saveOffers.get(tabId);
   if (!o) return null;
   if (Date.now() - o.at > SAVE_OFFER_TTL_MS) {
-    saveOffers.delete(tabId);
-    setBadge(tabId);
+    clearOffer(tabId);
     return null;
   }
   return o;
+}
+
+function offerView(o) {
+  return { id: o.id, origin: o.origin, username: o.username, outcome: o.outcome, kind: o.kind };
+}
+
+function newOfferId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") return globalThis.crypto.randomUUID();
+  return String(Date.now()) + "-" + String(++seq);
+}
+
+async function checkSave(origin, username, password) {
+  const r = await call({ type: "save-check", origin, username, password });
+  if (r.ok) {
+    const res = r.result || {};
+    return { outcome: res.outcome, itemId: res.item_id || null, username: res.username ?? null };
+  }
+  const code = r.error && r.error.code;
+  if (code === "locked") return { outcome: "locked", itemId: null, username: null };
+  if (code !== "bad-request") return null;
+  const m = await call({ type: "match-logins", origin });
+  if (!m.ok) return m.error && m.error.code === "locked" ? { outcome: "locked", itemId: null, username: null } : null;
+  const existing = m.result.logins.find((l) => (l.username || "") === username);
+  return existing
+    ? { outcome: "update", itemId: existing.item_id, username: existing.username || username }
+    : { outcome: "new", itemId: null, username: null };
+}
+
+async function evaluateOffer(tabId, offer) {
+  const check = await checkSave(offer.origin, offer.username, offer.password);
+  const current = saveOffers.get(tabId);
+  if (current && current.id !== offer.id) return null;
+  if (!check || check.outcome === "unchanged" || check.outcome === "never") {
+    clearOffer(tabId);
+    return null;
+  }
+  offer.outcome = check.outcome;
+  offer.itemId = check.outcome === "update" ? check.itemId : null;
+  if (check.outcome === "update" && check.username) offer.username = check.username;
+  saveOffers.set(tabId, offer);
+  setBadge(tabId);
+  return offer;
+}
+
+async function captureLogin(tabId, origin, msg) {
+  if (typeof msg.password !== "string" || msg.password.length === 0 || msg.password.length > 4096) {
+    return { ok: false, error: { code: "bad-request", message: "bad password" } };
+  }
+  const kind = KINDS.has(msg.kind) ? msg.kind : "login";
+  const raw = { username: typeof msg.username === "string" ? msg.username.trim().slice(0, 1024) : "" };
+  const merged = L.mergeUsername(raw, rememberedUsernames.get(tabId), origin, Date.now());
+  const offer = {
+    id: newOfferId(),
+    origin,
+    kind,
+    username: merged.username,
+    password: msg.password,
+    outcome: "pending",
+    itemId: null,
+    at: Date.now(),
+    pages: 0,
+  };
+  saveOffers.set(tabId, offer);
+  setTimeout(() => {
+    const o = saveOffers.get(tabId);
+    if (o && o.id === offer.id) clearOffer(tabId);
+  }, SAVE_OFFER_TTL_MS);
+  offer.ready = evaluateOffer(tabId, offer);
+  const evaluated = await offer.ready;
+  if (!evaluated) return { ok: true, result: { offer: null } };
+  rememberedUsernames.delete(tabId);
+  api.tabs
+    .sendMessage(tabId, { type: "nyx-save-offer", offer: offerView(evaluated), samePage: true }, { frameId: 0 })
+    .catch(() => {});
+  return { ok: true, result: { offer: offerView(evaluated) } };
+}
+
+async function decide(tabId, action) {
+  const offer = liveOffer(tabId);
+  if (!offer) return { ok: false, error: { code: "expired", message: "This login is no longer waiting to be saved" } };
+  if (action === "dismiss") {
+    clearOffer(tabId);
+    return { ok: true, result: { done: "dismissed" } };
+  }
+  if (action === "never") {
+    const r = await call({ type: "never-save", origin: offer.origin });
+    if (!r.ok) return r;
+    clearOffer(tabId);
+    return { ok: true, result: { done: "never" } };
+  }
+  if (offer.outcome === "locked" || offer.outcome === "pending") {
+    const again = await evaluateOffer(tabId, offer);
+    if (!again) return { ok: true, result: { done: "unchanged" } };
+    if (again.outcome === "locked") return { ok: false, error: { code: "locked", message: "Nyx is locked" }, offer: offerView(again) };
+    return { ok: true, result: { done: "rechecked", offer: offerView(again) } };
+  }
+  const request = { type: "save", origin: offer.origin, username: offer.username, password: offer.password };
+  if (offer.outcome === "update" && offer.itemId) request.item_id = offer.itemId;
+  const r = await call(request);
+  if (!r.ok) return r;
+  clearOffer(tabId);
+  return { ok: true, result: { done: offer.outcome === "update" ? "updated" : "saved" } };
 }
 
 async function activeTab() {
@@ -121,23 +229,8 @@ async function popupState() {
     else state.error = m.error;
   }
   const offer = tab ? liveOffer(tab.id) : null;
-  if (offer && offer.origin === origin) {
-    const existing = state.logins.find((l) => l.username === offer.username);
-    state.saveOffer = { origin: offer.origin, username: offer.username, updates: existing ? existing.item_id : null };
-  }
+  if (offer && offer.outcome !== "pending") state.saveOffer = offerView(offer);
   return state;
-}
-
-async function popupSave(tabId, accept) {
-  const offer = liveOffer(tabId);
-  saveOffers.delete(tabId);
-  setBadge(tabId);
-  if (!offer || !accept) return { ok: true, result: { dismissed: true } };
-  const m = await call({ type: "match-logins", origin: offer.origin });
-  const existing = m.ok ? m.result.logins.find((l) => l.username === offer.username) : null;
-  const request = { type: "save", origin: offer.origin, username: offer.username, password: offer.password };
-  if (existing) request.item_id = existing.item_id;
-  return call(request);
 }
 
 async function handlePopup(msg) {
@@ -151,9 +244,14 @@ async function handlePopup(msg) {
       }
       return fillTab(tab, msg.itemId);
     }
-    case "popup-save":
+    case "popup-save": {
       if (typeof msg.tabId !== "number") return { ok: false, error: { code: "bad-request", message: "bad tab" } };
-      return popupSave(msg.tabId, msg.accept === true);
+      const offer = liveOffer(msg.tabId);
+      if (!offer || offer.id !== msg.offerId) {
+        return { ok: false, error: { code: "expired", message: "This login is no longer waiting to be saved" } };
+      }
+      return decide(msg.tabId, ["save", "dismiss", "never"].includes(msg.action) ? msg.action : "dismiss");
+    }
     default:
       return { ok: false, error: { code: "bad-request", message: "unknown request" } };
   }
@@ -192,14 +290,38 @@ async function handleContent(msg, sender, origin) {
         APPROVAL_TIMEOUT_MS,
       );
     }
-    case "offer-save": {
-      if (typeof msg.password !== "string" || msg.password.length === 0 || msg.password.length > 4096) {
-        return { ok: false, error: { code: "bad-request", message: "bad password" } };
+    case "capture":
+      return captureLogin(sender.tab.id, origin, msg);
+    case "remember-username": {
+      if (typeof msg.username !== "string" || !msg.username.trim() || msg.username.length > 1024) {
+        return { ok: false, error: { code: "bad-request", message: "bad username" } };
       }
-      const username = typeof msg.username === "string" ? msg.username.slice(0, 1024) : "";
-      saveOffers.set(sender.tab.id, { origin, username, password: msg.password, at: Date.now() });
-      setBadge(sender.tab.id);
-      return { ok: true, result: { offered: true } };
+      const entry = { origin, username: msg.username.trim(), at: Date.now() };
+      rememberedUsernames.set(sender.tab.id, entry);
+      setTimeout(() => {
+        if (rememberedUsernames.get(sender.tab.id) === entry) rememberedUsernames.delete(sender.tab.id);
+      }, L.USERNAME_MEMORY_MS);
+      return { ok: true, result: { remembered: true } };
+    }
+    case "save-bar-state": {
+      let offer = liveOffer(sender.tab.id);
+      if (offer && offer.outcome === "pending" && offer.ready) {
+        await offer.ready;
+        offer = liveOffer(sender.tab.id);
+      }
+      if (!offer || offer.outcome === "pending" || offer.pages >= MAX_BAR_PAGES) return { ok: true, result: { offer: null } };
+      offer.pages += 1;
+      return { ok: true, result: { offer: offerView(offer) } };
+    }
+    case "save-bar-decision": {
+      const offer = liveOffer(sender.tab.id);
+      if (!offer || offer.id !== msg.offerId) {
+        return { ok: false, error: { code: "expired", message: "This login is no longer waiting to be saved" } };
+      }
+      if (!["save", "dismiss", "never"].includes(msg.action)) {
+        return { ok: false, error: { code: "bad-request", message: "unknown action" } };
+      }
+      return decide(sender.tab.id, msg.action);
     }
     default:
       return { ok: false, error: { code: "bad-request", message: "unknown request" } };
@@ -222,15 +344,9 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
-api.tabs.onRemoved.addListener((tabId) => saveOffers.delete(tabId));
-api.tabs.onUpdated.addListener((tabId, info) => {
-  if (info.url) {
-    const o = saveOffers.get(tabId);
-    if (o && L.webOrigin(info.url) !== o.origin) {
-      saveOffers.delete(tabId);
-      setBadge(tabId);
-    }
-  }
+api.tabs.onRemoved.addListener((tabId) => {
+  saveOffers.delete(tabId);
+  rememberedUsernames.delete(tabId);
 });
 
 api.commands.onCommand.addListener(async (command) => {

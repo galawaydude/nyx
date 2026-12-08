@@ -4,7 +4,6 @@ description = "Post-quantum, local-first password manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage = "https://github.com/galawaydude/nyx"
 repository = "https://github.com/galawaydude/nyx"
 
 [[bin]]

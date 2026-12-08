@@ -169,6 +169,9 @@ _nyx() {
             nyx__subcmd__browser,install)
                 cmd="nyx__subcmd__browser__subcmd__install"
                 ;;
+            nyx__subcmd__browser,never-save)
+                cmd="nyx__subcmd__browser__subcmd__never__subcmd__save"
+                ;;
             nyx__subcmd__browser,uninstall)
                 cmd="nyx__subcmd__browser__subcmd__uninstall"
                 ;;
@@ -178,8 +181,44 @@ _nyx() {
             nyx__subcmd__browser__subcmd__help,install)
                 cmd="nyx__subcmd__browser__subcmd__help__subcmd__install"
                 ;;
+            nyx__subcmd__browser__subcmd__help,never-save)
+                cmd="nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save"
+                ;;
             nyx__subcmd__browser__subcmd__help,uninstall)
                 cmd="nyx__subcmd__browser__subcmd__help__subcmd__uninstall"
+                ;;
+            nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save,add)
+                cmd="nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save__subcmd__add"
+                ;;
+            nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save,list)
+                cmd="nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save__subcmd__list"
+                ;;
+            nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save,remove)
+                cmd="nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save__subcmd__remove"
+                ;;
+            nyx__subcmd__browser__subcmd__never__subcmd__save,add)
+                cmd="nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__add"
+                ;;
+            nyx__subcmd__browser__subcmd__never__subcmd__save,help)
+                cmd="nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help"
+                ;;
+            nyx__subcmd__browser__subcmd__never__subcmd__save,list)
+                cmd="nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__list"
+                ;;
+            nyx__subcmd__browser__subcmd__never__subcmd__save,remove)
+                cmd="nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__remove"
+                ;;
+            nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help,add)
+                cmd="nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help__subcmd__add"
+                ;;
+            nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help,help)
+                cmd="nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help__subcmd__help"
+                ;;
+            nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help,list)
+                cmd="nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help__subcmd__list"
+                ;;
+            nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help,remove)
+                cmd="nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help__subcmd__remove"
                 ;;
             nyx__subcmd__help,activity)
                 cmd="nyx__subcmd__help__subcmd__activity"
@@ -316,8 +355,20 @@ _nyx() {
             nyx__subcmd__help__subcmd__browser,install)
                 cmd="nyx__subcmd__help__subcmd__browser__subcmd__install"
                 ;;
+            nyx__subcmd__help__subcmd__browser,never-save)
+                cmd="nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save"
+                ;;
             nyx__subcmd__help__subcmd__browser,uninstall)
                 cmd="nyx__subcmd__help__subcmd__browser__subcmd__uninstall"
+                ;;
+            nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save,add)
+                cmd="nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save__subcmd__add"
+                ;;
+            nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save,list)
+                cmd="nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save__subcmd__list"
+                ;;
+            nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save,remove)
+                cmd="nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save__subcmd__remove"
                 ;;
             nyx__subcmd__help__subcmd__member,list)
                 cmd="nyx__subcmd__help__subcmd__member__subcmd__list"
@@ -899,7 +950,7 @@ _nyx() {
             return 0
             ;;
         nyx__subcmd__browser)
-            opts="-h --data-dir --help install uninstall help"
+            opts="-h --data-dir --help install uninstall never-save help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -917,7 +968,7 @@ _nyx() {
             return 0
             ;;
         nyx__subcmd__browser__subcmd__help)
-            opts="install uninstall help"
+            opts="install uninstall never-save help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -958,6 +1009,62 @@ _nyx() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save)
+            opts="list add remove"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save__subcmd__add)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save__subcmd__list)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__help__subcmd__never__subcmd__save__subcmd__remove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         nyx__subcmd__browser__subcmd__help__subcmd__uninstall)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -983,6 +1090,148 @@ _nyx() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --data-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__never__subcmd__save)
+            opts="-h --data-dir --help list add remove help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --data-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__add)
+            opts="-h --data-dir --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --data-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help)
+            opts="list add remove help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help__subcmd__add)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help__subcmd__list)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__help__subcmd__remove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__list)
+            opts="-h --data-dir --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --data-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__browser__subcmd__never__subcmd__save__subcmd__remove)
+            opts="-h --data-dir --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
                 --data-dir)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -1335,7 +1584,7 @@ _nyx() {
             return 0
             ;;
         nyx__subcmd__help__subcmd__browser)
-            opts="install uninstall"
+            opts="install uninstall never-save"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1351,6 +1600,62 @@ _nyx() {
         nyx__subcmd__help__subcmd__browser__subcmd__install)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save)
+            opts="list add remove"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save__subcmd__add)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save__subcmd__list)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        nyx__subcmd__help__subcmd__browser__subcmd__never__subcmd__save__subcmd__remove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi

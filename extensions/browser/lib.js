@@ -215,6 +215,127 @@
     };
   }
 
+  const MAX_PASSWORD = 4096;
+  const MAX_USERNAME = 1024;
+  const USERNAME_MEMORY_MS = 10 * 60 * 1000;
+  const SUBMIT_TEXT =
+    /^(log\s*-?\s*in|log\s*on|sign\s*-?\s*in|sign\s*-?\s*on|sign\s*-?\s*up|continue|next|submit|go|enter|register|join|create(\s+(an|your|new))?\s+account|get\s+started|save|update|confirm|change(\s+(your|my))?\s+password|set(\s+(a|new))?\s+password|reset(\s+(your|my))?\s+password)\b/i;
+  const NOT_SUBMIT = /\b(show|hide|reveal|view|forgot|cancel|back|close|dismiss|remember|help|resend|skip|not now)\b/i;
+  const TEXTUAL = new Set(["text", "email", "tel", ""]);
+
+  function isSubmitLike(button) {
+    if (!button) return false;
+    const label = String(button.text || "").replace(/\s+/g, " ").trim();
+    if (label.length > 48 || NOT_SUBMIT.test(label)) return false;
+    if (button.type === "submit" || button.type === "image") return true;
+    return SUBMIT_TEXT.test(label);
+  }
+
+  function isButtonIntent(button) {
+    if (!button) return false;
+    const label = String(button.text || "").replace(/\s+/g, " ").trim();
+    return label.length <= 48 && !NOT_SUBMIT.test(label);
+  }
+
+  function looksLikeOtp(f) {
+    return f.autocomplete === "one-time-code" || (OTP_HINT.test(hay(f)) && (!f.maxLength || f.maxLength <= 8));
+  }
+
+  function usernameField(fields, beforeIndex, form) {
+    const textual = fields.filter(
+      (f) => TEXTUAL.has(f.type) && !f.disabled && typeof f.value === "string" && f.value.trim() && !looksLikeOtp(f),
+    );
+    const explicit = textual.find((f) => f.autocomplete === "username" || f.autocomplete === "email");
+    if (explicit) return explicit;
+    if (beforeIndex !== null) {
+      const before = textual.filter((f) => f.index < beforeIndex && (form === undefined || f.form === form) && f.visible);
+      if (before.length) return before[before.length - 1];
+    }
+    return textual.find((f) => f.visible && (f.type === "email" || USER_HINT.test(hay(f)))) || null;
+  }
+
+  function buildCapture(fields) {
+    const pw = fields.filter(
+      (f) => f.type === "password" && !f.disabled && typeof f.value === "string" && f.value.length > 0 && !looksLikeOtp(f),
+    );
+    if (pw.length === 0 || pw.length > 3) return null;
+    const vals = pw.map((f) => f.value);
+    const newFields = pw.filter((f) => f.autocomplete === "new-password");
+    const curFields = pw.filter((f) => f.autocomplete === "current-password");
+    let password;
+    let current = null;
+    if (pw.length === 1) {
+      password = vals[0];
+    } else if (newFields.length) {
+      const newVals = newFields.map((f) => f.value);
+      if (newVals.some((v) => v !== newVals[0])) return null;
+      password = newVals[0];
+      current = curFields.length ? curFields[0].value : pw.find((f) => f.autocomplete !== "new-password")?.value || null;
+    } else {
+      const repeated = vals.find((v, i) => vals.indexOf(v) !== i);
+      if (repeated !== undefined) {
+        password = repeated;
+        current = vals.find((v) => v !== repeated) ?? null;
+      } else if (pw.length === 2) {
+        current = vals[0];
+        password = vals[1];
+      } else {
+        return null;
+      }
+    }
+    if (!password || password.length > MAX_PASSWORD) return null;
+    const kind = pw.length === 1 ? (newFields.length ? "signup" : "login") : current ? "change" : "signup";
+    const first = pw[0];
+    const user = usernameField(fields, first.index, first.form);
+    const username = user ? user.value.trim().slice(0, MAX_USERNAME) : "";
+    return { kind, username, password, fieldIndex: (newFields[0] || pw[pw.length === 1 ? 0 : pw.length - 1]).index };
+  }
+
+  function usernameStep(fields) {
+    if (fields.some((f) => f.type === "password" && f.visible)) return null;
+    const user = usernameField(fields, null, undefined);
+    if (!user || !user.visible) return null;
+    const v = user.value.trim();
+    return v && v.length <= MAX_USERNAME ? v : null;
+  }
+
+  function mergeUsername(capture, remembered, origin, now) {
+    if (!capture || capture.username || !remembered) return capture;
+    if (remembered.origin !== origin || now - remembered.at > USERNAME_MEMORY_MS) return capture;
+    return Object.assign({}, capture, { username: remembered.username });
+  }
+
+  function barDecision(state) {
+    if (!state || !state.kind) return "hold";
+    if (state.kind !== "login") return "show";
+    if (state.samePage) {
+      if (state.capturedConnected && state.capturedVisible) return state.capturedValueSame ? "wait" : "hold";
+      return "show";
+    }
+    return state.emptyPasswordVisible ? "hold" : "show";
+  }
+
+  function hostOf(origin) {
+    try {
+      return new URL(origin).host;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function barText(view) {
+    const host = hostOf(view.origin);
+    const who = view.username ? `“${view.username}”` : "this login";
+    switch (view.outcome) {
+      case "update":
+        return { title: `Update password for ${who}?`, detail: host, action: "Update" };
+      case "locked":
+        return { title: "Nyx is locked", detail: `Unlock Nyx, then try again to save this login for ${host}.`, action: "Try again" };
+      default:
+        return { title: `Save ${who} to Nyx?`, detail: host, action: "Save" };
+    }
+  }
+
   const api = {
     HOST_NAME,
     SUPPORTED_ALGS,
@@ -232,6 +353,15 @@
     chooseCredential,
     classifyError,
     pickLoginFields,
+    isSubmitLike,
+    isButtonIntent,
+    buildCapture,
+    usernameStep,
+    mergeUsername,
+    barDecision,
+    barText,
+    hostOf,
+    USERNAME_MEMORY_MS,
   };
 
   if (typeof module === "object" && module.exports) {

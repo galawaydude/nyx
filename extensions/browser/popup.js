@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id);
 const MESSAGES = {
   "daemon-unavailable": "Nyx is not running. Start it with `nyx daemon` and `nyx unlock`.",
   locked: "Your vault is locked. Run `nyx unlock`.",
+  expired: "That login is no longer waiting to be saved.",
   timeout: "Nyx did not answer in time.",
   "no-form": "No login form found on this page.",
 };
@@ -61,22 +62,20 @@ function renderSave(state) {
     return;
   }
   box.hidden = false;
-  const who = offer.username ? `“${offer.username}”` : "this login";
-  $("save-text").textContent = offer.updates
-    ? `Update the saved password for ${who} on ${hostOf(offer.origin)}?`
-    : `Save ${who} for ${hostOf(offer.origin)}?`;
-  $("save-yes").textContent = offer.updates ? "Update" : "Save";
-  const decide = async (accept) => {
-    $("save-yes").disabled = true;
-    $("save-no").disabled = true;
-    const r = await api.runtime.sendMessage({ type: "popup-save", tabId: state.tabId, accept });
+  const text = NyxLib.barText(offer);
+  $("save-text").textContent = `${text.title} (${text.detail})`;
+  $("save-yes").textContent = text.action;
+  const buttons = [$("save-yes"), $("save-no"), $("save-never")];
+  const decide = async (action) => {
+    for (const b of buttons) b.disabled = true;
+    const r = await api.runtime.sendMessage({ type: "popup-save", tabId: state.tabId, offerId: offer.id, action });
     if (r && r.ok === false) $("status").textContent = describe(r.error);
     await refresh();
   };
-  $("save-yes").onclick = () => decide(true);
-  $("save-no").onclick = () => decide(false);
-  $("save-yes").disabled = false;
-  $("save-no").disabled = false;
+  $("save-yes").onclick = () => decide("save");
+  $("save-no").onclick = () => decide("dismiss");
+  $("save-never").onclick = () => decide("never");
+  for (const b of buttons) b.disabled = false;
 }
 
 async function refresh() {

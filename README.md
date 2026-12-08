@@ -216,7 +216,7 @@ One Manifest V3 source tree runs in Chromium-family browsers (121+) and Firefox 
 What it does:
 
 - **Fill**: the toolbar popup lists the logins that match the current tab (title, username, whether a TOTP is stored) and fills the one you click. `Ctrl+Shift+L` fills when exactly one login matches. Nothing is filled without a click or the shortcut, and filling only targets the top frame of the page the popup was opened on.
-- **Save**: when you submit a login form, the badge shows `1`. The popup then offers to save the login, or to update it if a login with that username already exists. Nothing is written until you confirm in the popup.
+- **Save**: after you sign in, sign up or change a password, a small "Save to Nyx?" bar appears at the top right of the page, including after the site redirects you. It has three buttons: **Save** (or **Update** when the password changed), **Not now**, and **Never for this site**. Nyx stays quiet when the login is already saved, when the login looks like it failed, and on sites you chose Never for. Two-step logins (username on one page, password on the next) are paired up. Nothing is written until you click. Manage the Never list with `nyx browser never-save list`, `add <site>` and `remove <site>`.
 - **Passkeys**: a page-world shim answers `navigator.credentials.create/get` from Nyx (ES256 and Ed25519). Every operation goes through the daemon's approval queue. If Nyx can't help (daemon down, vault locked, no matching passkey, unsupported algorithm, conditional mediation), the browser's own WebAuthn takes over. If you deny the request, the page gets `NotAllowedError` and no other authenticator is tried.
 
 Trust boundaries:

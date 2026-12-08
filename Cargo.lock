@@ -1242,7 +1242,7 @@ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "nyx-broker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ciborium",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "bip39",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-remote-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-send"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ciborium",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-sigv4"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hmac",
  "sha2",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ciborium",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "nyx-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ciborium",
  "hex",

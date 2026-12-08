@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Nyx",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Autofill and passkeys backed by the local Nyx daemon.",
   "homepage_url": "https://github.com/galawaydude/nyx",
   "icons": {

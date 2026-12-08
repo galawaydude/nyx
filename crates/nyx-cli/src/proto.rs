@@ -349,6 +349,17 @@ pub enum DaemonRequest {
         password: Zeroizing<String>,
         item_id: Option<String>,
     },
+    LoginSaveCheck {
+        origin: String,
+        username: String,
+        #[serde(with = "serde_zeroizing_string")]
+        password: Zeroizing<String>,
+    },
+    NeverSave {
+        origin: String,
+        never: bool,
+    },
+    NeverSaveList,
 }
 
 impl fmt::Debug for DaemonRequest {
@@ -717,6 +728,22 @@ impl fmt::Debug for DaemonRequest {
                 .field("password", &REDACTED)
                 .field("item_id", item_id)
                 .finish(),
+            Self::LoginSaveCheck {
+                origin,
+                username,
+                password: _,
+            } => f
+                .debug_struct("LoginSaveCheck")
+                .field("origin", origin)
+                .field("username", username)
+                .field("password", &REDACTED)
+                .finish(),
+            Self::NeverSave { origin, never } => f
+                .debug_struct("NeverSave")
+                .field("origin", origin)
+                .field("never", never)
+                .finish(),
+            Self::NeverSaveList => f.write_str("NeverSaveList"),
         }
     }
 }
@@ -1028,6 +1055,34 @@ pub enum DaemonResponse {
         item_id: String,
         created: bool,
     },
+    SaveCheck {
+        outcome: SaveCheckOutcome,
+        item_id: Option<String>,
+        username: Option<String>,
+    },
+    NeverSaveList {
+        origins: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SaveCheckOutcome {
+    New,
+    Update,
+    Unchanged,
+    Never,
+}
+
+impl SaveCheckOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Update => "update",
+            Self::Unchanged => "unchanged",
+            Self::Never => "never",
+        }
+    }
 }
 
 impl fmt::Debug for DaemonResponse {
@@ -1249,6 +1304,20 @@ impl fmt::Debug for DaemonResponse {
                 .debug_struct("LoginSaved")
                 .field("item_id", item_id)
                 .field("created", created)
+                .finish(),
+            Self::SaveCheck {
+                outcome,
+                item_id,
+                username,
+            } => f
+                .debug_struct("SaveCheck")
+                .field("outcome", outcome)
+                .field("item_id", item_id)
+                .field("username", username)
+                .finish(),
+            Self::NeverSaveList { origins } => f
+                .debug_struct("NeverSaveList")
+                .field("origins", &origins.len())
                 .finish(),
         }
     }

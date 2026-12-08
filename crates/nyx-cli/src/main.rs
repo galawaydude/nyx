@@ -464,6 +464,26 @@ enum BrowserCmd {
         #[arg(value_parser = ["chromium", "chrome", "brave", "firefox"])]
         target: String,
     },
+    NeverSave {
+        #[command(subcommand)]
+        sub: NeverSaveCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum NeverSaveCmd {
+    List,
+    Add { site: String },
+    Remove { site: String },
+}
+
+fn site_origin(site: &str) -> String {
+    let t = site.trim();
+    if t.contains("://") {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    }
 }
 
 #[derive(Subcommand)]
@@ -2077,6 +2097,30 @@ async fn main() -> Result<()> {
                     match uninstall_host(t, &home, xdg.as_deref())? {
                         Some(p) => println!("removed {}", p.display()),
                         None => println!("no native host manifest installed for {target}"),
+                    }
+                }
+                BrowserCmd::NeverSave { sub } => {
+                    let req = match sub {
+                        NeverSaveCmd::List => DaemonRequest::NeverSaveList,
+                        NeverSaveCmd::Add { site } => DaemonRequest::NeverSave {
+                            origin: site_origin(&site),
+                            never: true,
+                        },
+                        NeverSaveCmd::Remove { site } => DaemonRequest::NeverSave {
+                            origin: site_origin(&site),
+                            never: false,
+                        },
+                    };
+                    match send_daemon_request(&data_dir, &req, true).await? {
+                        DaemonResponse::NeverSaveList { origins } => {
+                            if origins.is_empty() {
+                                println!("no sites on the never-save list");
+                            }
+                            for o in origins {
+                                println!("{o}");
+                            }
+                        }
+                        other => print_ok_or_err(other)?,
                     }
                 }
             }

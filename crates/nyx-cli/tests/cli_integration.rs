@@ -774,6 +774,11 @@ fn daemon_request_debug_redacts() {
             tls_pin_sha256: None,
             s3: None,
         },
+        DaemonRequest::LoginSaveCheck {
+            origin: "https://example.com".into(),
+            username: "me".into(),
+            password: Zeroizing::new(secrets[1].into()),
+        },
         DaemonRequest::ApprovalDecide {
             id: "req-1".into(),
             allow: true,
@@ -3548,4 +3553,99 @@ fn e2e_s3_remote_roundtrip_between_paired_devices() {
         &[("AWS_SECRET_ACCESS_KEY", "s")],
     );
     assert!(!invalid.status.success(), "metadata endpoints must be refused");
+}
+
+#[test]
+fn e2e_native_host_save_check_and_never_save() {
+    use nyx_cli::native_host::CHROMIUM_EXTENSION_ID;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
+    let caller = format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/");
+    let mut host = NativeHostProc::spawn(&dir, CHROMIUM_EXTENSION_ID, &caller);
+    let check = |host: &mut NativeHostProc, id: &str, origin: &str, username: &str, password: &str| {
+        let r = host.call(
+            id,
+            json!({"type": "save-check", "origin": origin, "username": username, "password": password}),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(!r.to_string().contains(password), "save-check must never echo the password: {r}");
+        r["result"].clone()
+    };
+
+    let first = check(&mut host, "c1", "https://shop.example/login", "Me@Example.com", "first-pw-1");
+    assert_eq!(first["outcome"], "new");
+    assert!(first["item_id"].is_null());
+
+    let saved = host.call(
+        "s1",
+        json!({"type": "save", "origin": "https://shop.example/login", "username": "Me@Example.com", "password": "first-pw-1"}),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+    let item_id = saved["result"]["item_id"].as_str().unwrap().to_string();
+
+    let same = check(&mut host, "c2", "https://shop.example/account", "me@example.com", "first-pw-1");
+    assert_eq!(same["outcome"], "unchanged", "username comparison is case-insensitive");
+
+    let changed = check(&mut host, "c3", "https://shop.example", "me@example.com", "second-pw-2");
+    assert_eq!(changed["outcome"], "update");
+    assert_eq!(changed["item_id"], item_id.as_str());
+    assert_eq!(changed["username"], "Me@Example.com");
+
+    let nameless = check(&mut host, "c4", "https://shop.example", "", "third-pw-3");
+    assert_eq!(nameless["outcome"], "update", "a password-only capture updates the site's only login");
+    assert_eq!(nameless["item_id"], item_id.as_str());
+    let nameless_same = check(&mut host, "c5", "https://shop.example", "", "first-pw-1");
+    assert_eq!(nameless_same["outcome"], "unchanged");
+
+    let other_user = check(&mut host, "c6", "https://shop.example", "someone-else", "first-pw-1");
+    assert_eq!(other_user["outcome"], "new");
+    let other_site = check(&mut host, "c7", "https://other.example", "Me@Example.com", "first-pw-1");
+    assert_eq!(other_site["outcome"], "new");
+
+    let upd = host.call(
+        "s2",
+        json!({"type": "save", "origin": "https://shop.example", "username": "Me@Example.com", "password": "second-pw-2", "item_id": item_id}),
+    );
+    assert_eq!(upd["ok"], true, "{upd}");
+    assert_eq!(check(&mut host, "c8", "https://shop.example", "me@example.com", "second-pw-2")["outcome"], "unchanged");
+
+    let never = host.call("n1", json!({"type": "never-save", "origin": "https://news.example/login"}));
+    assert_eq!(never["ok"], true, "{never}");
+    assert_eq!(check(&mut host, "c9", "https://news.example/", "me", "pw-x")["outcome"], "never");
+
+    let remove_attempt = host.call("n2", json!({"type": "never-save", "origin": "https://news.example", "never": false}));
+    assert_eq!(remove_attempt["ok"], false, "the extension can only add to the never-save list: {remove_attempt}");
+    let bad = host.call("n3", json!({"type": "never-save", "origin": "file:///etc/passwd"}));
+    assert_eq!(bad["error"]["code"], "bad-origin");
+    let bad_check = host.call(
+        "n4",
+        json!({"type": "save-check", "origin": "https://shop.example", "username": "me", "password": ""}),
+    );
+    assert_eq!(bad_check["ok"], false);
+    drop(host);
+
+    let listed = run_nyx_ok(&dir, &["browser", "never-save", "list"], None, &[]);
+    assert_eq!(listed.trim(), "https://news.example");
+
+    run_nyx_ok(&dir, &["lock"], None, &[]);
+    let locked = run_nyx(&dir, &["browser", "never-save", "list"], None, &[]);
+    assert!(!locked.status.success());
+    run_nyx_ok(&dir, &["unlock", "--passphrase-stdin"], Some(&format!("{TEST_PASSPHRASE}\n")), &[]);
+    let after = run_nyx_ok(&dir, &["browser", "never-save", "list"], None, &[]);
+    assert_eq!(after.trim(), "https://news.example", "the never-save list persists across lock and unlock");
+
+    run_nyx_ok(&dir, &["browser", "never-save", "add", "forum.example"], None, &[]);
+    run_nyx_ok(&dir, &["browser", "never-save", "remove", "news.example"], None, &[]);
+    let final_list = run_nyx_ok(&dir, &["browser", "never-save", "list"], None, &[]);
+    assert_eq!(final_list.trim(), "https://forum.example");
+
+    let mut host = NativeHostProc::spawn(&dir, CHROMIUM_EXTENSION_ID, &caller);
+    assert_eq!(check(&mut host, "c10", "https://news.example", "me", "pw-x")["outcome"], "new");
+    run_nyx_ok(&dir, &["lock"], None, &[]);
+    let locked_check = host.call(
+        "c11",
+        json!({"type": "save-check", "origin": "https://shop.example", "username": "me", "password": "pw"}),
+    );
+    assert_eq!(locked_check["error"]["code"], "locked");
 }
