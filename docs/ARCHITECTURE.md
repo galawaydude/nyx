@@ -247,13 +247,32 @@ webauthn-shim.js  --"nyx-req:"JSON-->  content.js  --runtime.sendMessage-->  bac
 - **Fallback rules**: `daemon-unavailable`, `locked`, `not-found` and unsupported options defer to the native
   implementation. `approval-denied` maps to `NotAllowedError` and `already-exists` to `InvalidStateError`;
   neither falls through.
-- **Fill**: triggered only by a popup click or the `fill-login` command. The background checks the active tab is
-  the one the popup was rendered for, gets the credential from the host, and sends it to frame 0. The content script
-  refuses if `location.origin` changed and fills only visible, enabled inputs. React-style inputs get the native
-  value setter plus `input`/`change` events.
+- **Passkey gate**: `create` and `get` fall back to the browser unless `navigator.userActivation.isActive`, so a page
+  cannot raise a Nyx approval prompt without a user gesture.
+- **Field detection**: `NyxLib.fieldRole` sorts inputs into username, password, new-password and OTP, skipping search
+  boxes, card numbers, CVV and PIN fields. The scan walks open and closed shadow roots (`dom.openOrClosedShadowRoot`
+  in Chrome, `openOrClosedShadowRoot` in Firefox) up to depth 4, and remembers inputs that were ever
+  `type=password`, so a "show password" toggle does not hide the field. Visibility uses `checkVisibility`, size,
+  document bounds and `aria-hidden`.
+- **Fill**: triggered only by a pick in the in-field menu, a popup click or the `fill-login` command. The background
+  checks the active tab is the one the popup was rendered for, gets the credential from the host, and sends it to
+  frame 0. The content script refuses if `location.origin` changed, anchors on the focused field's form, and fills
+  only visible, enabled inputs. Each value gets focus, key events, the native value setter, then `input` and `change`.
+- **In-field menu**: focusing a login field shows a Nyx button in the field and a menu under it, both in closed
+  shadow roots mounted in the top layer (`popover="manual"`, or inside an open modal `<dialog>`). The menu asks
+  `inline-state` for the site's logins (title, username, `has_totp`; never passwords) and `inline-fill` returns one
+  credential for the asking frame's origin only. New-password fields offer "Use a strong password"
+  (`NyxLib.generatePassword`: 20 characters, no look-alikes, all four classes, rejection sampling), which fills the
+  password and confirmation fields and keeps the value for that tab for 30 minutes so the popup can show it. OTP
+  fields list logins that have a TOTP secret. Arrow keys, Enter, Escape and Tab work; menu clicks must be trusted and
+  land on the menu itself (`elementFromPoint`, no transparent ancestors).
+- **Copy**: the popup's copy buttons send host `copy` (`username`, `password`, `totp`). The native host writes the
+  clipboard and asks the daemon to clear it after 30 s if the hash still matches; the secret never enters the
+  extension.
 - **Save**:
-  - **Capture.** Trusted `submit`, Enter, and clicks on submit-like controls (including `role=button` and
-    form-less buttons) build a capture through `NyxLib.buildCapture`. It classifies login, sign-up and change-password
+  - **Capture.** Trusted `submit`, Enter, clicks or Enter/Space on submit-like controls (including `role=button`,
+    form-less buttons, common non-English labels, and any button next to a password the user typed, but never
+    "Sign in with ..." buttons) build a capture through `NyxLib.buildCapture`. It classifies login, sign-up and change-password
     forms: `new-password` fields or a repeated value win, mismatched confirmations are dropped, and OTP-looking
     password fields are ignored. Leaving a page also captures, but only for a password the user typed and only within
     3 s of a non-link button click, so following "Forgot password?" offers nothing.
@@ -262,10 +281,14 @@ webauthn-shim.js  --"nyx-req:"JSON-->  content.js  --runtime.sendMessage-->  bac
   - **Save check.** The background asks the daemon `save-check` (`LoginSaveCheck`). It answers `new`, `update` (with
     the item id and saved username), `unchanged` (password compared with `ct_eq`, usernames case-insensitively) or
     `never`. Only `new` and `update` become an offer; a password-only capture updates the site's single login.
-  - **Offers.** Per tab, in background memory only, with a random id and a 5 min TTL enforced by a timer; dropped when
-    the tab closes. Pages receive only `{id, origin, username, outcome, kind}`, never the password.
+  - **Offers.** Per tab, in `storage.session` (memory only, `TRUSTED_CONTEXTS`, survives the service worker being
+    stopped), with a random id and a 5 min TTL; dropped when the tab closes or is replaced. Pages receive only
+    `{id, origin, site, username, outcome, kind}`, never the password. `site` is the registrable domain from the
+    daemon; the bar is pushed after a page load (`tabs.onUpdated` complete) only to pages on that site, and decisions
+    from any other site are refused. Save checks are limited to 8 per tab per minute. A save that fails with a timeout
+    or a lost host goes back to pending, so trying again re-checks instead of saving twice.
   - **In-page bar.** It lives in a closed shadow root on a `nyx-save-prompt` host with `!important` inline
-    positioning, and its buttons act only on trusted clicks. On the capture page it waits while the captured password
+    positioning, in the top layer like the menu, and its buttons act only on trusted clicks that land on it. On the capture page it waits while the captured password
     field is still showing and holds (badge only) if the field was cleared, which suggests a failed login. After a
     navigation it holds if the new page shows an empty password field. An offer follows the tab across at most two
     page loads, then stays in the popup until it expires.
@@ -274,7 +297,8 @@ webauthn-shim.js  --"nyx-req:"JSON-->  content.js  --runtime.sendMessage-->  bac
     that list; `nyx browser never-save list|add|remove` manages it.
   - **Frames.** The content script runs in every frame, but a subframe only acts when it is same-origin with the top
     page; the background re-checks this with `NyxLib.frameOrigin` (frame URL against the tab URL). Such frames can
-    send `capture`, `remember-username`, `frame-hello` and `save-bar-relay` only. The capturing frame watches for a
+    send `capture`, `remember-username`, `frame-hello`, `save-bar-relay`, `inline-state`, `inline-fill` and
+    `generated` only. The capturing frame watches for a
     failed login and then asks the background to show the bar in the top frame; the offer must name that frame.
     Fill tries the top frame first, then frames that said `frame-hello`, each of which must first answer a
     password-free `nyx-fill-probe` for the tab's origin.

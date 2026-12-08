@@ -67,11 +67,43 @@ header {
 }
 
 .logins li {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.logins .top {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
+}
+
+.copies {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+button.small {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.gen {
+  display: block;
+  margin: 0 0 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.sub {
+  color: var(--dim);
+}
+
+.sub:empty {
+  display: none;
 }
 
 .who {

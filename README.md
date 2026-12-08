@@ -215,7 +215,9 @@ One Manifest V3 source tree runs in Chromium-family browsers (121+) and Firefox 
 
 What it does:
 
-- **Fill**: the toolbar popup lists the logins that match the current tab (title, username, whether a TOTP is stored) and fills the one you click. `Ctrl+Shift+L` fills when exactly one login matches. Nothing is filled without a click or the shortcut, and filling only targets the top frame of the page the popup was opened on.
+- **In-field menu**: click a username or password field and a small Nyx menu opens under it with the logins saved for the site. Pick one and both fields are filled. Arrow keys, Enter and Escape work, and the Nyx icon in the field reopens the menu. On sign-up and change-password forms the menu offers **Use a strong password** (20 characters, no look-alike characters), which fills the password and its confirmation. On one-time-code fields it offers the current code of any login with a TOTP.
+- **Fill**: the toolbar popup lists the logins that match the current tab (title, username, whether a TOTP is stored) and fills the one you click. `Ctrl+Shift+L` fills when exactly one login matches, and opens the popup otherwise. Nothing is filled without a pick, a click or the shortcut. Fill works in the top page and in login frames from the same site.
+- **Copy**: the popup has copy buttons for the username, password and current code. Nyx writes the clipboard itself and clears a copied password or code after 30 seconds. The popup also keeps the last password Nyx suggested in that tab, so you can copy it again before saving.
 - **Save**: after you sign in, sign up or change a password, a small "Save to Nyx?" bar appears at the top right of the page, including after the site redirects you. It has three buttons: **Save** (or **Update** when the password changed), **Not now**, and **Never for this site**. Nyx stays quiet when the login is already saved, when the login looks like it failed, and on sites you chose Never for. Two-step logins (username on one page, password on the next) are paired up. Nothing is written until you click. Manage the Never list with `nyx browser never-save list`, `add <site>` and `remove <site>`.
 - **Passkeys**: a page-world shim answers `navigator.credentials.create/get` from Nyx (ES256 and Ed25519). Every operation goes through the daemon's approval queue. If Nyx can't help (daemon down, vault locked, no matching passkey, unsupported algorithm, conditional mediation), the browser's own WebAuthn takes over. If you deny the request, the page gets `NotAllowedError` and no other authenticator is tried.
 
@@ -224,6 +226,8 @@ Trust boundaries:
 - The background script takes the page origin from the browser's `sender` info (top frame only, and the sender's `origin` must match its URL), never from the message.
 - `clientDataJSON` is built in the isolated content script from its own `location.origin`.
 - The popup never receives passwords: the background passes a fill straight to the tab's content script, which checks that the page origin is still the one the fill was issued for.
+- The in-field menu lists titles and usernames only. A pick asks for that one login, for the asking frame's own origin. The menu, the field icon and the save bar sit in closed shadow roots and act only on real clicks that land on them.
+- A save prompt is tied to the site where you signed in. It never appears on, and can't be answered from, another site in the same tab.
 
 ## Shell Completions
 

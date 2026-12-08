@@ -9,9 +9,13 @@ Nyx is a local-first password manager. This policy covers the Nyx browser extens
 - The extension collects no data, and it sends nothing to the developers or to any third party.
 - It makes no network requests. It talks only to the Nyx program installed on your own computer, through the browser's native messaging channel.
 - It reads the address of the current tab and the login forms on the page so it can show matching logins and offer to save new ones. That happens inside your browser, and nothing about the pages you visit is recorded.
-- When you choose a login, the username, password and one-time code for that one login are passed from Nyx on your computer into the page. Nothing is filled without a click or the keyboard shortcut.
+- When you focus a login field, the extension asks Nyx which logins match the site and shows their names and usernames in a menu under the field. Passwords are not part of that list.
+- When you choose a login, the username, password and one-time code for that one login are passed from Nyx on your computer into the page. Nothing is filled until you pick a login from the menu, click Fill in the popup, or press the keyboard shortcut.
+- Copy buttons in the popup ask Nyx to put the value on your clipboard. Nyx clears a copied password or code after 30 seconds if it is still there.
 - Passkey requests from websites are forwarded to Nyx on your computer and need your approval there.
-- After you sign in, the extension keeps the login in memory for up to 5 minutes so it can ask whether to save it, and then forgets it. It stores nothing in browser storage, and it has no analytics, telemetry, advertising or tracking.
+- When you submit a login form, the extension reads the username and password you typed so it can ask whether to save them. It keeps that login for up to 5 minutes, then forgets it.
+- A password the extension suggests on a sign-up form is kept for that tab for up to 30 minutes, so you can copy it from the popup.
+- Both are kept in the browser's session storage, which lives in memory, is never written to disk by the browser, cannot be read by websites, and is cleared when the tab or the browser closes. The extension uses no other browser storage, and it has no analytics, telemetry, advertising or tracking.
 - If you choose "Never for this site", that site's address is stored in Nyx's encrypted settings on your computer, not in the browser.
 
 ## The Nyx program

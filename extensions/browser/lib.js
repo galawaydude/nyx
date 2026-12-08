@@ -5,6 +5,7 @@
   const SUPPORTED_ALGS = [-7, -8];
   const MAX_TEXT = 256;
   const MAX_IDS = 64;
+  const MAX_CRED_ID_BYTES = 192;
   const REQ_PREFIX = "nyx-req:";
   const RES_PREFIX = "nyx-res:";
   const B64URL = /^[A-Za-z0-9_-]*$/;
@@ -110,7 +111,7 @@
     for (const c of list) {
       if (!c || (c.type !== undefined && c.type !== "public-key")) continue;
       if (!isB64url(c.id, 1, 1023)) return null;
-      out.push(c.id);
+      if (isB64url(c.id, 1, MAX_CRED_ID_BYTES)) out.push(c.id);
     }
     return out;
   }
@@ -165,6 +166,9 @@
     if (!isB64url(opts.challenge, 16, 1024)) return fallback("bad challenge");
     const allow = idList(opts.allowCredentials);
     if (allow === null) return fallback("bad allow list");
+    if (allow.length === 0 && Array.isArray(opts.allowCredentials) && opts.allowCredentials.length > 0) {
+      return fallback("no allowed credential can be a Nyx passkey");
+    }
     return { ok: true, challenge: opts.challenge, rpId, allow };
   }
 
@@ -188,77 +192,142 @@
     }
   }
 
-  const USER_HINT = /user|login|email|e-mail|account|identifier|phone/i;
-  const OTP_HINT = /otp|totp|2fa|mfa|one.?time|verification.?code|auth.?code|security.?code/i;
+  const USER_HINT = /user|login|e-?mail|account|identifier|phone|mobile|benutzer|courriel|correo|usuario|utilisateur|nutzer/i;
+  const OTP_HINT = /otp|totp|2fa|mfa|one.?time|verification.?code|auth.?code|security.?code|passcode/i;
+  const SEARCH_HINT = /search|query|^q$|suche|recherche|buscar|filter/i;
+  const CARD_HINT = /card|cvv|cvc|csc|cvn|\bpin\b|mpin|atm|expir|iban|routing/i;
+  const CARD_NUMBER = /^\d{13,19}$/;
+  const TEXTUAL = new Set(["text", "email", "tel", ""]);
 
   function hay(f) {
     return [f.name, f.id, f.placeholder, f.label].filter(Boolean).join(" ");
   }
 
-  function pickLoginFields(fields) {
-    const usable = fields.filter((f) => f.visible && !f.disabled && !f.readOnly);
-    const passwords = usable.filter((f) => f.type === "password" && f.autocomplete !== "new-password");
-    const anyPassword = passwords[0] || usable.find((f) => f.type === "password") || null;
-    const otp =
-      usable.find((f) => f.autocomplete === "one-time-code") ||
-      usable.find(
-        (f) => (f.type === "text" || f.type === "tel" || f.type === "number") && OTP_HINT.test(hay(f)) && (!f.maxLength || (f.maxLength >= 6 && f.maxLength <= 8)),
-      ) ||
-      null;
-    let username = null;
-    const textual = usable.filter(
-      (f) => (f.type === "text" || f.type === "email" || f.type === "tel" || f.type === "") && f !== otp,
-    );
-    const explicit = textual.find((f) => f.autocomplete === "username" || f.autocomplete === "email");
-    if (explicit) {
-      username = explicit;
-    } else if (anyPassword) {
-      const before = textual.filter((f) => f.index < anyPassword.index && (anyPassword.form === undefined || f.form === anyPassword.form));
-      username = before.length ? before[before.length - 1] : null;
-    } else {
-      username = textual.find((f) => f.type === "email" || USER_HINT.test(hay(f))) || null;
-    }
-    return {
-      username: username ? username.index : null,
-      password: anyPassword ? anyPassword.index : null,
-      otp: otp ? otp.index : null,
-    };
+  function isCardLike(f) {
+    return /^cc-/.test(f.autocomplete || "") || CARD_HINT.test(hay(f));
   }
 
-  const MAX_PASSWORD = 4096;
-  const MAX_USERNAME = 1024;
-  const USERNAME_MEMORY_MS = 10 * 60 * 1000;
-  const SUBMIT_TEXT =
-    /^(log\s*-?\s*in|log\s*on|sign\s*-?\s*in|sign\s*-?\s*on|sign\s*-?\s*up|continue|next|submit|go|enter|register|join|create(\s+(an|your|new))?\s+account|get\s+started|save|update|confirm|change(\s+(your|my))?\s+password|set(\s+(a|new))?\s+password|reset(\s+(your|my))?\s+password)\b/i;
-  const NOT_SUBMIT = /\b(show|hide|reveal|view|forgot|cancel|back|close|dismiss|remember|help|resend|skip|not now)\b/i;
-  const TEXTUAL = new Set(["text", "email", "tel", ""]);
-
-  function isSubmitLike(button) {
-    if (!button) return false;
-    const label = String(button.text || "").replace(/\s+/g, " ").trim();
-    if (label.length > 48 || NOT_SUBMIT.test(label)) return false;
-    if (button.type === "submit" || button.type === "image") return true;
-    return SUBMIT_TEXT.test(label);
-  }
-
-  function isButtonIntent(button) {
-    if (!button) return false;
-    const label = String(button.text || "").replace(/\s+/g, " ").trim();
-    return label.length <= 48 && !NOT_SUBMIT.test(label);
+  function isSearchLike(f) {
+    return f.type === "search" || f.role === "searchbox" || f.role === "combobox" || SEARCH_HINT.test(hay(f));
   }
 
   function looksLikeOtp(f) {
     return f.autocomplete === "one-time-code" || (OTP_HINT.test(hay(f)) && (!f.maxLength || f.maxLength <= 8));
   }
 
+  function isUsernameLike(f) {
+    if (!TEXTUAL.has(f.type) || isCardLike(f) || isSearchLike(f) || looksLikeOtp(f)) return false;
+    return f.autocomplete === "username" || f.autocomplete === "email" || f.type === "email" || USER_HINT.test(hay(f));
+  }
+
+  function fieldRole(f) {
+    if (!f || f.disabled || f.readOnly || isCardLike(f)) return null;
+    if (f.type === "password") {
+      if (looksLikeOtp(f)) return "otp";
+      return f.autocomplete === "new-password" ? "new-password" : "password";
+    }
+    if ((TEXTUAL.has(f.type) || f.type === "number") && looksLikeOtp(f)) return "otp";
+    if (isUsernameLike(f)) return "username";
+    return null;
+  }
+
+  function pickLoginFields(fields, anchorIndex) {
+    const usable = fields.filter((f) => f.visible && !f.disabled && !f.readOnly && !isCardLike(f));
+    const anchor = anchorIndex === undefined || anchorIndex === null ? null : usable.find((f) => f.index === anchorIndex) || null;
+    let pwPool = usable.filter((f) => f.type === "password" && !looksLikeOtp(f));
+    if (anchor) {
+      const same = pwPool.filter((f) => f.form === anchor.form);
+      if (same.length || anchor.type !== "password") pwPool = same;
+    }
+    const password =
+      (anchor && anchor.type === "password" && anchor.autocomplete !== "new-password" ? anchor : null) ||
+      pwPool.find((f) => f.autocomplete === "current-password") ||
+      pwPool.find((f) => f.autocomplete !== "new-password") ||
+      null;
+    const group = password ? password.form : anchor ? anchor.form : undefined;
+    const inGroup = (f) => group === undefined || f.form === group;
+    const otpPool = usable.filter((f) => f.type !== "password" && looksLikeOtp(f) && (!f.maxLength || (f.maxLength >= 4 && f.maxLength <= 8)));
+    const otp = otpPool.find(inGroup) || (password ? null : otpPool[0]) || null;
+    const textual = usable.filter((f) => TEXTUAL.has(f.type) && f !== otp && !isSearchLike(f) && !looksLikeOtp(f) && inGroup(f));
+    let username = null;
+    if (anchor && TEXTUAL.has(anchor.type) && textual.includes(anchor)) {
+      username = anchor;
+    } else {
+      username = textual.find((f) => f.autocomplete === "username" || f.autocomplete === "email") || null;
+      if (!username && password) {
+        const before = textual.filter((f) => f.index < password.index);
+        username = before.length ? before[before.length - 1] : null;
+      }
+      if (!username) username = textual.find((f) => f.type === "email" || USER_HINT.test(hay(f))) || null;
+    }
+    return {
+      username: username ? username.index : null,
+      password: password ? password.index : null,
+      otp: otp ? otp.index : null,
+    };
+  }
+
+  function newPasswordTargets(fields, anchorIndex) {
+    const anchor = fields.find((f) => f.index === anchorIndex);
+    if (!anchor) return [];
+    return fields
+      .filter((f) => f.type === "password" && f.visible && !f.disabled && !f.readOnly && f.form === anchor.form)
+      .filter((f) => f.index === anchor.index || f.autocomplete === "new-password" || (anchor.autocomplete !== "new-password" && f.autocomplete !== "current-password"))
+      .filter((f) => f.autocomplete !== "current-password" || f.index === anchor.index)
+      .map((f) => f.index);
+  }
+
+  const MAX_PASSWORD = 4096;
+  const MAX_USERNAME = 1024;
+  const USERNAME_MEMORY_MS = 10 * 60 * 1000;
+  const SUBMIT_TEXT =
+    /^(log\s*-?\s*in|log\s*on|sign\s*-?\s*in|sign\s*-?\s*on|sign\s*-?\s*up|sign\s+me\s+in|continue|next|submit|go|enter|proceed|verify|register|join|create(\s+(an|your|new))?\s+account|get\s+started|save|update|confirm|change(\s+(your|my))?\s+password|set(\s+(a|new))?\s+password|reset(\s+(your|my))?\s+password)\b/i;
+  const SUBMIT_I18N =
+    /^(anmelden|einloggen|registrieren|weiter|se\s+connecter|connexion|s['’]identifier|continuer|iniciar\s+sesi[oó]n|entrar|acceder|continuar|accedi|accedere|inloggen|aanmelden|zaloguj|войти|вход|далее|увійти|登录|登入|ログイン|로그인|giriş|prijava|přihlásit|logga\s+in|kirjaudu|masuk|đăng\s+nhập|เข้าสู่ระบบ|→|›|»|>)/i;
+  const NOT_SUBMIT = /\b(show|hide|reveal|view|forgot|cancel|back|close|dismiss|remember|help|resend|skip|not now)\b/i;
+  const FEDERATED = /^(log|sign|continue|connect)\s*-?\s*(in|on|up)?\s+(with|using|via)\b/i;
+
+  function buttonLabel(button) {
+    return String((button && button.text) || "").replace(/\s+/g, " ").trim();
+  }
+
+  function isSubmitLike(button) {
+    if (!button) return false;
+    const label = buttonLabel(button);
+    if (label.length > 48 || FEDERATED.test(label)) return false;
+    if (SUBMIT_TEXT.test(label) || SUBMIT_I18N.test(label)) return true;
+    if (NOT_SUBMIT.test(label)) return false;
+    return button.type === "submit" || button.type === "image";
+  }
+
+  function isButtonIntent(button) {
+    if (!button) return false;
+    const label = buttonLabel(button);
+    if (label.length > 48 || FEDERATED.test(label)) return false;
+    return SUBMIT_TEXT.test(label) || SUBMIT_I18N.test(label) || !NOT_SUBMIT.test(label);
+  }
+
+  function byteLength(s) {
+    return new TextEncoder().encode(s).length;
+  }
+
   function usernameField(fields, beforeIndex, form) {
     const textual = fields.filter(
-      (f) => TEXTUAL.has(f.type) && !f.disabled && typeof f.value === "string" && f.value.trim() && !looksLikeOtp(f),
+      (f) =>
+        TEXTUAL.has(f.type) &&
+        !f.disabled &&
+        typeof f.value === "string" &&
+        f.value.trim() &&
+        !looksLikeOtp(f) &&
+        !isCardLike(f) &&
+        !isSearchLike(f) &&
+        !CARD_NUMBER.test(f.value.replace(/[\s-]/g, "")),
     );
-    const explicit = textual.find((f) => f.autocomplete === "username" || f.autocomplete === "email");
+    const inForm = textual.filter((f) => form === undefined || f.form === form);
+    const explicit = inForm.find((f) => f.autocomplete === "username" || f.autocomplete === "email");
     if (explicit) return explicit;
     if (beforeIndex !== null) {
-      const before = textual.filter((f) => f.index < beforeIndex && (form === undefined || f.form === form) && f.visible);
+      const before = inForm.filter((f) => f.index < beforeIndex && f.visible);
       if (before.length) return before[before.length - 1];
     }
     return textual.find((f) => f.visible && (f.type === "email" || USER_HINT.test(hay(f)))) || null;
@@ -266,7 +335,14 @@
 
   function buildCapture(fields) {
     const pw = fields.filter(
-      (f) => f.type === "password" && !f.disabled && typeof f.value === "string" && f.value.length > 0 && !looksLikeOtp(f),
+      (f) =>
+        f.type === "password" &&
+        !f.disabled &&
+        f.visible !== false &&
+        typeof f.value === "string" &&
+        f.value.length > 0 &&
+        !looksLikeOtp(f) &&
+        !isCardLike(f),
     );
     if (pw.length === 0 || pw.length > 3) return null;
     const vals = pw.map((f) => f.value);
@@ -293,20 +369,60 @@
         return null;
       }
     }
-    if (!password || password.length > MAX_PASSWORD) return null;
+    if (!password || byteLength(password) > MAX_PASSWORD) return null;
     const kind = pw.length === 1 ? (newFields.length ? "signup" : "login") : current ? "change" : "signup";
     const first = pw[0];
     const user = usernameField(fields, first.index, first.form);
-    const username = user ? user.value.trim().slice(0, MAX_USERNAME) : "";
+    let username = user ? user.value.trim() : "";
+    if (byteLength(username) > MAX_USERNAME) username = "";
     return { kind, username, password, fieldIndex: (newFields[0] || pw[pw.length === 1 ? 0 : pw.length - 1]).index };
   }
 
   function usernameStep(fields) {
     if (fields.some((f) => f.type === "password" && f.visible)) return null;
-    const user = usernameField(fields, null, undefined);
-    if (!user || !user.visible) return null;
-    const v = user.value.trim();
-    return v && v.length <= MAX_USERNAME ? v : null;
+    const candidates = fields.filter(
+      (f) => f.visible && !f.disabled && typeof f.value === "string" && f.value.trim() && isUsernameLike(f),
+    );
+    if (candidates.length !== 1) return null;
+    const v = candidates[0].value.trim();
+    if (CARD_NUMBER.test(v.replace(/[\s-]/g, ""))) return null;
+    return v && byteLength(v) <= MAX_USERNAME ? v : null;
+  }
+
+  const GEN_LOWER = "abcdefghijkmnopqrstuvwxyz";
+  const GEN_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const GEN_DIGIT = "23456789";
+  const GEN_SYMBOL = "-_.!@#%+=?";
+
+  function generatePassword(getRandomValues, length) {
+    const n = Math.max(12, Math.min(64, length || 20));
+    const all = GEN_LOWER + GEN_UPPER + GEN_DIGIT + GEN_SYMBOL;
+    const limit = 256 - (256 % all.length);
+    for (let attempt = 0; attempt < 64; attempt++) {
+      let out = "";
+      while (out.length < n) {
+        const buf = new Uint8Array(n * 2);
+        getRandomValues(buf);
+        for (const b of buf) {
+          if (b < limit && out.length < n) out += all[b % all.length];
+        }
+      }
+      const classes = [GEN_LOWER, GEN_UPPER, GEN_DIGIT, GEN_SYMBOL].every((set) => [...out].some((c) => set.includes(c)));
+      if (classes) return out;
+    }
+    throw new Error("password generator failed");
+  }
+
+  function sameSite(origin, site) {
+    if (typeof site !== "string" || !site) return false;
+    let host;
+    try {
+      host = new URL(origin).hostname.toLowerCase();
+    } catch (_) {
+      return false;
+    }
+    const s = site.toLowerCase();
+    return host === s || host.endsWith("." + s);
   }
 
   function mergeUsername(capture, remembered, origin, now) {
@@ -364,6 +480,12 @@
     chooseCredential,
     classifyError,
     pickLoginFields,
+    newPasswordTargets,
+    fieldRole,
+    isUsernameLike,
+    generatePassword,
+    sameSite,
+    byteLength,
     isSubmitLike,
     isButtonIntent,
     buildCapture,

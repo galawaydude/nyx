@@ -158,3 +158,127 @@ test("bar text never includes the password and names the site", () => {
   assert.deepEqual(u, { title: "Update password for this login?", detail: "github.com:8443", action: "Update" });
   assert.equal(L.barText({ origin: "https://a.example", username: "x", outcome: "locked" }).action, "Try again");
 });
+
+test("fill prefers the login form over a newsletter box and skips off-screen honeypots", () => {
+  const page = form(
+    { type: "email", autocomplete: "email", name: "newsletter", form: 0 },
+    { type: "text", name: "user", form: 1 },
+    { type: "text", name: "website", form: 1, visible: false },
+    { type: "password", form: 1 },
+  );
+  assert.deepEqual(L.pickLoginFields(page), { username: 1, password: 3, otp: null });
+  assert.deepEqual(L.pickLoginFields(page, 1), { username: 1, password: 3, otp: null });
+});
+
+test("fill anchored on a field stays inside that field's form", () => {
+  const page = form(
+    { type: "text", name: "user", form: 0 },
+    { type: "password", form: 0 },
+    { type: "email", autocomplete: "username", form: 1 },
+    { type: "password", autocomplete: "current-password", form: 1 },
+  );
+  assert.deepEqual(L.pickLoginFields(page, 0), { username: 0, password: 1, otp: null });
+  assert.deepEqual(L.pickLoginFields(page, 3), { username: 2, password: 3, otp: null });
+  const usernameFirst = form({ type: "email", autocomplete: "username webauthn", name: "identifier" });
+  assert.deepEqual(L.pickLoginFields(usernameFirst, 0), { username: 0, password: null, otp: null });
+});
+
+test("card numbers, CVVs and PINs are never treated as logins", () => {
+  const checkout = form(
+    { type: "text", autocomplete: "cc-number", value: "4111111111111111" },
+    { type: "password", autocomplete: "cc-csc", name: "cvv", value: "123" },
+  );
+  assert.equal(L.buildCapture(checkout), null);
+  const pin = form({ type: "text", name: "account", value: "4111 1111 1111 1111" }, { type: "password", name: "atm_pin", value: "1234" });
+  assert.equal(L.buildCapture(pin), null);
+  const cardAsUser = form({ type: "text", name: "login", value: "4111111111111111" }, { type: "password", name: "pw", value: "pw-1" });
+  assert.equal(L.buildCapture(cardAsUser).username, "");
+  assert.equal(L.fieldRole(field({ type: "password", autocomplete: "cc-csc" })), null);
+});
+
+test("hidden password fields do not turn a login into a change-password form", () => {
+  const page = form(
+    { type: "email", autocomplete: "username", value: "me@example.com" },
+    { type: "password", value: "visible-pw" },
+    { type: "password", name: "hash", value: "deadbeef", visible: false },
+  );
+  assert.deepEqual(L.buildCapture(page), { kind: "login", username: "me@example.com", password: "visible-pw", fieldIndex: 1 });
+});
+
+test("login buttons are recognised in other languages and with helper words later in the label", () => {
+  for (const text of ["Anmelden", "Se connecter", "Iniciar sesión", "Войти", "登录", "ログイン", "Proceed", "Verify", "→", "Sign in to view your orders", "Log in and go back"]) {
+    assert.equal(L.isSubmitLike({ type: "button", text }), true, text);
+    assert.equal(L.isButtonIntent({ type: "button", text }), true, text);
+  }
+  for (const text of ["Sign in with Google", "Continue with Apple", "Log in using SSO"]) {
+    assert.equal(L.isSubmitLike({ type: "submit", text }), false, text);
+  }
+});
+
+test("only a single username-like field is remembered as the first step of a login", () => {
+  assert.equal(L.usernameStep(form({ type: "email", name: "identifier", value: "me@example.com" })), "me@example.com");
+  assert.equal(L.usernameStep(form({ type: "text", name: "q", value: "kittens" })), null);
+  assert.equal(L.usernameStep(form({ type: "text", name: "users_search", role: "searchbox", value: "bob" })), null);
+  assert.equal(L.usernameStep(form({ type: "text", name: "coupon", value: "SAVE10" })), null);
+  assert.equal(L.usernameStep(form({ type: "email", name: "email", value: "a@x" }, { type: "text", name: "username", value: "b" })), null);
+});
+
+test("field roles drive the in-field menu", () => {
+  assert.equal(L.fieldRole(field({ type: "email", autocomplete: "username" })), "username");
+  assert.equal(L.fieldRole(field({ type: "text", name: "search", placeholder: "Search" })), null);
+  assert.equal(L.fieldRole(field({ type: "password" })), "password");
+  assert.equal(L.fieldRole(field({ type: "password", autocomplete: "new-password" })), "new-password");
+  assert.equal(L.fieldRole(field({ type: "text", autocomplete: "one-time-code" })), "otp");
+  assert.equal(L.fieldRole(field({ type: "text", name: "totp", maxLength: 6 })), "otp");
+  assert.equal(L.fieldRole(field({ type: "text", name: "first_name" })), null);
+  assert.equal(L.fieldRole(field({ type: "password", disabled: true })), null);
+});
+
+test("a generated password fills the new and confirm fields but never the current password", () => {
+  const change = form(
+    { type: "password", autocomplete: "current-password" },
+    { type: "password", autocomplete: "new-password" },
+    { type: "password", autocomplete: "new-password" },
+    { type: "password", autocomplete: "new-password", form: 9 },
+  );
+  assert.deepEqual(L.newPasswordTargets(change, 1), [1, 2]);
+  const signup = form({ type: "email" }, { type: "password", name: "pw" }, { type: "password", name: "pw2" });
+  assert.deepEqual(L.newPasswordTargets(signup, 1), [1, 2]);
+});
+
+test("generated passwords are long, varied and use the browser's random source", () => {
+  const crypto = require("node:crypto");
+  const seen = new Set();
+  for (let i = 0; i < 200; i++) {
+    const p = L.generatePassword((b) => crypto.getRandomValues(b), 20);
+    assert.equal(p.length, 20);
+    assert.match(p, /[a-z]/);
+    assert.match(p, /[A-Z]/);
+    assert.match(p, /[2-9]/);
+    assert.match(p, /[-_.!@#%+=?]/);
+    assert.doesNotMatch(p, /[O0Il1]/);
+    seen.add(p);
+  }
+  assert.equal(seen.size, 200);
+  assert.equal(L.generatePassword((b) => crypto.getRandomValues(b), 4).length, 12);
+});
+
+test("an offer belongs to its registrable site and its subdomains only", () => {
+  assert.equal(L.sameSite("https://accounts.bank.example", "bank.example"), true);
+  assert.equal(L.sameSite("https://bank.example:8443", "bank.example"), true);
+  assert.equal(L.sameSite("https://evilbank.example", "bank.example"), false);
+  assert.equal(L.sameSite("https://bank.example.evil.test", "bank.example"), false);
+  assert.equal(L.sameSite("https://x.test", ""), false);
+  assert.equal(L.sameSite("not a url", "x.test"), false);
+});
+
+test("passkey ids too long to be Nyx's are skipped, and an allow list of only those falls back", () => {
+  const chal = L.b64urlEncode(new Uint8Array(32).fill(7));
+  const long = L.b64urlEncode(new Uint8Array(200));
+  const short = L.b64urlEncode(new Uint8Array(32));
+  const mixed = L.prepareGet({ challenge: chal, allowCredentials: [{ type: "public-key", id: long }, { type: "public-key", id: short }] }, "x.test");
+  assert.deepEqual(mixed.allow, [short]);
+  const onlyLong = L.prepareGet({ challenge: chal, allowCredentials: [{ type: "public-key", id: long }] }, "x.test");
+  assert.equal(onlyLong.ok, false);
+  assert.equal(onlyLong.fallback, true);
+});

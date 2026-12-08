@@ -59,6 +59,8 @@ function readBody(req) {
 }
 
 let otherPort = 0;
+let mainPort = 0;
+const port = () => mainPort;
 const server = createServer(async (req, res) => {
   const host = (req.headers.host || "").split(":")[0];
   const url = new URL(req.url, "http://x");
@@ -143,6 +145,64 @@ const server = createServer(async (req, res) => {
       );
     }
     if (url.pathname === "/challenge") return redirect("/home");
+  }
+  if (host === "gen.localhost") {
+    if (url.pathname === "/signup" && req.method === "GET") {
+      return send(
+        page(
+          "Create account",
+          `<form method="post" action="/signup">
+             <input id="email" type="email" name="email" autocomplete="email">
+             <input id="new1" type="password" name="password" autocomplete="new-password">
+             <input id="new2" type="password" name="confirm" autocomplete="new-password">
+             <button id="go" type="submit">Create account</button></form>`,
+        ),
+      );
+    }
+    if (url.pathname === "/signup") return redirect("/home");
+    if (url.pathname === "/otp") {
+      return send(page("Verify", `<form onsubmit="return false"><input id="code" name="otp" autocomplete="one-time-code" inputmode="numeric"></form>`));
+    }
+    if (url.pathname === "/reveal" && req.method === "GET") {
+      return send(
+        page(
+          "Sign in",
+          `<form method="post" action="/reveal"><input id="email" type="email" name="email" autocomplete="username">
+             <input id="pw" type="password" name="password">
+             <button id="eye" type="button">Show</button>
+             <button id="go" type="submit">Sign in</button></form>`,
+          `document.getElementById("eye").addEventListener("click", () => { const p = document.getElementById("pw"); p.type = p.type === "password" ? "text" : "password"; });`,
+        ),
+      );
+    }
+    if (url.pathname === "/reveal") return redirect("/home");
+    if (url.pathname === "/shadow") {
+      return send(
+        page(
+          "Sign in",
+          `<login-box id="box"></login-box><div id="dash" hidden><h1>Dashboard</h1></div>`,
+          `customElements.define("login-box", class extends HTMLElement {
+             constructor() { super(); const r = this.attachShadow({ mode: "closed" }); window.shadowRootForTest = r;
+               r.innerHTML = '<form><input id="email" type="email" autocomplete="username"><input id="pw" type="password"><button id="go" type="submit">Log in</button></form>';
+               r.querySelector("form").addEventListener("submit", (e) => { e.preventDefault(); setTimeout(() => { this.remove(); document.getElementById("dash").hidden = false; }, 100); }); } });`,
+        ),
+      );
+    }
+    if (url.pathname === "/modal") {
+      return send(
+        page(
+          "Shop",
+          `<button id="open">Sign in</button><dialog id="dlg"><form id="f"><input id="email" type="email" autocomplete="username">
+             <input id="pw" type="password"><button id="go" type="submit">Sign in</button></form></dialog><p id="state">out</p>`,
+          `const d = document.getElementById("dlg"); d.showModal();
+           document.getElementById("f").addEventListener("submit", (e) => { e.preventDefault();
+             setTimeout(() => { document.getElementById("f").replaceChildren(Object.assign(document.createElement("p"), { id: "thanks", textContent: "Signed in" }));
+               document.getElementById("state").textContent = "in"; }, 100); });`,
+        ),
+      );
+    }
+    if (url.pathname === "/sso" && req.method === "GET") return send(loginForm("/sso"));
+    if (url.pathname === "/sso") return redirect(`http://elsewhere.localhost:${port()}/home`);
   }
   if (host === "app.localhost" && url.pathname === "/") {
     return send(
@@ -236,11 +296,11 @@ async function clickInFrame(selector) {
   await clickAt(box[0], box[1]);
 }
 
-async function barNodes() {
+async function barNodes(tag = "NYX-SAVE-PROMPT") {
   const { root: doc } = await cdp.send("DOM.getDocument", { depth: -1, pierce: true }, session);
   const found = [];
   const walk = (n, inBar) => {
-    const isBar = n.nodeName === "NYX-SAVE-PROMPT";
+    const isBar = n.nodeName === tag;
     if (inBar || isBar) found.push(n);
     for (const c of n.children || []) walk(c, inBar || isBar);
     for (const s of n.shadowRoots || []) walk(s, inBar || isBar);
@@ -268,6 +328,40 @@ async function clickBar(label) {
   await clickAt((q[0] + q[4]) / 2, (q[1] + q[5]) / 2);
 }
 
+const textOf = (n) => (n.children || []).filter((c) => c.nodeType === 3).map((c) => c.nodeValue).join("");
+
+async function menuItems() {
+  const nodes = await barNodes("NYX-FIELD-MENU");
+  if (!nodes.length) return null;
+  const items = [];
+  const deep = (n) => [textOf(n), ...(n.children || []).map(deep)].join(" ").replace(/\s+/g, " ").trim();
+  for (const n of nodes) {
+    if (n.nodeName === "BUTTON") items.push({ id: n.nodeId, text: deep(n) });
+  }
+  return items;
+}
+
+async function clickNode(nodeId) {
+  const { model } = await cdp.send("DOM.getBoxModel", { nodeId }, session);
+  const q = model.content;
+  await clickAt((q[0] + q[4]) / 2, (q[1] + q[5]) / 2);
+}
+
+async function pickFromMenu(match) {
+  const item = await until(`menu item ${match}`, async () => {
+    const items = await menuItems();
+    return items && items.find((i) => match.test(i.text));
+  });
+  await clickNode(item.id);
+}
+
+async function press(key, code, keyCode, text) {
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: keyCode, ...(text ? { text } : {}) }, session);
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: keyCode }, session);
+}
+
+const value = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).value`);
+
 async function shot(name) {
   if (!shotsDir) return;
   const { data } = await cdp.send("Page.captureScreenshot", { format: "png" }, session);
@@ -289,8 +383,8 @@ async function main() {
   nyx(["browser", "install", "chromium"]);
 
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const port = server.address().port;
-  const at = (host, path) => `http://${host}:${port}${path}`;
+  mainPort = server.address().port;
+  const at = (host, path) => `http://${host}:${mainPort}${path}`;
   const other = createServer((req, res) => server.emit("request", req, res));
   await new Promise((r) => other.listen(0, "127.0.0.1", r));
   otherPort = other.address().port;
@@ -512,6 +606,111 @@ async function main() {
     await until("bar closes", async () => !(await bar()));
     await sleep(500);
     assert.equal(logins().filter((i) => i.title === "forum.localhost").length, 1);
+  });
+
+  await scenario("clicking a login field opens the Nyx menu and one pick fills both fields", async () => {
+    await navigate(at("shop.localhost", "/login"));
+    await click("#email");
+    await until("menu", menuItems);
+    await shot("menu-open");
+    await pickFromMenu(/shopper@example\.com/);
+    await until("filled", async () => (await value("#email")) === "shopper@example.com" && (await value("#pw")) === "shop-pw-2");
+    await shot("menu-filled");
+    await until("menu closes", async () => !(await menuItems()));
+  });
+
+  await scenario("the menu works from the keyboard and comes back on click after Escape", async () => {
+    await navigate(at("shop.localhost", "/login"));
+    await click("#email");
+    await until("menu", menuItems);
+    await press("Escape", "Escape", 27);
+    await until("menu closes", async () => !(await menuItems()));
+    await click("#pw");
+    await until("menu on password", menuItems);
+    await click("#email");
+    await until("menu again", menuItems);
+    await press("ArrowDown", "ArrowDown", 40);
+    await press("Enter", "Enter", 13, "\r");
+    await until("filled", async () => (await value("#email")) === "shopper@example.com" && (await value("#pw")) === "shop-pw-2");
+  });
+
+  await scenario("a sign-up form gets a strong password in both fields, and saving it works", async () => {
+    await navigate(at("gen.localhost", "/signup"));
+    await type("#email", "new.user@example.com");
+    await click("#new1");
+    await until("menu", menuItems);
+    await shot("menu-generate");
+    await pickFromMenu(/Use a strong password/);
+    const pw = await until("generated", async () => {
+      const a = await value("#new1");
+      return a && a === (await value("#new2")) ? a : null;
+    });
+    assert.equal(pw.length, 20);
+    assert.ok(/[a-z]/.test(pw) && /[A-Z]/.test(pw) && /[0-9]/.test(pw) && /[^A-Za-z0-9]/.test(pw));
+    await click("#go");
+    await until("welcome page", async () => (await evaluate("location.pathname")) === "/home");
+    await clickBar("Save");
+    await until("saved", async () => logins().some((i) => i.title === "gen.localhost"));
+    assert.ok(JSON.stringify(secretOf("gen.localhost")).includes(pw));
+  });
+
+  await scenario("a one-time code field offers the code from a login with TOTP", async () => {
+    nyx(["add", "Gen TOTP", "-f", "username=otp-user", "-f", "password=otp-pw", "-f", `url=${at("gen.localhost", "")}`, "-f", "otp=otpauth://totp/Gen:otp-user?secret=JBSWY3DPEHPK3PXP"]);
+    await navigate(at("gen.localhost", "/otp"));
+    await click("#code");
+    await pickFromMenu(/Code from Gen TOTP/);
+    await until("code filled", async () => /^\d{6}$/.test(await value("#code")));
+  });
+
+  await scenario("a password shown with an eye toggle is still caught", async () => {
+    await navigate(at("gen.localhost", "/reveal"));
+    await type("#email", "eye@example.com");
+    await type("#pw", "eye-pw-1");
+    await click("#eye");
+    assert.equal(await evaluate(`document.querySelector("#pw").type`), "text");
+    await click("#go");
+    await until("welcome page", async () => (await evaluate("location.pathname")) === "/home");
+    const b = await until("save bar", bar);
+    assert.match(b.title, /eye@example\.com/);
+    await clickBar("Save");
+    await until("saved", async () => JSON.stringify(secretOf("gen.localhost")).includes("eye-pw-1") || logins().filter((i) => i.title === "gen.localhost").length > 1);
+  });
+
+  await scenario("a login inside a closed shadow root is caught", async () => {
+    await navigate(at("gen.localhost", "/shadow"));
+    await evaluate(`window.shadowRootForTest.querySelector("#email").focus()`);
+    await cdp.send("Input.insertText", { text: "shadow@example.com" }, session);
+    await evaluate(`window.shadowRootForTest.querySelector("#pw").focus()`);
+    await cdp.send("Input.insertText", { text: "shadow-pw" }, session);
+    const box = await evaluate(`(() => { const r = window.shadowRootForTest.querySelector("#go").getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+    await clickAt(box[0], box[1]);
+    const b = await until("save bar", bar);
+    assert.match(b.title, /shadow@example\.com/);
+    await clickBar("Not now");
+    await until("bar closes", async () => !(await bar()));
+  });
+
+  await scenario("the save card shows above an open modal dialog and its buttons work", async () => {
+    await navigate(at("gen.localhost", "/modal"));
+    await type("#email", "modal@example.com");
+    await type("#pw", "modal-pw");
+    await click("#go");
+    await until("signed in", async () => (await evaluate(`document.getElementById("state").textContent`)) === "in");
+    const b = await until("save bar", bar);
+    assert.match(b.title, /modal@example\.com/);
+    await shot("bar-modal");
+    await clickBar("Not now");
+    await until("bar closes", async () => !(await bar()));
+  });
+
+  await scenario("a login that ends on another site never shows the card there", async () => {
+    await navigate(at("gen.localhost", "/sso"));
+    await type("#email", "sso@example.com");
+    await type("#pw", "sso-pw");
+    await click("#go");
+    await until("other site", async () => (await evaluate("location.hostname")) === "elsewhere.localhost");
+    await sleep(2000);
+    assert.equal(await bar(), null);
   });
 
   console.log(`\n${results.length} browser scenarios passed`);
