@@ -38,6 +38,7 @@ assets = [
     ["../../extensions/browser/*.json", "usr/share/nyx/browser-extension/", "644"],
     ["../../extensions/browser/*.html", "usr/share/nyx/browser-extension/", "644"],
     ["../../extensions/browser/*.css", "usr/share/nyx/browser-extension/", "644"],
+    ["../../extensions/browser/icons/*.png", "usr/share/nyx/browser-extension/icons/", "644"],
 ]
 
 [dependencies]

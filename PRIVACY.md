@@ -1,0 +1,27 @@
+# Nyx Privacy Policy
+
+Last updated: 8 December 2026
+
+Nyx is a local-first password manager. This policy covers the Nyx browser extension and the Nyx desktop and command-line software.
+
+## The browser extension
+
+- The extension collects no data, and it sends nothing to the developers or to any third party.
+- It makes no network requests. It talks only to the Nyx program installed on your own computer, through the browser's native messaging channel.
+- It reads the address of the current tab and the login forms on the page so it can show matching logins and offer to save new ones. That happens inside your browser, and nothing about the pages you visit is recorded.
+- When you choose a login, the username, password and one-time code for that one login are passed from Nyx on your computer into the page. Nothing is filled without a click or the keyboard shortcut.
+- Passkey requests from websites are forwarded to Nyx on your computer and need your approval there.
+- The extension stores nothing in browser storage, and it has no analytics, telemetry, advertising or tracking.
+
+## The Nyx program
+
+- Your vault is encrypted on your own device. The developers never receive your passphrase, your keys or your items.
+- Nyx connects to other machines only when you set that up:
+  - syncing with your own paired devices;
+  - a sync server or S3-compatible bucket that you configure;
+  - the optional `nyx health --hibp` breach check. It sends only the first 5 characters of the SHA-1 hash of each password to Have I Been Pwned, never the password itself.
+- Anything stored on a sync server or bucket is encrypted before it leaves your device. The server can't read your items or their names.
+
+## Contact
+
+Questions or concerns: open an issue at https://github.com/galawaydude/nyx/issues.

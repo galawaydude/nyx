@@ -1,13 +1,23 @@
 {
   "manifest_version": 3,
   "name": "Nyx",
-  "version": "0.4.0",
+  "version": "0.1.0",
   "description": "Autofill and passkeys backed by the local Nyx daemon.",
+  "homepage_url": "https://github.com/galawaydude/nyx",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4tPveFKogwcu9FeuXsM5EnzrPQEyhLa16B2SzXwTChGMp/0b5f0iuVJEW4EXOwzlpw95XNknYGgz1LG3EoJw5Gylk5KBi6gO4m7FqEzs2BjcBA8zFl/7J8zw20cLF+ntA2XLqiFYDCj9uV02XyOU/KaRmHyvoSx10KZducSzG3zc1zwqzmAhh1/Eda2uiUO8LQ55wvOVQ2sbQ/JplDmMcx4gyehaKGl21T2bagNmXZAme8+gFYzvSPd+ycfjzbqQlS8/vyQihWNWGWH3gGBqVOHCUB32ohtLbYampf+r7693sU/UGOFOsntGT8PdNhrb6YsbeF3U0HMsxQorW/OlhQIDAQAB",
   "browser_specific_settings": {
     "gecko": {
       "id": "nyx-extension@nyx.invalid",
-      "strict_min_version": "128.0"
+      "strict_min_version": "128.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
     }
   },
   "minimum_chrome_version": "121",
@@ -18,6 +28,10 @@
   },
   "action": {
     "default_title": "Nyx",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    },
     "default_popup": "popup.html"
   },
   "commands": {

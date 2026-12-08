@@ -269,7 +269,10 @@ webauthn-shim.js  --"nyx-req:"JSON-->  content.js  --runtime.sendMessage-->  bac
    `sha256sums` from the tagged tarball.
 6. Build the Debian package with `cargo build --release -p nyx-cli -p nyx-remote-server && cargo deb -p nyx-cli
    --no-build`. It ships both binaries, the systemd user unit, completions, docs and the unpacked extension.
-7. Push a `vX.Y.Z` tag that matches the `nyx-cli` version. `release.yml` builds and publishes the release, and fails if
+7. Keep the extension `version` in `extensions/browser/manifest.json` in step with releases. Each store upload
+   needs a higher version. `release.yml` attaches Chrome and Firefox store zips, and also a self-distributed signed
+   `.xpi` when the `AMO_JWT_ISSUER`/`AMO_JWT_SECRET` secrets are set.
+8. Push a `vX.Y.Z` tag that matches the `nyx-cli` version. `release.yml` builds and publishes the release, and fails if
    the tag and the version disagree.
-8. `node --test extensions/browser/test/` must pass. To publish a packed CRX, sign it with the key whose public half
+9. `node --test extensions/browser/test/` must pass. To publish a packed CRX, sign it with the key whose public half
    is the manifest `key`; that private key is never stored in the repository.

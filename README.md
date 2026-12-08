@@ -211,6 +211,7 @@ One Manifest V3 source tree runs in Chromium-family browsers (121+) and Firefox 
 - Chromium, Chrome, Brave: open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and pick `extensions/browser`. The `key` in the manifest pins the ID to `cefpimjdhoajpionmpnehpljoijdbnfc`, which is the ID `nyx browser install` allows.
 - Firefox: open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and pick `extensions/browser/manifest.json` (ID `nyx-extension@nyx.invalid`). If Firefox asks, allow the extension on all sites.
 - Tests: `node --test extensions/browser/test/`.
+- Store packages: `node dist/extension/build.mjs` writes Chrome and Firefox zips to `target/extension/`. See `dist/extension/STORE.md` for the listing text, permission justifications and the first-upload key step. The privacy policy is `PRIVACY.md`.
 
 What it does:
 

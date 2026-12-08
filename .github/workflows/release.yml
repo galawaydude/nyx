@@ -57,16 +57,33 @@ jobs:
 
   extension:
     runs-on: ubuntu-latest
+    env:
+      AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+      AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
     steps:
       - uses: actions/checkout@v5
-      - name: Zip extension
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Tests
+        run: node --test extensions/browser/test/*.test.js
+      - name: Build store packages
         run: |
-          cd extensions/browser
-          zip -r "../../nyx-browser-extension-${GITHUB_REF_NAME}.zip" . -x 'test/*'
+          node dist/extension/build.mjs --out target/extension
+          mkdir -p out
+          cp target/extension/*.zip out/
+      - name: Lint Firefox package
+        run: npx --yes web-ext@8 lint --source-dir target/extension/firefox
+      - name: Sign Firefox package (self-distributed)
+        if: env.AMO_JWT_ISSUER != '' && env.AMO_JWT_SECRET != ''
+        run: |
+          npx --yes web-ext@8 sign --channel unlisted --source-dir target/extension/firefox \
+            --artifacts-dir signed --api-key "$AMO_JWT_ISSUER" --api-secret "$AMO_JWT_SECRET"
+          for f in signed/*.xpi; do cp "$f" "out/nyx-firefox-${GITHUB_REF_NAME}.xpi"; done
       - uses: actions/upload-artifact@v5
         with:
           name: dist-extension
-          path: "*.zip"
+          path: out/*
 
   publish:
     needs: [build, extension]

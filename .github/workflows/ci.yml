@@ -53,6 +53,10 @@ jobs:
         run: for f in extensions/browser/*.js; do node --check "$f"; done
       - name: Tests
         run: node --test extensions/browser/test/*.test.js
+      - name: Build store packages
+        run: node dist/extension/build.mjs --out target/extension
+      - name: Lint Firefox package
+        run: npx --yes web-ext@8 lint --source-dir target/extension/firefox
 
   deb:
     runs-on: ubuntu-latest
