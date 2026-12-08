@@ -10,7 +10,7 @@ use nyx_sigv4::{Credentials, SignRequest, sign_request, uri_encode};
 use nyx_sync::SyncError;
 pub use nyx_sync::remote::{BlindObjectStore, is_valid_list_prefix, is_valid_object_key};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 use zeroize::Zeroizing;
@@ -111,6 +111,62 @@ pub struct S3ObjectStore {
     credentials: Credentials,
     retry_delays: [Duration; 3],
     quarantined_list_keys: AtomicUsize,
+    no_conditional_put: AtomicBool,
+}
+
+const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct S3ErrorBody {
+    pub code: Option<String>,
+    pub region: Option<String>,
+}
+
+pub(crate) fn parse_error_body(raw: &[u8]) -> S3ErrorBody {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return S3ErrorBody::default();
+    };
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return S3ErrorBody::default();
+    };
+    let root = doc.root_element();
+    if !root.has_tag_name("Error") {
+        return S3ErrorBody::default();
+    }
+    let field = |name: &str| {
+        root.children()
+            .find(|n| n.has_tag_name(name))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && t.len() <= 64 && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+            .map(str::to_string)
+    };
+    S3ErrorBody {
+        code: field("Code"),
+        region: field("Region"),
+    }
+}
+
+fn hint_for(status: u16, code: Option<&str>, region: Option<&str>) -> String {
+    if let Some(r) = region
+        && matches!(code, Some("AuthorizationHeaderMalformed" | "PermanentRedirect" | "IllegalLocationConstraintException") | None)
+        && (status == 301 || status == 400 || code.is_some())
+    {
+        return format!(" (the bucket is in region {r}; add the remote again with --region {r})");
+    }
+    match (code, status) {
+        (Some("ExpiredToken" | "TokenRefreshRequired"), _) => {
+            " (the session token has expired; add the remote again with fresh credentials)".into()
+        }
+        (Some("InvalidAccessKeyId"), _) => " (the access key ID is not recognised)".into(),
+        (Some("SignatureDoesNotMatch"), _) => " (check the secret access key)".into(),
+        (Some("RequestTimeTooSkewed"), _) => " (the system clock is off; fix it and retry)".into(),
+        (Some("NoSuchBucket"), _) => " (the bucket does not exist)".into(),
+        (Some("AccessDenied"), _) => " (check the credentials' permissions and the bucket policy)".into(),
+        (Some("NotImplemented"), _) | (None, 501) => " (the endpoint does not support this request)".into(),
+        (None, 403) => " (check credentials, clock and bucket policy)".into(),
+        _ => String::new(),
+    }
 }
 
 impl std::fmt::Debug for S3ObjectStore {
@@ -199,6 +255,7 @@ impl S3ObjectStore {
             credentials: config.credentials,
             retry_delays: config.retry_delays,
             quarantined_list_keys: AtomicUsize::new(0),
+            no_conditional_put: AtomicBool::new(false),
         })
     }
 
@@ -258,9 +315,18 @@ impl S3ObjectStore {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_redirection() {
-                        return Err(SyncError::Rejected(
-                            "S3 redirects are refused (check region, endpoint and addressing style)".into(),
-                        ));
+                        let region = resp
+                            .headers()
+                            .get("x-amz-bucket-region")
+                            .and_then(|v| v.to_str().ok())
+                            .filter(|r| is_valid_region(r))
+                            .map(str::to_string);
+                        return Err(SyncError::Rejected(match region {
+                            Some(r) => format!(
+                                "S3 redirects are refused: the bucket is in region {r}; add the remote again with --region {r}"
+                            ),
+                            None => "S3 redirects are refused (check region, endpoint and addressing style)".into(),
+                        }));
                     }
                     if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504) && attempt < self.retry_delays.len() {
                         let delay = parse_retry_after(&resp).unwrap_or_else(|| jittered_delay(self.retry_delays[attempt]));
@@ -281,13 +347,39 @@ impl S3ObjectStore {
         Err(s3_err("S3 request exhausted retries".into()))
     }
 
-    fn status_error(op: &str, key: &str, code: u16) -> SyncError {
-        let hint = match code {
-            403 => " (check credentials, clock and bucket policy)",
-            501 => " (the endpoint does not support conditional writes)",
-            _ => "",
+    async fn error_body(resp: reqwest::Response) -> (u16, S3ErrorBody) {
+        let status = resp.status().as_u16();
+        let header_region = resp
+            .headers()
+            .get("x-amz-bucket-region")
+            .and_then(|v| v.to_str().ok())
+            .filter(|r| is_valid_region(r))
+            .map(str::to_string);
+        let mut body = match read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await {
+            Ok(raw) => parse_error_body(&raw),
+            Err(_) => S3ErrorBody::default(),
         };
-        s3_err(format!("S3 {op} {key} returned HTTP {code}{hint}"))
+        if body.region.is_none() {
+            body.region = header_region;
+        }
+        (status, body)
+    }
+
+    fn describe_error(op: &str, key: &str, status: u16, body: &S3ErrorBody) -> SyncError {
+        let hint = hint_for(status, body.code.as_deref(), body.region.as_deref());
+        match &body.code {
+            Some(c) => s3_err(format!("S3 {op} {key} returned HTTP {status} {c}{hint}")),
+            None => s3_err(format!("S3 {op} {key} returned HTTP {status}{hint}")),
+        }
+    }
+
+    async fn status_error(op: &str, key: &str, resp: reqwest::Response) -> SyncError {
+        let (status, body) = Self::error_body(resp).await;
+        Self::describe_error(op, key, status, &body)
+    }
+
+    fn is_missing_key(body: &S3ErrorBody) -> bool {
+        matches!(body.code.as_deref(), None | Some("NoSuchKey"))
     }
 
     async fn get_async(&self, key: &str) -> nyx_sync::Result<Option<Vec<u8>>> {
@@ -295,19 +387,45 @@ impl S3ObjectStore {
         let (_a, resp) = self.send(reqwest::Method::GET, &path, &[], &[], &[]).await?;
         match resp.status().as_u16() {
             200 => Ok(Some(read_bounded_body(resp, MAX_OBJECT_BYTES).await?)),
-            404 => Ok(None),
-            code => Err(Self::status_error("GET", key, code)),
+            404 => {
+                let (status, body) = Self::error_body(resp).await;
+                if Self::is_missing_key(&body) {
+                    Ok(None)
+                } else {
+                    Err(Self::describe_error("GET", key, status, &body))
+                }
+            }
+            _ => Err(Self::status_error("GET", key, resp).await),
         }
+    }
+
+    async fn put_plain_if_missing(&self, key: &str, data: &[u8]) -> nyx_sync::Result<bool> {
+        if self.get_async(key).await?.is_some() {
+            return Ok(false);
+        }
+        self.put_overwrite_async(key, data).await?;
+        Ok(true)
     }
 
     async fn put_if_absent_async(&self, key: &str, data: &[u8]) -> nyx_sync::Result<bool> {
         if data.len() > MAX_OBJECT_BYTES {
             return Err(SyncError::Rejected("object payload exceeds 16 MiB limit".into()));
         }
+        if self.no_conditional_put.load(Ordering::Relaxed) {
+            return self.put_plain_if_missing(key, data).await;
+        }
         let path = self.object_path(key)?;
         let cond = [("if-none-match".to_string(), "*".to_string())];
         let (attempt, resp) = self.send(reqwest::Method::PUT, &path, &[], &cond, data).await?;
         match resp.status().as_u16() {
+            501 => {
+                let (status, body) = Self::error_body(resp).await;
+                if !matches!(body.code.as_deref(), None | Some("NotImplemented")) {
+                    return Err(Self::describe_error("PUT", key, status, &body));
+                }
+                self.no_conditional_put.store(true, Ordering::Relaxed);
+                self.put_plain_if_missing(key, data).await
+            }
             200 | 201 => Ok(true),
             412 => {
                 if attempt > 0
@@ -322,7 +440,7 @@ impl S3ObjectStore {
                 Some(_) => Ok(false),
                 None => Err(s3_err(format!("S3 PUT {key} conflicted with a concurrent write; retry"))),
             },
-            code => Err(Self::status_error("PUT", key, code)),
+            _ => Err(Self::status_error("PUT", key, resp).await),
         }
     }
 
@@ -334,7 +452,7 @@ impl S3ObjectStore {
         let (_a, resp) = self.send(reqwest::Method::PUT, &path, &[], &[], data).await?;
         match resp.status().as_u16() {
             200 | 201 | 204 => Ok(()),
-            code => Err(Self::status_error("PUT", key, code)),
+            _ => Err(Self::status_error("PUT", key, resp).await),
         }
     }
 
@@ -342,8 +460,16 @@ impl S3ObjectStore {
         let path = self.object_path(key)?;
         let (_a, resp) = self.send(reqwest::Method::DELETE, &path, &[], &[], &[]).await?;
         match resp.status().as_u16() {
-            200 | 204 | 404 => Ok(()),
-            code => Err(Self::status_error("DELETE", key, code)),
+            200 | 204 => Ok(()),
+            404 => {
+                let (status, body) = Self::error_body(resp).await;
+                if Self::is_missing_key(&body) {
+                    Ok(())
+                } else {
+                    Err(Self::describe_error("DELETE", key, status, &body))
+                }
+            }
+            _ => Err(Self::status_error("DELETE", key, resp).await),
         }
     }
 
@@ -366,9 +492,8 @@ impl S3ObjectStore {
                 query.push(("continuation-token".to_string(), t.clone()));
             }
             let (_a, resp) = self.send(reqwest::Method::GET, &path, &query, &[], &[]).await?;
-            let code = resp.status().as_u16();
-            if code != 200 {
-                return Err(Self::status_error("LIST", prefix, code));
+            if resp.status().as_u16() != 200 {
+                return Err(Self::status_error("LIST", prefix, resp).await);
             }
             let raw = read_bounded_body(resp, MAX_LIST_PAGE_BYTES).await?;
             let page = parse_list_page(&raw)?;
@@ -436,6 +561,24 @@ pub(crate) fn parse_list_page(raw: &[u8]) -> nyx_sync::Result<ListPage> {
         truncated,
         next_token,
     })
+}
+
+impl S3ObjectStore {
+    pub async fn check_access(&self) -> Result<()> {
+        let query = vec![
+            ("list-type".to_string(), "2".to_string()),
+            ("max-keys".to_string(), "1".to_string()),
+            ("prefix".to_string(), self.prefix.clone()),
+        ];
+        let path = self.list_path();
+        let (_a, resp) = self
+            .send(reqwest::Method::GET, &path, &query, &[], &[])
+            .await?;
+        if resp.status().as_u16() == 200 {
+            return Ok(());
+        }
+        Err(NetError::Sync(Self::status_error("LIST", "bucket", resp).await))
+    }
 }
 
 impl BlindObjectStore for S3ObjectStore {
@@ -654,6 +797,77 @@ mod tests {
         let mut bad = S3RemoteConfig::new("https://s3.example.com", "nyx-bucket", "us-east-1", creds());
         bad.credentials = credentials("", "x", None);
         assert!(S3ObjectStore::connect(bad).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn endpoints_without_conditional_writes_fall_back_to_check_then_put() {
+        let mock = MockS3::start("nyx-bucket", "us-east-1", creds()).await.unwrap();
+        mock.state.lock().unwrap().no_conditional = true;
+        let store = S3ObjectStore::connect(cfg(&mock, "")).await.unwrap();
+        assert!(store.put_if_absent_async(&key("m", 1), b"one").await.unwrap());
+        assert!(!store.put_if_absent_async(&key("m", 1), b"other").await.unwrap());
+        assert!(store.put_if_absent_async(&key("m", 2), b"two").await.unwrap());
+        let st = mock.state.lock().unwrap();
+        assert_eq!(st.objects.get(&key("m", 1)).map(Vec::as_slice), Some(&b"one"[..]));
+        assert_eq!(st.conditional_puts, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn s3_error_codes_become_useful_messages() {
+        let mock = MockS3::start("nyx-bucket", "us-east-1", creds()).await.unwrap();
+        let store = S3ObjectStore::connect(cfg(&mock, "")).await.unwrap();
+        let fail = |code: u16, body: &str, region: Option<&str>| {
+            mock.state.lock().unwrap().fail_with.push((code, body.to_string(), region.map(str::to_string)));
+        };
+
+        fail(404, "<Error><Code>NoSuchBucket</Code></Error>", None);
+        let e = store.get_async(&key("m", 1)).await.unwrap_err().to_string();
+        assert!(e.contains("NoSuchBucket") && e.contains("does not exist"), "{e}");
+
+        fail(404, "<Error><Code>NoSuchKey</Code></Error>", None);
+        assert!(store.get_async(&key("m", 1)).await.unwrap().is_none());
+
+        fail(301, "", Some("eu-west-1"));
+        let e = store.get_async(&key("m", 1)).await.unwrap_err().to_string();
+        assert!(e.contains("--region eu-west-1"), "{e}");
+
+        fail(400, "<Error><Code>AuthorizationHeaderMalformed</Code><Region>ap-south-1</Region></Error>", None);
+        let e = store.list_async(&format!("{VID}/m/")).await.unwrap_err().to_string();
+        assert!(e.contains("--region ap-south-1"), "{e}");
+
+        fail(400, "<Error><Code>ExpiredToken</Code></Error>", None);
+        let e = store.put_overwrite_async(&key("h", 1), b"x").await.unwrap_err().to_string();
+        assert!(e.contains("session token has expired"), "{e}");
+
+        fail(403, "<Error><Code>RequestTimeTooSkewed</Code></Error>", None);
+        let e = store.delete_async(&key("m", 1)).await.unwrap_err().to_string();
+        assert!(e.contains("clock"), "{e}");
+
+        fail(404, "<Error><Code>NoSuchBucket</Code></Error>", None);
+        assert!(store.delete_async(&key("m", 1)).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn access_check_reports_bad_credentials_before_saving_a_remote() {
+        let mock = MockS3::start("nyx-bucket", "us-east-1", creds()).await.unwrap();
+        S3ObjectStore::connect(cfg(&mock, "")).await.unwrap().check_access().await.unwrap();
+        let mut wrong = cfg(&mock, "");
+        wrong.credentials = credentials("AKIATESTKEY0001", "not-the-secret", None);
+        let e = S3ObjectStore::connect(wrong).await.unwrap().check_access().await.unwrap_err().to_string();
+        assert!(e.contains("SignatureDoesNotMatch") && e.contains("secret access key"), "{e}");
+        assert!(!e.contains("not-the-secret"));
+    }
+
+    #[test]
+    fn error_bodies_are_parsed_defensively() {
+        assert_eq!(
+            parse_error_body(b"<Error><Code>NoSuchKey</Code><Region>eu-west-1</Region></Error>"),
+            S3ErrorBody { code: Some("NoSuchKey".into()), region: Some("eu-west-1".into()) }
+        );
+        assert_eq!(parse_error_body(b""), S3ErrorBody::default());
+        assert_eq!(parse_error_body(b"<html>oops</html>"), S3ErrorBody::default());
+        assert_eq!(parse_error_body(b"<Error><Code>Bad\nCode&lt;</Code></Error>").code, None);
+        assert_eq!(parse_error_body(b"<Error><Code>"), S3ErrorBody::default());
     }
 
     #[test]

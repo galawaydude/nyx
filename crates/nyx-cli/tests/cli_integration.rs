@@ -3536,21 +3536,32 @@ fn e2e_s3_remote_roundtrip_between_paired_devices() {
     let shown = run_nyx_ok(&dir_b, &["show", "S3 Item", "--vault", "shared", "--reveal"], None, &[]);
     assert!(shown.contains("s3-roundtrip-secret"), "{shown}");
 
-    run_nyx_ok(
+    let bad = run_nyx(
         &dir_a,
         &[
             "remote", "add-s3", "badkey", "--endpoint", &endpoint, "--bucket", "nyx-e2e",
             "--access-key-id", "AKIAE2ETEST0001", "--allow-insecure-loopback",
         ],
         None,
-        &[("AWS_SECRET_ACCESS_KEY", "wrong-secret-value-123")],
+        &[("AWS_SECRET_ACCESS_KEY", "wrong-secret-value-123"), ("AWS_SESSION_TOKEN", "")],
     );
-    let bad = run_nyx(&dir_a, &["sync", "remote", "badkey", "--vault", "shared"], None, &[]);
-    assert!(!bad.status.success());
+    assert!(!bad.status.success(), "a remote with a wrong secret must not be saved");
     let bad_err = String::from_utf8_lossy(&bad.stderr);
-    assert!(bad_err.contains("403"), "{bad_err}");
+    assert!(bad_err.contains("SignatureDoesNotMatch") && bad_err.contains("secret access key"), "{bad_err}");
     assert!(!bad_err.contains("wrong-secret-value-123"));
     assert!(mock.state.lock().unwrap().auth_failures >= 1);
+
+    let missing = run_nyx(
+        &dir_a,
+        &[
+            "remote", "add-s3", "nobucket", "--endpoint", &endpoint, "--bucket", "not-this-bucket",
+            "--access-key-id", "AKIAE2ETEST0001", "--allow-insecure-loopback",
+        ],
+        None,
+        &[("AWS_SECRET_ACCESS_KEY", "e2e-secret-access-key")],
+    );
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("does not exist"));
 
     let invalid = run_nyx(
         &dir_a,

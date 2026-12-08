@@ -1818,14 +1818,18 @@ async fn main() -> Result<()> {
                         .filter(|k| !k.is_empty())
                         .map_or_else(|| read_prompt_line("Access key ID: "), Ok)?,
                 };
-                let secret = match std::env::var("AWS_SECRET_ACCESS_KEY") {
-                    Ok(t) if !t.is_empty() => Zeroizing::new(t),
-                    _ => read_secret_line("Secret access key: ")?,
+                let (secret, from_env) = match std::env::var("AWS_SECRET_ACCESS_KEY") {
+                    Ok(t) if !t.is_empty() => (Zeroizing::new(t), true),
+                    _ => (read_secret_line("Secret access key: ")?, false),
                 };
-                let session_token = std::env::var("AWS_SESSION_TOKEN")
-                    .ok()
-                    .filter(|t| !t.is_empty())
-                    .map(Zeroizing::new);
+                let session_token = if from_env {
+                    std::env::var("AWS_SESSION_TOKEN").ok().filter(|t| !t.is_empty()).map(Zeroizing::new)
+                } else {
+                    None
+                };
+                if session_token.is_some() {
+                    eprintln!("Using AWS_SESSION_TOKEN. Temporary credentials expire; add the remote again when they do.");
+                }
                 let resp = send_daemon_request(
                     &data_dir,
                     &DaemonRequest::RemoteAdd {

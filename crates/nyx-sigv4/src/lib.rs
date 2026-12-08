@@ -387,4 +387,39 @@ mod tests {
         assert_eq!(amz_date(1_440_938_160), "20150830T123600Z");
         assert_eq!(amz_date(951_868_799), "20000229T235959Z");
     }
+
+    #[test]
+    fn aws_signature_v4_suite_vectors() {
+        let empty = sha256_hex(b"");
+        let base = [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")];
+        type Pairs<'a> = Vec<(&'a str, &'a str)>;
+        type Case<'a> = (&'a str, &'a str, &'a str, Pairs<'a>, Pairs<'a>, &'a [u8], &'a str);
+        let cases: Vec<Case> = vec![
+            ("get-vanilla-query-order-key-case", "GET", "/", vec![("Param2", "value2"), ("Param1", "value1")], base.to_vec(), b"",
+             "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"),
+            ("get-utf8", "GET", "/%E1%88%B4", vec![], base.to_vec(), b"",
+             "8318018e0b0f223aa2bbf98705b62bb787dc9c0e678f255a891fd03141be5d85"),
+            ("get-vanilla-utf8-query", "GET", "/", vec![("\u{1234}", "bar")], base.to_vec(), b"",
+             "2cdec8eed098649ff3a119c94853b13c643bcf08f8b0a1d91e12c9027818dd04"),
+            ("get-header-value-trim", "GET", "/", vec![],
+             vec![("host", "example.amazonaws.com"), ("my-header1", " value1"), ("my-header2", " \"a   b   c\""), ("x-amz-date", "20150830T123600Z")], b"",
+             "acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"),
+            ("post-x-www-form-urlencoded", "POST", "/", vec![],
+             vec![("content-type", "application/x-www-form-urlencoded"), ("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")], b"Param1=value1",
+             "ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"),
+        ];
+        for (name, method, path, query, headers, body, sig) in cases {
+            let query = h(&query);
+            let headers = h(&headers);
+            let payload = if body.is_empty() { empty.clone() } else { sha256_hex(body) };
+            let auth = authorization(
+                &suite_creds(),
+                "us-east-1",
+                "service",
+                "20150830T123600Z",
+                &CanonicalInput { method, path, query: &query, headers: &headers, payload_sha256: &payload },
+            );
+            assert!(auth.ends_with(&format!("Signature={sig}")), "{name}: {auth}");
+        }
+    }
 }

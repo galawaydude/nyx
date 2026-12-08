@@ -2144,8 +2144,13 @@ async fn dispatch_request(
             tls_pin_sha256,
             s3,
         } => {
+            let stored_url = if s3.is_some() && !url.starts_with(S3_URL_PREFIX) {
+                format!("{S3_URL_PREFIX}{}", url.trim())
+            } else {
+                url.clone()
+            };
             let candidate = RemoteConfig {
-                url: url.clone(),
+                url: stored_url,
                 token: token.to_string(),
                 allow_private,
                 tls_pin_sha256,
@@ -2158,8 +2163,14 @@ async fn dispatch_request(
                     session_token: s.session_token.map(|t| t.to_string()),
                 }),
             };
-            if let Err(e) = AnyObjectStore::connect(remote_spec(&candidate, Some(allow_insecure_loopback))).await {
-                return err_resp("remote-invalid", &e.to_string());
+            match AnyObjectStore::connect(remote_spec(&candidate, Some(allow_insecure_loopback))).await {
+                Err(e) => return err_resp("remote-invalid", &e.to_string()),
+                Ok(AnyObjectStore::S3(store)) => {
+                    if let Err(e) = store.check_access().await {
+                        return err_resp("remote-invalid", &e.to_string());
+                    }
+                }
+                Ok(AnyObjectStore::Http(_)) => {}
             }
 
             let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -5344,18 +5355,24 @@ fn normalize_listen_addrs(local: SocketAddr) -> Vec<String> {
     }
 }
 
+const S3_URL_PREFIX: &str = "s3+";
+
 fn remote_spec(rc: &RemoteConfig, allow_loopback: Option<bool>) -> RemoteSpec {
-    let allow_loopback = allow_loopback.unwrap_or_else(|| url_is_explicit_loopback(&rc.url));
+    let url = match rc.s3 {
+        Some(_) => rc.url.strip_prefix(S3_URL_PREFIX).unwrap_or(&rc.url),
+        None => rc.url.as_str(),
+    };
+    let allow_loopback = allow_loopback.unwrap_or_else(|| url_is_explicit_loopback(url));
     match &rc.s3 {
         None => RemoteSpec::Http(
-            HttpRemoteConfig::new(rc.url.clone(), rc.token.as_str())
+            HttpRemoteConfig::new(url.to_string(), rc.token.as_str())
                 .with_allow_http_loopback(allow_loopback)
                 .with_allow_private(rc.allow_private)
                 .with_tls_pin_sha256(rc.tls_pin_sha256),
         ),
         Some(s3) => {
             let mut c = S3RemoteConfig::new(
-                rc.url.clone(),
+                url.to_string(),
                 s3.bucket.clone(),
                 s3.region.clone(),
                 nyx_net::s3_remote::credentials(&s3.access_key_id, &rc.token, s3.session_token.as_deref()),

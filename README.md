@@ -100,8 +100,10 @@ nyx remote add-s3 nas --endpoint https://192.168.1.20:9000 --bucket nyx \
 nyx sync remote r2
 ```
 
-- Requests are signed with AWS Signature V4 (signed payload hash, optional `AWS_SESSION_TOKEN`). The pure signer lives in `crates/nyx-sigv4` and is tested against AWS's published examples.
-- New objects use conditional `PUT` with `If-None-Match: *`, so concurrent writers can't overwrite each other. AWS S3, R2 and recent MinIO support this; an endpoint that doesn't fails with HTTP 501.
+- `add-s3` lists the bucket once before saving the remote, so a wrong key, secret, bucket or region is reported straight away. Errors name the S3 error code and, for a wrong region, the region to use.
+- Requests are signed with AWS Signature V4 (signed payload hash). The pure signer lives in `crates/nyx-sigv4` and is tested against vectors from AWS's Signature V4 test suite. `AWS_SESSION_TOKEN` is used only when the secret also comes from `AWS_SECRET_ACCESS_KEY`; temporary credentials expire, and then the remote must be added again.
+- New objects use conditional `PUT` with `If-None-Match: *`, so concurrent writers can't overwrite each other. AWS S3, R2 and recent MinIO support this. If an endpoint answers HTTP 501, Nyx checks whether the object exists and then uploads it. Object names are content hashes, so a race between two writers stores the same bytes.
+- The remote's secret is kept in Nyx's encrypted device state, and the stored address starts with `s3+`, so a Nyx version without S3 support refuses the remote instead of sending the secret as a bearer token.
 - Lists use paginated `ListObjectsV2`, with the same caps and quarantine of unexpected keys as the HTTP remote.
 - Addressing is path-style by default. `--virtual-hosted` switches to `https://<bucket>.<endpoint>`; bucket names containing dots are then refused.
 - The same SSRF policy as the HTTP remote applies:

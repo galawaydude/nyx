@@ -162,6 +162,16 @@ pub struct S3Settings {
     pub session_token: Option<String>,
 }
 
+impl Drop for RemoteConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.token.zeroize();
+        if let Some(t) = self.s3.as_mut().and_then(|s| s.session_token.as_mut()) {
+            t.zeroize();
+        }
+    }
+}
+
 impl std::fmt::Debug for S3Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("S3Settings")

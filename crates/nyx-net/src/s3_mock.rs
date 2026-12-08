@@ -22,6 +22,8 @@ pub struct MockS3State {
     pub fail_next: Vec<u16>,
     pub page_size: usize,
     pub list_calls: usize,
+    pub no_conditional: bool,
+    pub fail_with: Vec<(u16, String, Option<String>)>,
 }
 
 struct Ctx {
@@ -155,6 +157,16 @@ async fn handle(req: Request<Incoming>, ctx: Arc<Ctx>) -> Result<Response<Full<B
         let code = st.fail_next.remove(0);
         return Ok(resp(code, ""));
     }
+    if !st.fail_with.is_empty() {
+        let (code, body, region) = st.fail_with.remove(0);
+        let mut r = resp(code, body);
+        if let Some(region) = region
+            && let Ok(v) = http::HeaderValue::from_str(&region)
+        {
+            r.headers_mut().insert("x-amz-bucket-region", v);
+        }
+        return Ok(r);
+    }
     if !verify(&parts, &body, &ctx) {
         st.auth_failures += 1;
         return Ok(resp(403, "<Error><Code>SignatureDoesNotMatch</Code></Error>"));
@@ -203,6 +215,9 @@ async fn handle(req: Request<Incoming>, ctx: Arc<Ctx>) -> Result<Response<Full<B
     Ok(match parts.method {
         http::Method::PUT => {
             let conditional = parts.headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some("*");
+            if conditional && st.no_conditional {
+                return Ok(resp(501, "<Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented</Message></Error>"));
+            }
             if conditional {
                 st.conditional_puts += 1;
                 if st.objects.contains_key(&key) {
