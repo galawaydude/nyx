@@ -120,11 +120,18 @@ fn run_nyx_ok(data_dir: &Path, args: &[&str], stdin_data: Option<&str>, envs: &[
     stdout
 }
 
-fn start_daemon_cli(data_dir: &Path, listen_addrs: &[&str]) -> ChildGuard {
+fn start_daemon_cli_with_env(
+    data_dir: &Path,
+    listen_addrs: &[&str],
+    envs: &[(&str, &str)],
+) -> ChildGuard {
     let mut cmd = Command::new(nyx_bin());
     cmd.arg("--data-dir").arg(data_dir).arg("daemon");
     for addr in listen_addrs {
         cmd.arg("--listen").arg(addr);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -142,6 +149,16 @@ fn start_daemon_cli(data_dir: &Path, listen_addrs: &[&str]) -> ChildGuard {
 }
 
 fn init_and_unlock_device(data_dir: &Path, device: &str, vault: &str, listen_addrs: &[&str]) -> (ChildGuard, String) {
+    init_and_unlock_device_with_env(data_dir, device, vault, listen_addrs, &[])
+}
+
+fn init_and_unlock_device_with_env(
+    data_dir: &Path,
+    device: &str,
+    vault: &str,
+    listen_addrs: &[&str],
+    daemon_envs: &[(&str, &str)],
+) -> (ChildGuard, String) {
     let init_out = run_nyx_ok(
         data_dir,
         &["init", "--device", device, "--vault", vault, "--passphrase-stdin", "--fast-kdf"],
@@ -150,7 +167,7 @@ fn init_and_unlock_device(data_dir: &Path, device: &str, vault: &str, listen_add
     );
     let mnemonic = extract_24_word_mnemonic(&init_out)
         .unwrap_or_else(|| panic!("failed to parse mnemonic from init output:\n{init_out}"));
-    let guard = start_daemon_cli(data_dir, listen_addrs);
+    let guard = start_daemon_cli_with_env(data_dir, listen_addrs, daemon_envs);
     run_nyx_ok(
         data_dir,
         &["unlock", "--passphrase-stdin"],
@@ -755,6 +772,11 @@ fn daemon_request_debug_redacts() {
             allow_insecure_loopback: false,
             allow_private: false,
             tls_pin_sha256: None,
+        },
+        DaemonRequest::ApprovalDecide {
+            id: "req-1".into(),
+            allow: true,
+            passphrase: Some(Zeroizing::new(secrets[0].into())),
         },
     ];
 
@@ -2096,17 +2118,9 @@ fn e2e_clipboard_copy_stdin_only_changed_skip_and_clear_on_lock() {
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("alice");
-    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
-
-    let secret = "CLIP_SECRET_NEVER_IN_ARGV_987654";
-    run_nyx_ok(
-        &dir,
-        &["add", "clip-item", "-f", &format!("password={secret}")],
-        None,
-        &[],
-    );
 
     // Fake clipboard tool storing clipboard in a file and logging exact `/proc/$$/cmdline`.
+    // Passed ONLY to the daemon's own environment (never accepted over IPC!).
     let clip_file = tmp.path().join("clipboard.txt");
     let cmdline_log = tmp.path().join("cmdlines.log");
     let tool = tmp.path().join("fake-clip.sh");
@@ -2117,6 +2131,31 @@ fn e2e_clipboard_copy_stdin_only_changed_skip_and_clear_on_lock() {
     );
     std::fs::write(&tool, script).unwrap();
     std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (_daemon, _) = init_and_unlock_device_with_env(
+        &dir,
+        "alice",
+        "main",
+        &[],
+        &[("NYX_CLIPBOARD_TEST_TOOL", tool.to_str().unwrap())],
+    );
+
+    let secret = "CLIP_SECRET_NEVER_IN_ARGV_987654";
+    run_nyx_ok(
+        &dir,
+        &["add", "clip-item", "-f", &format!("password={secret}")],
+        None,
+        &[],
+    );
+
+    // Regression (Finding 2): IPC client attempting to inject `test_tool` in ClipEnv JSON
+    // must be rejected at deserialization (deny_unknown_fields) and NEVER executed by daemon!
+    let evil_json = r#"{"cmd":"clipboard-arm-clear","hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"after_secs":1,"env":{"test_tool":"/bin/sh"}}"#;
+    let err = serde_json::from_str::<DaemonRequest>(evil_json).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown field") && err.to_string().contains("test_tool"),
+        "ClipEnv must specifically reject unknown test_tool field, got: {err}"
+    );
 
     // 1. Copy with 2s clear timer, then immediately overwrite clipboard with user text -> timer must NOT clear!
     run_nyx_ok(
@@ -2384,6 +2423,7 @@ fn e2e_approvals_security_and_passkey_create_get_lifecycle() {
             &DaemonRequest::ApprovalDecide {
                 id: id.clone(),
                 allow: true,
+                passphrase: Some(Zeroizing::new(TEST_PASSPHRASE.into())),
             },
             false,
         )
@@ -2394,8 +2434,13 @@ fn e2e_approvals_security_and_passkey_create_get_lifecycle() {
             "self-approval must be refused, got {self_resp:?}"
         );
 
-        // (b) Descendant child process (`nyx approve <id>`) must ALSO be refused!
-        let child_approve = run_nyx(&dir, &["approve", &id], None, &[]);
+        // (b) Descendant child process (`nyx approve <id>`) must ALSO be refused even with passphrase!
+        let child_approve = run_nyx(
+            &dir,
+            &["approve", &id],
+            Some(&format!("{TEST_PASSPHRASE}\n")),
+            &[],
+        );
         assert!(
             !child_approve.status.success(),
             "approver inside requester's process tree must be refused!"
@@ -2413,7 +2458,7 @@ fn e2e_approvals_security_and_passkey_create_get_lifecycle() {
                 "approve",
                 &id,
             ],
-            None,
+            Some(&format!("{TEST_PASSPHRASE}\n")),
             &[],
         );
         assert!(
@@ -2426,8 +2471,10 @@ fn e2e_approvals_security_and_passkey_create_get_lifecycle() {
         id
     });
 
-    // 2. Run PasskeyCreate + PasskeyGet from an independent child helper process, and approve
-    // from our parent test process (not the requester and not a descendant of the requester!).
+    // 2. Run PasskeyCreate + PasskeyGet from an independent child helper process, and verify:
+    //    - Outside-tree process WITHOUT passphrase is REFUSED (closes double-fork / setsid bypass, Finding 1!)
+    //    - Outside-tree process WITH wrong passphrase is REFUSED
+    //    - Outside-tree process WITH valid vault passphrase SUCCEEDS!
     let req_out_file = tmp.path().join("pk_out.json");
     let child = Command::new(nyx_bin_test_exe())
         .arg("--exact")
@@ -2444,6 +2491,7 @@ fn e2e_approvals_security_and_passkey_create_get_lifecycle() {
     // Approve both PasskeyCreate and PasskeyGet from our independent parent test process!
     rt.block_on(async {
         let mut approved = 0usize;
+        let mut tested_missing_and_wrong_pw = false;
         for _ in 0..150 {
             if let Ok(DaemonResponse::Approvals { pending }) =
                 send_daemon_request(&dir, &DaemonRequest::ApprovalList, false).await
@@ -2452,11 +2500,47 @@ fn e2e_approvals_security_and_passkey_create_get_lifecycle() {
                     if p.id == step1_id {
                         continue;
                     }
+                    if !tested_missing_and_wrong_pw {
+                        tested_missing_and_wrong_pw = true;
+                        // Missing passphrase -> unauthorized (defeats double-fork / setsid self-approval!)
+                        let no_pw = send_daemon_request(
+                            &dir,
+                            &DaemonRequest::ApprovalDecide {
+                                id: p.id.clone(),
+                                allow: true,
+                                passphrase: None,
+                            },
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                        assert!(
+                            matches!(no_pw, DaemonResponse::Error { ref code, .. } if code == "unauthorized"),
+                            "approval without passphrase must fail, got {no_pw:?}"
+                        );
+                        // Wrong passphrase -> unauthorized
+                        let wrong_pw = send_daemon_request(
+                            &dir,
+                            &DaemonRequest::ApprovalDecide {
+                                id: p.id.clone(),
+                                allow: true,
+                                passphrase: Some(Zeroizing::new("wrong-passphrase-123".into())),
+                            },
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                        assert!(
+                            matches!(wrong_pw, DaemonResponse::Error { ref code, .. } if code == "unauthorized"),
+                            "approval with wrong passphrase must fail, got {wrong_pw:?}"
+                        );
+                    }
                     let dec = send_daemon_request(
                         &dir,
                         &DaemonRequest::ApprovalDecide {
                             id: p.id,
                             allow: true,
+                            passphrase: Some(Zeroizing::new(TEST_PASSPHRASE.into())),
                         },
                         false,
                     )
@@ -2471,6 +2555,7 @@ fn e2e_approvals_security_and_passkey_create_get_lifecycle() {
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
+        assert!(tested_missing_and_wrong_pw);
         assert_eq!(approved, 2, "expected to approve PasskeyCreate and PasskeyGet");
     });
 
@@ -2487,6 +2572,66 @@ fn e2e_approvals_security_and_passkey_create_get_lifecycle() {
     assert!(!json_text.contains("private_key"));
     let list_out = run_nyx_ok(&dir, &["passkey", "list"], None, &[]);
     assert!(list_out.contains("github.com"));
+}
+
+#[test]
+fn e2e_large_import_chunks_cleanly_under_ipc_limit_and_hibp_override_not_in_ipc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
+
+    // Finding 7 regression: 6 items x 600 KiB secret note = 3.6 MiB raw, plus one 950 KiB note
+    // (previously ~17 MiB JSON with Vec<u8> integer arrays, blowing past the 4 MiB IPC limit!).
+    let mut items_json = Vec::new();
+    for i in 0..6 {
+        let marker = format!("ITEM-{i}-HEAD-");
+        let tail = format!("-ITEM-{i}-TAIL");
+        let pad_len = 600 * 1024 - marker.len() - tail.len();
+        let big_note = format!("{marker}{}{tail}", "A".repeat(pad_len));
+        items_json.push(serde_json::json!({
+            "type": 2,
+            "name": format!("BigNote-{i}"),
+            "notes": big_note,
+        }));
+    }
+    let huge_note = format!("HUGE-START-{}-HUGE-END", "Z".repeat(950 * 1024));
+    items_json.push(serde_json::json!({
+        "type": 2,
+        "name": "HugeSingleField",
+        "notes": huge_note,
+    }));
+    let bw = serde_json::json!({
+        "encrypted": false,
+        "folders": [],
+        "items": items_json,
+    });
+    let bw_path = tmp.path().join("large_bw.json");
+    std::fs::write(&bw_path, serde_json::to_vec(&bw).unwrap()).unwrap();
+
+    let out = run_nyx_ok(
+        &dir,
+        &["import", "bitwarden", bw_path.to_str().unwrap()],
+        None,
+        &[],
+    );
+    assert!(
+        out.contains("Imported 7 item(s)"),
+        "large import must succeed across multiple IPC chunks & CRDT frames, got:\n{out}"
+    );
+
+    let shown = run_nyx_ok(&dir, &["show", "HugeSingleField", "--reveal"], None, &[]);
+    assert!(shown.contains("HUGE-START-") && shown.contains("-HUGE-END"));
+
+    // Finding 3 regression: HealthHibp no longer accepts client-supplied `base_url_override` in IPC.
+    let parsed_hibp: nyx_cli::proto::DaemonRequest = serde_json::from_str(
+        r#"{"cmd":"health-hibp","vault":null,"base_url_override":"http://127.0.0.1:9"}"#,
+    )
+    .unwrap();
+    let dbg = format!("{parsed_hibp:?}");
+    assert!(
+        !dbg.contains("127.0.0.1") && !dbg.contains("base_url_override"),
+        "HealthHibp must not retain client-supplied base_url_override: {dbg}"
+    );
 }
 
 #[test]

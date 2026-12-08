@@ -871,13 +871,7 @@ async fn main() -> Result<()> {
         }
         Commands::Health { vault, hibp, json } => {
             let req = if hibp {
-                let base_url_override = std::env::var("NYX_HIBP_BASE_URL")
-                    .ok()
-                    .filter(|s| !s.is_empty());
-                DaemonRequest::HealthHibp {
-                    vault,
-                    base_url_override,
-                }
+                DaemonRequest::HealthHibp { vault }
             } else {
                 DaemonRequest::Health { vault }
             };
@@ -1861,6 +1855,7 @@ async fn main() -> Result<()> {
                                 &DaemonRequest::ApprovalDecide {
                                     id: pending[pick].id.clone(),
                                     allow: false,
+                                    passphrase: None,
                                 },
                                 false,
                             )
@@ -1872,11 +1867,14 @@ async fn main() -> Result<()> {
                     pending[pick].id.clone()
                 }
             };
+            // Always prompt directly (TTY or stdin; never from NYX_PASSPHRASE env) to prove human presence.
+            let passphrase = read_secret_line("Vault passphrase to approve: ")?;
             let resp = send_daemon_request(
                 &data_dir,
                 &DaemonRequest::ApprovalDecide {
                     id: target_id,
                     allow: true,
+                    passphrase: Some(passphrase),
                 },
                 true,
             )
@@ -1886,7 +1884,11 @@ async fn main() -> Result<()> {
         Commands::Deny { id } => {
             let resp = send_daemon_request(
                 &data_dir,
-                &DaemonRequest::ApprovalDecide { id, allow: false },
+                &DaemonRequest::ApprovalDecide {
+                    id,
+                    allow: false,
+                    passphrase: None,
+                },
                 true,
             )
             .await?;

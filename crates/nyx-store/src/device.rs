@@ -20,6 +20,19 @@ use std::path::{Path, PathBuf};
 
 const ROOT_AAD: &[u8] = b"nyx/v2/device-root-wrap";
 
+/// Verify a candidate unlock passphrase against a sealed passphrase slot and expected device root
+/// in constant time without mutating disk state.
+pub fn verify_passphrase_slot(
+    slot: &PassphraseSealed,
+    expected_root: &[u8; 32],
+    passphrase: &[u8],
+) -> bool {
+    let Ok(unsealed) = open_with_passphrase(passphrase, ROOT_AAD, slot) else {
+        return false;
+    };
+    unsealed.len() == 32 && nyx_crypto::mem::ct_eq(&unsealed, expected_root)
+}
+
 fn state_aad(generation: u64) -> Vec<u8> {
     let mut a = b"nyx/v2/device-state:".to_vec();
     a.extend_from_slice(&generation.to_le_bytes());

@@ -33,6 +33,31 @@ mod serde_zeroizing_string {
     }
 }
 
+mod serde_opt_zeroizing_string {
+    use super::*;
+
+    pub fn serialize<S>(
+        val: &Option<Zeroizing<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match val {
+            Some(s) => serializer.serialize_some(s.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Zeroizing<String>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(opt.map(Zeroizing::new))
+    }
+}
+
 struct RedactedMap<'a>(&'a BTreeMap<String, String>);
 
 impl fmt::Debug for RedactedMap<'_> {
@@ -267,14 +292,14 @@ pub enum DaemonRequest {
     },
     HealthHibp {
         vault: Option<String>,
-        #[serde(default)]
-        base_url_override: Option<String>,
     },
     SendServeInfo,
     ApprovalList,
     ApprovalDecide {
         id: String,
         allow: bool,
+        #[serde(default, with = "serde_opt_zeroizing_string")]
+        passphrase: Option<Zeroizing<String>>,
     },
     ApprovalPolicy {
         approve_mcp: Option<bool>,
@@ -579,20 +604,21 @@ impl fmt::Debug for DaemonRequest {
                 .field("item_label", item_label)
                 .field("field", field)
                 .finish(),
-            Self::HealthHibp {
-                vault,
-                base_url_override,
-            } => f
+            Self::HealthHibp { vault } => f
                 .debug_struct("HealthHibp")
                 .field("vault", vault)
-                .field("base_url_override", base_url_override)
                 .finish(),
             Self::SendServeInfo => f.write_str("SendServeInfo"),
             Self::ApprovalList => f.write_str("ApprovalList"),
-            Self::ApprovalDecide { id, allow } => f
+            Self::ApprovalDecide {
+                id,
+                allow,
+                passphrase: _,
+            } => f
                 .debug_struct("ApprovalDecide")
                 .field("id", id)
                 .field("allow", allow)
+                .field("passphrase", &REDACTED)
                 .finish(),
             Self::ApprovalPolicy {
                 approve_mcp,

@@ -10,28 +10,57 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use zeroize::Zeroizing;
 
+const MAX_CLIP_ENV_LEN: usize = 256;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ClipEnv {
-    pub wayland_display: Option<String>,
-    pub display: Option<String>,
-    pub xdg_runtime_dir: Option<String>,
-    /// Optional test-only override pointing to a mock clipboard script implementing
-    /// `write` (stdin), `read` (stdout), and `clear`.
     #[serde(default)]
-    pub test_tool: Option<String>,
+    pub wayland_display: Option<String>,
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub xdg_runtime_dir: Option<String>,
+}
+
+fn sanitize_env_val(val: Option<String>) -> Option<String> {
+    val.filter(|s| {
+        !s.is_empty()
+            && s.len() <= MAX_CLIP_ENV_LEN
+            && !s.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+    })
 }
 
 impl ClipEnv {
     pub fn from_current_env() -> Self {
         Self {
-            wayland_display: std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.is_empty()),
-            display: std::env::var("DISPLAY").ok().filter(|s| !s.is_empty()),
-            xdg_runtime_dir: std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty()),
-            test_tool: std::env::var("NYX_CLIPBOARD_TEST_TOOL")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            wayland_display: sanitize_env_val(std::env::var("WAYLAND_DISPLAY").ok()),
+            display: sanitize_env_val(std::env::var("DISPLAY").ok()),
+            xdg_runtime_dir: sanitize_env_val(std::env::var("XDG_RUNTIME_DIR").ok()),
         }
     }
+
+    pub fn sanitized(&self) -> Self {
+        Self {
+            wayland_display: sanitize_env_val(self.wayland_display.clone()),
+            display: sanitize_env_val(self.display.clone()),
+            xdg_runtime_dir: sanitize_env_val(self.xdg_runtime_dir.clone()),
+        }
+    }
+}
+
+/// Read the clipboard test harness hook strictly from the current process's own environment,
+/// and only in test/debug builds. Never accepted over IPC.
+#[cfg(any(test, debug_assertions))]
+fn local_test_tool() -> Option<String> {
+    std::env::var("NYX_CLIPBOARD_TEST_TOOL")
+        .ok()
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b == 0))
+}
+
+#[cfg(not(any(test, debug_assertions)))]
+fn local_test_tool() -> Option<String> {
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +83,8 @@ fn command_exists(bin: &str) -> bool {
 }
 
 fn detect_backend(env: &ClipEnv) -> Result<Backend> {
-    if let Some(ref tool) = env.test_tool {
-        return Ok(Backend::TestTool(tool.clone()));
+    if let Some(tool) = local_test_tool() {
+        return Ok(Backend::TestTool(tool));
     }
     if env.wayland_display.is_some() && command_exists("wl-copy") && command_exists("wl-paste") {
         return Ok(Backend::Wayland);
@@ -85,13 +114,14 @@ fn detect_backend(env: &ClipEnv) -> Result<Backend> {
 }
 
 fn apply_clip_env(cmd: &mut Command, env: &ClipEnv) {
-    if let Some(ref v) = env.wayland_display {
+    let clean = env.sanitized();
+    if let Some(ref v) = clean.wayland_display {
         cmd.env("WAYLAND_DISPLAY", v);
     }
-    if let Some(ref v) = env.display {
+    if let Some(ref v) = clean.display {
         cmd.env("DISPLAY", v);
     }
-    if let Some(ref v) = env.xdg_runtime_dir {
+    if let Some(ref v) = clean.xdg_runtime_dir {
         cmd.env("XDG_RUNTIME_DIR", v);
     }
 }

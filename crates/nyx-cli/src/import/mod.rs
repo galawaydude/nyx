@@ -7,6 +7,7 @@ pub mod bitwarden;
 pub mod csv;
 pub mod env;
 
+use data_encoding::BASE64;
 use nyx_core::item::{
     FieldType, FieldValue, ItemId, ItemKind, MAX_TAG_LEN, MAX_TAGS_PER_ITEM, normalize_tag,
 };
@@ -103,10 +104,71 @@ impl fmt::Display for ImportRowError {
 
 impl std::error::Error for ImportRowError {}
 
+/// Compact base64 serde helper for `ImportItem::fields` so `FieldValue.value: Vec<u8>`
+/// encodes at 1.33x on the IPC JSON wire instead of ~3.8x as a JSON integer array.
+mod b64_field_map {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct WireField {
+        field_type: FieldType,
+        value_b64: String,
+        #[serde(default)]
+        filename: Option<String>,
+    }
+
+    pub fn serialize<S>(
+        fields: &BTreeMap<String, FieldValue>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut wire = BTreeMap::new();
+        for (k, v) in fields {
+            wire.insert(
+                k.as_str(),
+                WireField {
+                    field_type: v.field_type,
+                    value_b64: BASE64.encode(&v.value),
+                    filename: v.filename.clone(),
+                },
+            );
+        }
+        wire.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, FieldValue>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = BTreeMap::<String, WireField>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in wire {
+            let bytes = BASE64
+                .decode(v.value_b64.as_bytes())
+                .map_err(serde::de::Error::custom)?;
+            out.insert(
+                k,
+                FieldValue {
+                    field_type: v.field_type,
+                    value: bytes,
+                    filename: v.filename,
+                },
+            );
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ImportItem {
     pub kind: ItemKind,
     pub title: String,
+    #[serde(with = "b64_field_map")]
     pub fields: BTreeMap<String, FieldValue>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -248,23 +310,25 @@ pub fn parse_import_str(
 }
 
 /// Split parsed items into IPC chunks bounded by `MAX_IMPORT_CHUNK_ITEMS` (500) and
-/// `MAX_IMPORT_CHUNK_BYTES` (2 MiB).
+/// `MAX_IMPORT_CHUNK_BYTES` (2 MiB) measured on the actual serialized JSON wire size.
 pub fn chunk_import_items(items: Vec<ImportItem>) -> Vec<(u32, Vec<ImportItem>)> {
     let mut chunks = Vec::new();
     let mut cur = Vec::new();
-    let mut cur_bytes = 0usize;
+    let mut cur_bytes = 256usize; // JSON envelope overhead for ImportChunk
     let mut start_index = 0u32;
 
     for (idx, item) in items.into_iter().enumerate() {
-        let est = estimate_import_item_bytes(&item);
+        let wire_len = serde_json::to_vec(&item)
+            .map(|v| v.len() + 1)
+            .unwrap_or_else(|_| estimate_import_item_bytes(&item));
         if !cur.is_empty()
-            && (cur.len() >= MAX_IMPORT_CHUNK_ITEMS || cur_bytes + est > MAX_IMPORT_CHUNK_BYTES)
+            && (cur.len() >= MAX_IMPORT_CHUNK_ITEMS || cur_bytes + wire_len > MAX_IMPORT_CHUNK_BYTES)
         {
             chunks.push((start_index, std::mem::take(&mut cur)));
             start_index = idx as u32;
-            cur_bytes = 0;
+            cur_bytes = 256;
         }
-        cur_bytes += est;
+        cur_bytes += wire_len;
         cur.push(item);
     }
     if !cur.is_empty() {

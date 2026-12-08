@@ -18,6 +18,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use nyx_crypto::kdf::hash_32;
 use nyx_crypto::mem::ct_eq;
 use nyx_net::http_remote::{MAX_OBJECT_BYTES, extract_x509_spki_sha256};
 use nyx_sync::remote::{
@@ -36,12 +37,56 @@ use tokio::sync::{Notify, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
-pub const MAX_CONCURRENT_CONNS: usize = 64;
+pub const MAX_CONCURRENT_CONNS: usize = 128;
+pub const MAX_CONNS_PER_IP: usize = 8;
 pub const IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(30);
 pub const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 pub const AUTH_FAIL_MAX_PER_IP: u32 = 20;
 pub const AUTH_FAIL_MAX_TRACKED_IPS: usize = 4096;
 pub const LIST_PAGE_SIZE: usize = 1_000;
+
+struct PerIpConnTracker {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct PerIpConnGuard {
+    tracker: Arc<PerIpConnTracker>,
+    ip: IpAddr,
+}
+
+impl PerIpConnTracker {
+    fn new() -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<PerIpConnGuard> {
+        let key = ip.to_canonical();
+        let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key).or_insert(0);
+        if *entry >= MAX_CONNS_PER_IP {
+            return None;
+        }
+        *entry += 1;
+        Some(PerIpConnGuard {
+            tracker: Arc::clone(self),
+            ip: key,
+        })
+    }
+}
+
+impl Drop for PerIpConnGuard {
+    fn drop(&mut self) {
+        let mut guard = self.tracker.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = guard.get_mut(&self.ip) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                guard.remove(&self.ip);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum TlsSource {
@@ -108,12 +153,13 @@ impl AuthFailLimiter {
 
 struct StorageState {
     store: DirObjectStore,
+    keys: BTreeSet<String>,
     used_bytes: u64,
     max_bytes: Option<u64>,
 }
 
 struct ServerState {
-    storage: Mutex<StorageState>,
+    storage: Arc<tokio::sync::Mutex<StorageState>>,
     token_hashes: Vec<[u8; 32]>,
     allow_prefixes: BTreeSet<String>,
     auth_limiter: Mutex<AuthFailLimiter>,
@@ -273,9 +319,9 @@ fn load_or_generate_tls(
     Ok((Arc::new(server_cfg), spki_sha256))
 }
 
-fn dir_size_bytes(dir: &Path) -> u64 {
+fn scan_data_dir(base: &Path, cur: &Path, keys: &mut BTreeSet<String>) -> u64 {
     let mut total = 0u64;
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(cur) else {
         return 0;
     };
     for entry in entries.flatten() {
@@ -284,13 +330,32 @@ fn dir_size_bytes(dir: &Path) -> u64 {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
+        let path = entry.path();
         if meta.is_dir() {
-            total = total.saturating_add(dir_size_bytes(&entry.path()));
+            total = total.saturating_add(scan_data_dir(base, &path, keys));
         } else if meta.is_file() {
             total = total.saturating_add(meta.len());
+            if let Ok(rel) = path.strip_prefix(base) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if is_valid_object_key(&rel_str) {
+                    keys.insert(rel_str);
+                }
+            }
         }
     }
     total
+}
+
+/// For content-addressed `m/` and `d/` objects (`<vid32>/(m|d)/<hex64>.nyx`), return the expected
+/// 32-byte BLAKE3 hash encoded in the key. Returns `None` for mutable `h/` head objects.
+fn expected_content_hash(key: &str) -> Option<[u8; 32]> {
+    let (_vid, rest) = key.split_once('/')?;
+    let hex_part = rest
+        .strip_prefix("m/")
+        .or_else(|| rest.strip_prefix("d/"))?
+        .strip_suffix(".nyx")?;
+    let bytes = hex::decode(hex_part).ok()?;
+    bytes.try_into().ok()
 }
 
 fn empty_resp(status: StatusCode) -> Response<Full<Bytes>> {
@@ -382,20 +447,19 @@ async fn handle_request(
         return Ok(empty_resp(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE));
     }
 
-    let now = Instant::now();
-    {
-        let mut lim = state.auth_limiter.lock().unwrap_or_else(|e| e.into_inner());
-        if lim.is_blocked(peer_ip, now) {
-            return Ok(empty_resp(StatusCode::TOO_MANY_REQUESTS));
-        }
-    }
-
+    // Check bearer token BEFORE per-IP auth lockout so an attacker behind the same NAT
+    // cannot lock out a legitimate token holder.
     if !verify_bearer_token(&req, &state.token_hashes) {
-        let exceeded = {
+        let now = Instant::now();
+        let blocked = {
             let mut lim = state.auth_limiter.lock().unwrap_or_else(|e| e.into_inner());
-            lim.record_failure(peer_ip, now)
+            if lim.is_blocked(peer_ip, now) {
+                true
+            } else {
+                lim.record_failure(peer_ip, now)
+            }
         };
-        if exceeded {
+        if blocked {
             return Ok(empty_resp(StatusCode::TOO_MANY_REQUESTS));
         }
         return Ok(empty_resp(StatusCode::UNAUTHORIZED));
@@ -424,25 +488,34 @@ async fn handle_request(
             return Ok(empty_resp(StatusCode::BAD_REQUEST));
         }
 
-        let keys_res = {
-            let guard = state.storage.lock().unwrap_or_else(|e| e.into_inner());
-            guard.store.list(&prefix)
-        };
-        let mut keys = match keys_res {
-            Ok(mut k) => {
-                k.retain(|item| is_valid_object_key(item));
-                k.sort();
-                k
+        // Serve prefix listing directly from the in-memory BTreeSet index (no disk scan).
+        let (keys, next) = {
+            let guard = state.storage.lock().await;
+            let iter = match cursor {
+                Some(ref cur) if cur.as_str() >= prefix.as_str() => guard.keys.range::<str, _>((
+                    std::ops::Bound::Excluded(cur.as_str()),
+                    std::ops::Bound::Unbounded,
+                )),
+                _ => guard.keys.range::<str, _>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                )),
+            };
+            let mut page = Vec::new();
+            let mut has_more = false;
+            for k in iter {
+                if !k.starts_with(&prefix) {
+                    break;
+                }
+                if page.len() == LIST_PAGE_SIZE {
+                    has_more = true;
+                    break;
+                }
+                page.push(k.clone());
             }
-            Err(_) => return Ok(empty_resp(StatusCode::INTERNAL_SERVER_ERROR)),
+            let next = if has_more { page.last().cloned() } else { None };
+            (page, next)
         };
-
-        if let Some(ref cur) = cursor {
-            keys.retain(|k| k.as_str() > cur.as_str());
-        }
-        let has_more = keys.len() > LIST_PAGE_SIZE;
-        keys.truncate(LIST_PAGE_SIZE);
-        let next = if has_more { keys.last().cloned() } else { None };
         let body = serde_json::to_vec(&ListResponse { keys, next }).unwrap_or_default();
         return Ok(Response::builder()
             .status(StatusCode::OK)
@@ -457,20 +530,19 @@ async fn handle_request(
     if !is_valid_object_key(key) || !vault_prefix_allowed(&state.allow_prefixes, key) {
         return Ok(empty_resp(StatusCode::BAD_REQUEST));
     }
+    let key_owned = key.to_string();
 
     match method {
         Method::GET => {
-            let res = {
-                let guard = state.storage.lock().unwrap_or_else(|e| e.into_inner());
-                guard.store.get(key)
-            };
+            let guard = Arc::clone(&state.storage).lock_owned().await;
+            let res = tokio::task::spawn_blocking(move || guard.store.get(&key_owned)).await;
             match res {
-                Ok(Some(bytes)) => Ok(Response::builder()
+                Ok(Ok(Some(bytes))) => Ok(Response::builder()
                     .status(StatusCode::OK)
                     .body(Full::new(Bytes::from(bytes)))
                     .unwrap()),
-                Ok(None) => Ok(empty_resp(StatusCode::NOT_FOUND)),
-                Err(_) => Ok(empty_resp(StatusCode::INTERNAL_SERVER_ERROR)),
+                Ok(Ok(None)) => Ok(empty_resp(StatusCode::NOT_FOUND)),
+                _ => Ok(empty_resp(StatusCode::INTERNAL_SERVER_ERROR)),
             }
         }
         Method::PUT => {
@@ -483,60 +555,102 @@ async fn handle_request(
                 Ok(b) => b,
                 Err(status) => return Ok(empty_resp(status)),
             };
-            let mut guard = state.storage.lock().unwrap_or_else(|e| e.into_inner());
-            let existing_len = guard
-                .store
-                .get(key)
-                .ok()
-                .flatten()
-                .map(|b| b.len() as u64)
-                .unwrap_or(0);
-            if if_none_match && existing_len > 0 {
-                return Ok(empty_resp(StatusCode::PRECONDITION_FAILED));
-            }
-            if let Some(limit) = guard.max_bytes {
-                let projected = guard
-                    .used_bytes
-                    .saturating_sub(existing_len)
-                    .saturating_add(body.len() as u64);
-                if projected > limit {
-                    return Ok(empty_resp(StatusCode::INSUFFICIENT_STORAGE));
+            let content_hash = expected_content_hash(&key_owned);
+            if let Some(expected) = content_hash {
+                let actual = hash_32(&body);
+                if !ct_eq(&actual, &expected) {
+                    return Ok(empty_resp(StatusCode::BAD_REQUEST));
                 }
             }
-            if if_none_match {
-                match guard.store.put_if_absent(key, &body) {
-                    Ok(true) => {
-                        guard.used_bytes = guard.used_bytes.saturating_add(body.len() as u64);
-                        Ok(empty_resp(StatusCode::CREATED))
+            let mut guard = Arc::clone(&state.storage).lock_owned().await;
+            let status = tokio::task::spawn_blocking(move || {
+                let exists = guard.keys.contains(&key_owned);
+                if content_hash.is_some() && exists {
+                    return if if_none_match {
+                        StatusCode::PRECONDITION_FAILED
+                    } else {
+                        StatusCode::CONFLICT
+                    };
+                }
+                let existing_len = if exists {
+                    guard
+                        .store
+                        .get(&key_owned)
+                        .ok()
+                        .flatten()
+                        .map(|b| b.len() as u64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if if_none_match && exists {
+                    return StatusCode::PRECONDITION_FAILED;
+                }
+                if let Some(limit) = guard.max_bytes {
+                    let projected = guard
+                        .used_bytes
+                        .saturating_sub(existing_len)
+                        .saturating_add(body.len() as u64);
+                    if projected > limit {
+                        return StatusCode::INSUFFICIENT_STORAGE;
                     }
-                    Ok(false) => Ok(empty_resp(StatusCode::PRECONDITION_FAILED)),
-                    Err(_) => Ok(empty_resp(StatusCode::INTERNAL_SERVER_ERROR)),
                 }
-            } else {
-                match guard.store.put_overwrite(key, &body) {
-                    Ok(()) => {
-                        guard.used_bytes = guard
-                            .used_bytes
-                            .saturating_sub(existing_len)
-                            .saturating_add(body.len() as u64);
-                        Ok(empty_resp(StatusCode::CREATED))
+                if if_none_match || content_hash.is_some() {
+                    match guard.store.put_if_absent(&key_owned, &body) {
+                        Ok(true) => {
+                            guard.used_bytes = guard.used_bytes.saturating_add(body.len() as u64);
+                            guard.keys.insert(key_owned);
+                            StatusCode::CREATED
+                        }
+                        Ok(false) => {
+                            if if_none_match {
+                                StatusCode::PRECONDITION_FAILED
+                            } else {
+                                StatusCode::CONFLICT
+                            }
+                        }
+                        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
                     }
-                    Err(_) => Ok(empty_resp(StatusCode::INTERNAL_SERVER_ERROR)),
+                } else {
+                    match guard.store.put_overwrite(&key_owned, &body) {
+                        Ok(()) => {
+                            guard.used_bytes = guard
+                                .used_bytes
+                                .saturating_sub(existing_len)
+                                .saturating_add(body.len() as u64);
+                            guard.keys.insert(key_owned);
+                            StatusCode::CREATED
+                        }
+                        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    }
                 }
-            }
+            })
+            .await
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            Ok(empty_resp(status))
         }
         Method::DELETE => {
-            let mut guard = state.storage.lock().unwrap_or_else(|e| e.into_inner());
-            let existing_len = guard
-                .store
-                .get(key)
-                .ok()
-                .flatten()
-                .map(|b| b.len() as u64)
-                .unwrap_or(0);
-            drop(guard.store.delete(key));
-            guard.used_bytes = guard.used_bytes.saturating_sub(existing_len);
-            Ok(empty_resp(StatusCode::NO_CONTENT))
+            // Content-addressed m/ and d/ objects are immutable once written.
+            if expected_content_hash(&key_owned).is_some() {
+                return Ok(empty_resp(StatusCode::FORBIDDEN));
+            }
+            let mut guard = Arc::clone(&state.storage).lock_owned().await;
+            let status = tokio::task::spawn_blocking(move || {
+                let existing_len = guard
+                    .store
+                    .get(&key_owned)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                drop(guard.store.delete(&key_owned));
+                guard.keys.remove(&key_owned);
+                guard.used_bytes = guard.used_bytes.saturating_sub(existing_len);
+                StatusCode::NO_CONTENT
+            })
+            .await
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            Ok(empty_resp(status))
         }
         _ => Ok(empty_resp(StatusCode::METHOD_NOT_ALLOWED)),
     }
@@ -554,7 +668,8 @@ pub async fn start_remote_server(config: RemoteServerConfig) -> Result<RemoteSer
 
     let store = DirObjectStore::open(&config.data_dir)
         .map_err(|e| anyhow::anyhow!("failed opening remote data dir: {e}"))?;
-    let used_bytes = dir_size_bytes(&config.data_dir);
+    let mut keys = BTreeSet::new();
+    let used_bytes = scan_data_dir(&config.data_dir, &config.data_dir, &mut keys);
     let (tls_cfg, spki_sha256) = load_or_generate_tls(&config)?;
     let acceptor = TlsAcceptor::from(tls_cfg);
 
@@ -564,16 +679,18 @@ pub async fn start_remote_server(config: RemoteServerConfig) -> Result<RemoteSer
     let local_addr = listener.local_addr()?;
 
     let state = Arc::new(ServerState {
-        storage: Mutex::new(StorageState {
+        storage: Arc::new(tokio::sync::Mutex::new(StorageState {
             store,
+            keys,
             used_bytes,
             max_bytes: config.max_bytes,
-        }),
+        })),
         token_hashes: config.token_hashes,
         allow_prefixes: config.allow_prefixes,
         auth_limiter: Mutex::new(AuthFailLimiter::new()),
     });
     let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let per_ip_conns = Arc::new(PerIpConnTracker::new());
     let shutdown = Arc::new(Notify::new());
     let sd = shutdown.clone();
 
@@ -587,10 +704,16 @@ pub async fn start_remote_server(config: RemoteServerConfig) -> Result<RemoteSer
                         drop(tcp);
                         continue;
                     };
+                    let Some(ip_guard) = per_ip_conns.try_acquire(peer_addr.ip()) else {
+                        drop(permit);
+                        drop(tcp);
+                        continue;
+                    };
                     let acc = acceptor.clone();
                     let st = state.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
+                        let _ip_guard = ip_guard;
                         let tls = match tokio::time::timeout(IDLE_CONN_TIMEOUT, acc.accept(tcp)).await {
                             Ok(Ok(s)) => s,
                             _ => return,
@@ -665,16 +788,17 @@ mod tests {
             .with_tls_pin_sha256(Some(srv.spki_sha256));
         let mut client = HttpObjectStore::connect(cfg).await.unwrap();
 
-        let good_key = format!("{allowed_vid}/m/{}.nyx", "a".repeat(64));
+        let payload = b"hello";
+        let good_key = format!("{allowed_vid}/m/{}.nyx", hex::encode(hash_32(payload)));
         assert!(tokio::task::spawn_blocking({
             let k = good_key.clone();
             move || {
-                assert!(client.put_if_absent(&k, b"hello").unwrap());
-                assert_eq!(client.get(&k).unwrap().as_deref(), Some(b"hello".as_slice()));
+                assert!(client.put_if_absent(&k, payload).unwrap());
+                assert_eq!(client.get(&k).unwrap().as_deref(), Some(payload.as_slice()));
                 let listed = client.list(&format!("{allowed_vid}/m/")).unwrap();
                 assert_eq!(listed, vec![k.clone()]);
                 // Foreign vault prefix rejected by server
-                let bad_foreign = format!("{foreign_vid}/m/{}.nyx", "b".repeat(64));
+                let bad_foreign = format!("{foreign_vid}/m/{}.nyx", hex::encode(hash_32(b"nope")));
                 assert!(client.put_if_absent(&bad_foreign, b"nope").is_err());
                 // Traversal rejected
                 assert!(client.get(&format!("{allowed_vid}/../etc/passwd")).is_err());
@@ -722,14 +846,23 @@ mod tests {
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
             assert!(r.headers().get("www-authenticate").is_none());
         }
-        // Next request is 429 even before checking token!
-        let r_blocked = client
+        // Further invalid tokens from this IP are rate-limited (429).
+        let r_bad_blocked = client
+            .get(&url)
+            .header(AUTHORIZATION, "Bearer still-wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // A valid bearer token from the same IP (e.g., behind shared NAT) is NOT locked out!
+        let r_valid = client
             .get(&url)
             .header(AUTHORIZATION, "Bearer real-token")
             .send()
             .await
             .unwrap();
-        assert_eq!(r_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r_valid.status(), StatusCode::NOT_FOUND);
 
         srv.shutdown();
         srv.join().await;
@@ -755,14 +888,15 @@ mod tests {
             .build()
             .unwrap();
         let base = format!("https://127.0.0.1:{}", srv.local_addr.port());
-        let k1 = format!("{}/m/{}.nyx", "1".repeat(32), "2".repeat(64));
+        let body_150 = vec![0u8; 150];
+        let k1 = format!("{}/m/{}.nyx", "1".repeat(32), hex::encode(hash_32(&body_150)));
         let k2 = format!("{}/m/{}.nyx", "1".repeat(32), "3".repeat(64));
 
         // 507 when exceeding --max-bytes (100)
         let r507 = client
             .put(format!("{base}/o/{k1}"))
             .header(AUTHORIZATION, format!("Bearer {token}"))
-            .body(vec![0u8; 150])
+            .body(body_150)
             .send()
             .await
             .unwrap();
@@ -788,10 +922,11 @@ mod tests {
         let token = "race-token";
         let srv = spawn_test_server(dir.path(), token, None, BTreeSet::new()).await;
         let base = format!("https://127.0.0.1:{}", srv.local_addr.port());
-        let key = format!("{}/m/{}.nyx", "a".repeat(32), "c".repeat(64));
+        let body = [0x42u8; 32];
+        let key = format!("{}/m/{}.nyx", "a".repeat(32), hex::encode(hash_32(&body)));
 
         let mut tasks = Vec::new();
-        for i in 0..8u8 {
+        for _ in 0..8u8 {
             let b = base.clone();
             let k = key.clone();
             let pin = srv.spki_sha256;
@@ -800,7 +935,7 @@ mod tests {
                     .with_allow_http_loopback(true)
                     .with_tls_pin_sha256(Some(pin));
                 let mut store = HttpObjectStore::connect(cfg).await.unwrap();
-                tokio::task::spawn_blocking(move || store.put_if_absent(&k, &[i; 32]).unwrap())
+                tokio::task::spawn_blocking(move || store.put_if_absent(&k, &body).unwrap())
                     .await
                     .unwrap()
             }));
@@ -812,6 +947,121 @@ mod tests {
             }
         }
         assert_eq!(winners, 1, "exactly one concurrent put_if_absent must win");
+
+        srv.shutdown();
+        srv.join().await;
+    }
+
+    #[tokio::test]
+    async fn server_enforces_hash_integrity_immutability_and_per_ip_conn_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = "integrity-token";
+        let srv = spawn_test_server(dir.path(), token, None, BTreeSet::new()).await;
+        let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptPinVerifier(srv.spki_sha256)))
+        .with_no_client_auth();
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls_cfg)
+            .no_proxy()
+            .build()
+            .unwrap();
+        let base = format!("https://127.0.0.1:{}", srv.local_addr.port());
+        let vid = "a".repeat(32);
+
+        // 1. Mismatched content hash on m/ object -> 400 Bad Request
+        let bad_key = format!("{vid}/m/{}.nyx", "f".repeat(64));
+        let r_bad = client
+            .put(format!("{base}/o/{bad_key}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(b"wrong-content".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Valid content hash on d/ object -> 201 Created, overwrite -> 409 Conflict, DELETE -> 403 Forbidden
+        let data_bytes = b"valid-encrypted-frame".to_vec();
+        let d_key = format!("{vid}/d/{}.nyx", hex::encode(hash_32(&data_bytes)));
+        let r_ok = client
+            .put(format!("{base}/o/{d_key}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(data_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::CREATED);
+
+        let r_overwrite = client
+            .put(format!("{base}/o/{d_key}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(data_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_overwrite.status(), StatusCode::CONFLICT);
+
+        let r_del_d = client
+            .delete(format!("{base}/o/{d_key}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_del_d.status(), StatusCode::FORBIDDEN);
+
+        // 3. Mutable h/ head object allows overwrite and DELETE
+        let h_key = format!("{vid}/h/{}.head", "1".repeat(64));
+        let r_h1 = client
+            .put(format!("{base}/o/{h_key}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(b"head-v1".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_h1.status(), StatusCode::CREATED);
+        let r_h2 = client
+            .put(format!("{base}/o/{h_key}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(b"head-v2".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_h2.status(), StatusCode::CREATED);
+        let r_h_del = client
+            .delete(format!("{base}/o/{h_key}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_h_del.status(), StatusCode::NO_CONTENT);
+
+        // 4. Per-IP connection cap: holding MAX_CONNS_PER_IP raw TCP connections causes the next
+        //    connection from the same IP to be rejected/closed immediately!
+        drop(client);
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNS_PER_IP {
+            let s = tokio::net::TcpStream::connect(srv.local_addr).await.unwrap();
+            held.push(s);
+        }
+        // Give accept loop a moment to register all MAX_CONNS_PER_IP permits.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut extra = tokio::net::TcpStream::connect(srv.local_addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read(&mut extra, &mut buf),
+        )
+        .await
+        .expect("excess per-IP connection must be closed promptly");
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "excess connection beyond MAX_CONNS_PER_IP must be closed, got {read_res:?}"
+        );
+        drop(held);
 
         srv.shutdown();
         srv.join().await;

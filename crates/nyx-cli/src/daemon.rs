@@ -53,6 +53,7 @@ use nyx_send::SendStore;
 use nyx_store::activity::{ActivityKind, ActivityLog, ActivityRow};
 use nyx_store::device::{
     AddrSource, DeviceStatePayload, DeviceStore, PeerAddr, PeerEntry, RemoteConfig,
+    verify_passphrase_slot,
 };
 use nyx_store::vault_store::{LockedVaultStore, VaultStore};
 use nyx_sync::protocol::SyncStats;
@@ -73,6 +74,7 @@ use zeroize::Zeroizing;
 const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 const RECOVERY_ROTATE_TTL: Duration = Duration::from_secs(600);
 const APPROVAL_TTL: Duration = Duration::from_secs(60);
+const MAX_APPROVAL_PASSPHRASE_ATTEMPTS: u8 = 3;
 const MAX_IMPORT_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const AUTO_SYNC_WRITE_DEBOUNCE: Duration = Duration::from_secs(10);
 const AUTO_SYNC_BACKOFF_MIN_SECS: u64 = 30;
@@ -80,7 +82,7 @@ const AUTO_SYNC_BACKOFF_MAX_SECS: u64 = 3600;
 
 struct UnlockedSession {
     device_root: LockedSecret<32>,
-    identity: DeviceIdentity,
+    identity: Arc<DeviceIdentity>,
     state: DeviceStatePayload,
     state_gen: u64,
     passphrase_slot: PassphraseSealed,
@@ -131,6 +133,7 @@ struct PendingApproval {
     requester_pid: u32,
     requester_proc: ProcId,
     created: Instant,
+    failed_attempts: u8,
     tx: oneshot::Sender<bool>,
 }
 
@@ -387,8 +390,7 @@ impl DaemonInner {
             return;
         };
         let vids: Vec<VaultId> = s.state.vault_names.keys().copied().collect();
-        let kem_seed = *s.identity.seed_bytes();
-        let id_tmp = DeviceIdentity::from_seed(kem_seed);
+        let id_arc = Arc::clone(&s.identity);
         let mut allowed = BTreeSet::new();
         let mut cached_disc_keys = Vec::new();
         for vid in vids {
@@ -402,7 +404,7 @@ impl DaemonInner {
                 for rec in membership.active_members.values() {
                     allowed.insert(rec.bundle.net_key);
                 }
-                let keys = membership.derive_epoch_keys(id_tmp.kem_secret());
+                let keys = membership.derive_epoch_keys(id_arc.kem_secret());
                 if let Some(ek) = keys.get(&membership.current_epoch_id) {
                     cached_disc_keys.push((vid, derive_discovery_key(ek, vid)));
                 }
@@ -883,7 +885,7 @@ async fn dispatch_request(
 ) -> DaemonResponse {
     enum AsyncAction {
         Unlock {
-            identity: DeviceIdentity,
+            identity: Arc<DeviceIdentity>,
             listen_addrs: Vec<String>,
             lan_enabled: bool,
             allow_set: SyncAllowSet,
@@ -892,7 +894,7 @@ async fn dispatch_request(
         PairStart {
             vid: VaultId,
             data_dir: PathBuf,
-            identity: DeviceIdentity,
+            identity: Arc<DeviceIdentity>,
             approver_fp: String,
             listen_addr: Option<String>,
             code: String,
@@ -903,7 +905,7 @@ async fn dispatch_request(
         },
         PairJoin {
             data_dir: PathBuf,
-            identity: DeviceIdentity,
+            identity: Arc<DeviceIdentity>,
             device_name: String,
             joiner_sync_addrs: Vec<String>,
             addr: String,
@@ -921,7 +923,7 @@ async fn dispatch_request(
         SyncPeer {
             vid: VaultId,
             data_dir: PathBuf,
-            identity: DeviceIdentity,
+            identity: Arc<DeviceIdentity>,
             pins: BTreeMap<KeyId, FrameHash>,
             targets: Vec<SyncPeerTarget>,
             inflight: InflightSyncMap,
@@ -929,7 +931,7 @@ async fn dispatch_request(
         SyncRemote {
             vid: VaultId,
             data_dir: PathBuf,
-            identity: DeviceIdentity,
+            identity: Arc<DeviceIdentity>,
             anchor_key: (String, VaultId),
             anchor: nyx_store::device::RemoteAnchor,
             orig_pins: BTreeMap<KeyId, FrameHash>,
@@ -939,7 +941,12 @@ async fn dispatch_request(
         HealthHibp {
             report: nyx_core::health::HealthReport,
             live_items: Vec<nyx_core::item::ItemView>,
-            base_url_override: Option<String>,
+        },
+        ApprovalAllow {
+            id: String,
+            passphrase: Zeroizing<String>,
+            slot: PassphraseSealed,
+            expected_root: Zeroizing<[u8; 32]>,
         },
         ResolveRefsWithApproval {
             refs: Vec<String>,
@@ -1066,10 +1073,10 @@ async fn dispatch_request(
                             );
                         }
 
-                        let id_clone = DeviceIdentity::from_seed(*outcome.identity.seed_bytes());
+                        let id_arc = Arc::new(outcome.identity);
                         inner.session = Some(UnlockedSession {
                             device_root: outcome.device_root,
-                            identity: outcome.identity,
+                            identity: Arc::clone(&id_arc),
                             state: outcome.state,
                             state_gen: outcome.generation,
                             passphrase_slot: outcome.passphrase_slot,
@@ -1091,7 +1098,7 @@ async fn dispatch_request(
                         );
 
                         Ok(AsyncAction::Unlock {
-                            identity: id_clone,
+                            identity: id_arc,
                             listen_addrs: inner.listen_addrs.clone(),
                             lan_enabled: inner.lan_enabled,
                             allow_set: inner.allow_set.clone(),
@@ -1141,7 +1148,7 @@ async fn dispatch_request(
                     .get(&vid)
                     .cloned()
                     .unwrap_or_default();
-                let identity = DeviceIdentity::from_seed(*s.identity.seed_bytes());
+                let identity = Arc::clone(&s.identity);
                 let approver_fp = s.identity.net_id().to_hex();
                 let code = generate_pairing_code();
                 let sync_listen_addrs = inner.active_sync_listen_addrs();
@@ -1201,7 +1208,7 @@ async fn dispatch_request(
                     },
                     None => None,
                 };
-                let identity = DeviceIdentity::from_seed(*s.identity.seed_bytes());
+                let identity = Arc::clone(&s.identity);
                 let device_name = s.state.device_name.clone();
                 let data_dir = inner.data_dir.clone();
                 let joiner_sync_addrs = inner.active_sync_listen_addrs();
@@ -1271,7 +1278,7 @@ async fn dispatch_request(
                     .get(&vid)
                     .cloned()
                     .unwrap_or_default();
-                let identity = DeviceIdentity::from_seed(*s.identity.seed_bytes());
+                let identity = Arc::clone(&s.identity);
 
                 let mut targets = Vec::new();
                 if let Some(raw_addr) = addr {
@@ -1383,7 +1390,7 @@ async fn dispatch_request(
                     .get(&vid)
                     .cloned()
                     .unwrap_or_default();
-                let identity = DeviceIdentity::from_seed(*s.identity.seed_bytes());
+                let identity = Arc::clone(&s.identity);
                 let data_dir = inner.data_dir.clone();
                 let inflight = inner.inflight_sync.clone();
 
@@ -1438,7 +1445,7 @@ async fn dispatch_request(
                     .get(&vid)
                     .cloned()
                     .unwrap_or_default();
-                let identity = DeviceIdentity::from_seed(*s.identity.seed_bytes());
+                let identity = Arc::clone(&s.identity);
                 let data_dir = inner.data_dir.clone();
                 let inflight = inner.inflight_sync.clone();
 
@@ -1453,10 +1460,10 @@ async fn dispatch_request(
                     inflight,
                 })
             }
-            DaemonRequest::HealthHibp {
-                vault,
-                base_url_override,
-            } => {
+            DaemonRequest::HealthHibp { vault } => {
+                if *sticky_tainted || inner.taint.is_tainted(caller_pid) {
+                    return err_resp("forbidden", "tainted process cannot trigger HIBP checks");
+                }
                 let vid = match inner.resolve_vault_id(vault.as_deref()) {
                     Ok(v) => v,
                     Err(r) => return r,
@@ -1471,7 +1478,6 @@ async fn dispatch_request(
                 Ok(AsyncAction::HealthHibp {
                     report,
                     live_items,
-                    base_url_override,
                 })
             }
             DaemonRequest::ResolveRefs { refs, purpose } => {
@@ -1569,6 +1575,7 @@ async fn dispatch_request(
                 if inner.session.is_none() {
                     return err_resp("locked", "vault is locked");
                 }
+                let env = env.sanitized();
                 inner.clipboard_seq = inner.clipboard_seq.wrapping_add(1);
                 let seq = inner.clipboard_seq;
                 if let Some(prev) = inner.armed_clipboard.take() {
@@ -1613,7 +1620,11 @@ async fn dispatch_request(
                     message: Some(format!("clipboard clear armed for {}s", delay.as_secs())),
                 })
             }
-            DaemonRequest::ApprovalDecide { id, allow } => {
+            DaemonRequest::ApprovalDecide {
+                id,
+                allow,
+                passphrase,
+            } => {
                 if inner.session.is_none() {
                     return err_resp("locked", "vault is locked");
                 }
@@ -1638,17 +1649,33 @@ async fn dispatch_request(
                         );
                     }
                 }
-                let Some(pending) = inner.pending_approvals.remove(&id) else {
-                    return err_resp("not-found", "approval request not found or expired");
-                };
-                pending.tx.send(allow).ok();
-                Err(DaemonResponse::Ok {
-                    message: Some(if allow {
-                        format!("approved {id}")
-                    } else {
-                        format!("denied {id}")
-                    }),
-                })
+                if !allow {
+                    let Some(pending) = inner.pending_approvals.remove(&id) else {
+                        return err_resp("not-found", "approval request not found or expired");
+                    };
+                    pending.tx.send(false).ok();
+                    Err(DaemonResponse::Ok {
+                        message: Some(format!("denied {id}")),
+                    })
+                } else {
+                    let Some(pw) = passphrase.filter(|p| !p.is_empty()) else {
+                        return err_resp(
+                            "unauthorized",
+                            "vault passphrase required to approve request",
+                        );
+                    };
+                    let Some(ref s) = inner.session else {
+                        return err_resp("locked", "vault is locked");
+                    };
+                    let slot = s.passphrase_slot.clone();
+                    let expected_root = Zeroizing::new(*s.device_root.as_bytes());
+                    Ok(AsyncAction::ApprovalAllow {
+                        id,
+                        passphrase: pw,
+                        slot,
+                        expected_root,
+                    })
+                }
             }
             other => Err(dispatch_sync_request(&mut inner, other, caller_pid)),
         }
@@ -1661,7 +1688,7 @@ async fn dispatch_request(
 
     match action {
         AsyncAction::Unlock {
-            identity,
+            identity: id_arc,
             listen_addrs,
             lan_enabled,
             allow_set,
@@ -1671,7 +1698,6 @@ async fn dispatch_request(
                 state: state.clone(),
                 discovery_keys,
             });
-            let id_arc = Arc::new(identity);
             let mut sync_handles = Vec::new();
             for raw_addr in &listen_addrs {
                 let sa = match parse_socket_addr_async(raw_addr).await {
@@ -1785,7 +1811,7 @@ async fn dispatch_request(
             };
             let handle = match serve_pair_listener(
                 listener,
-                Arc::new(identity),
+                identity,
                 store,
                 gate.clone(),
                 NetLimits::default(),
@@ -1877,15 +1903,14 @@ async fn dispatch_request(
         }
         AsyncAction::PairJoin {
             data_dir,
-            identity,
+            identity: id_arc,
             device_name,
             joiner_sync_addrs,
             addr,
             code,
             expected_fp,
         } => {
-            let my_sign_id = identity.sign_id();
-            let id_arc = Arc::new(identity);
+            let my_sign_id = id_arc.sign_id();
             let pair_res = dial_and_pair_with_addrs(
                 &addr,
                 id_arc,
@@ -2042,7 +2067,7 @@ async fn dispatch_request(
         AsyncAction::SyncPeer {
             vid,
             data_dir,
-            identity,
+            identity: id_arc,
             mut pins,
             targets,
             inflight,
@@ -2052,7 +2077,6 @@ async fn dispatch_request(
                 Err(e) => return err_resp("store", &e.to_string()),
             };
             let orig_pins = pins.clone();
-            let id_arc = Arc::new(identity);
             let mut total_stats = SyncStats::default();
             let mut succeeded_peers: Vec<(KeyId, String, u16, AddrSource)> = Vec::new();
             let mut last_err: Option<String> = None;
@@ -2280,7 +2304,7 @@ async fn dispatch_request(
             let mut pins = orig_pins.clone();
             let rk_clone = remote_kind.clone();
             let dd_clone = data_dir.clone();
-            let id_seed = *identity.seed_bytes();
+            let id_first = Arc::clone(&identity);
             let blocking_res = tokio::task::spawn_blocking(move || {
                 let store = VaultStore::open(&data_dir, vid)
                     .map_err(|e| nyx_sync::SyncError::Io(std::io::Error::other(e.to_string())))?;
@@ -2304,7 +2328,7 @@ async fn dispatch_request(
                             &mut remote,
                             &mut anchor,
                             &mut pins,
-                            Some(&identity),
+                            Some(id_first.as_ref()),
                         )
                     }
                     RemoteKind::Dir { path } => {
@@ -2314,7 +2338,7 @@ async fn dispatch_request(
                             &mut remote,
                             &mut anchor,
                             &mut pins,
-                            Some(&identity),
+                            Some(id_first.as_ref()),
                         )
                     }
                 };
@@ -2384,7 +2408,7 @@ async fn dispatch_request(
 
             // If auto-rotate minted a new epoch frame locally, push it back to the remote.
             if let Some((mut anchor2, mut pins2)) = push_after_rotate {
-                let id2 = DeviceIdentity::from_seed(id_seed);
+                let id2 = Arc::clone(&identity);
                 let push_res = tokio::task::spawn_blocking(move || {
                     let store = VaultStore::open(&dd_clone, vid).map_err(|e| {
                         nyx_sync::SyncError::Io(std::io::Error::other(e.to_string()))
@@ -2408,7 +2432,7 @@ async fn dispatch_request(
                                 &mut remote,
                                 &mut anchor2,
                                 &mut pins2,
-                                Some(&id2),
+                                Some(id2.as_ref()),
                             )
                         }
                         RemoteKind::Dir { path } => {
@@ -2418,7 +2442,7 @@ async fn dispatch_request(
                                 &mut remote,
                                 &mut anchor2,
                                 &mut pins2,
-                                Some(&id2),
+                                Some(id2.as_ref()),
                             )
                         }
                     };
@@ -2501,8 +2525,9 @@ async fn dispatch_request(
         AsyncAction::HealthHibp {
             mut report,
             live_items,
-            base_url_override,
         } => {
+            // Read HIBP endpoint override strictly from daemon's own environment in test/debug builds.
+            let base_url_override = daemon_hibp_base_url_override();
             let refs: Vec<&nyx_core::item::ItemView> = live_items.iter().collect();
             let allow_loopback = base_url_override.is_some();
             match crate::hibp::check_items_hibp(&refs, base_url_override.as_deref(), allow_loopback)
@@ -2525,6 +2550,78 @@ async fn dispatch_request(
                     DaemonResponse::Health { report }
                 }
                 Err(e) => err_resp("remote-error", &e.to_string()),
+            }
+        }
+        AsyncAction::ApprovalAllow {
+            id,
+            passphrase,
+            slot,
+            expected_root,
+        } => {
+            // Run Argon2id passphrase re-verification outside the daemon mutex.
+            let verified = tokio::task::spawn_blocking(move || {
+                verify_passphrase_slot(&slot, &expected_root, passphrase.as_bytes())
+            })
+            .await
+            .unwrap_or(false);
+
+            let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.session.is_none() {
+                return err_resp("locked", "vault is locked");
+            }
+            if *sticky_tainted || inner.taint.is_tainted(caller_pid) {
+                return err_resp("forbidden", "tainted process cannot decide approvals");
+            }
+            inner
+                .pending_approvals
+                .retain(|_, p| p.created.elapsed() <= APPROVAL_TTL);
+            let Some(pending) = inner.pending_approvals.get_mut(&id) else {
+                return err_resp("not-found", "approval request not found or expired");
+            };
+            if caller_pid == pending.requester_pid {
+                return err_resp("forbidden", "requester cannot approve its own request");
+            }
+            match is_descendant_checked(caller_pid, pending.requester_proc) {
+                Some(false) => {}
+                _ => {
+                    return err_resp(
+                        "forbidden",
+                        "approver cannot be in requester process tree",
+                    );
+                }
+            }
+            if !verified {
+                pending.failed_attempts = pending.failed_attempts.saturating_add(1);
+                let burned = pending.failed_attempts >= MAX_APPROVAL_PASSPHRASE_ATTEMPTS;
+                if burned
+                    && let Some(p) = inner.pending_approvals.remove(&id)
+                {
+                    p.tx.send(false).ok();
+                }
+                return err_resp(
+                    "unauthorized",
+                    if burned {
+                        "invalid vault passphrase; approval request denied after too many attempts"
+                    } else {
+                        "invalid vault passphrase"
+                    },
+                );
+            }
+            let Some(pending) = inner.pending_approvals.remove(&id) else {
+                return err_resp("not-found", "approval request not found or expired");
+            };
+            let summary = pending.summary.clone();
+            pending.tx.send(true).ok();
+            inner.log_activity(
+                ActivityKind::ResolveRead,
+                Some(caller_pid),
+                None,
+                &summary,
+                format!("approved {id}"),
+                "ok",
+            );
+            DaemonResponse::Ok {
+                message: Some(format!("approved {id}")),
             }
         }
         AsyncAction::ResolveRefsWithApproval {
@@ -4875,6 +4972,7 @@ async fn await_daemon_approval(
                 requester_pid,
                 requester_proc,
                 created: Instant::now(),
+                failed_attempts: 0,
                 tx,
             },
         );
@@ -4891,6 +4989,20 @@ async fn await_daemon_approval(
             ))
         }
     }
+}
+
+/// Read an optional HIBP base URL override strictly from the daemon's own environment,
+/// and only in test/debug builds. Release builds always talk exclusively to api.pwnedpasswords.com.
+#[cfg(any(test, debug_assertions))]
+fn daemon_hibp_base_url_override() -> Option<String> {
+    std::env::var("NYX_HIBP_BASE_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(not(any(test, debug_assertions)))]
+fn daemon_hibp_base_url_override() -> Option<String> {
+    None
 }
 
 fn jitter_secs(base_secs: u64) -> Duration {
@@ -4954,7 +5066,7 @@ fn spawn_auto_sync_scheduler(
             }
             first_pass = false;
 
-            // Snapshot targets briefly under daemon mutex, then release BEFORE any network I/O.
+            // Snapshot ONLY cheap in-memory metadata under the daemon mutex (zero disk I/O or crypto).
             let snapshot = {
                 let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
                 let expired = inner.check_idle_lock();
@@ -4965,77 +5077,103 @@ fn spawn_auto_sync_scheduler(
                 if !s.state.auto_sync.enabled {
                     None
                 } else {
-                    let data_dir = inner.data_dir.clone();
-                    let identity = DeviceIdentity::from_seed(*s.identity.seed_bytes());
-                    let inflight = inner.inflight_sync.clone();
-                    let tracker = inner.auto_sync_track.clone();
-                    let auto_cfg = s.state.auto_sync.clone();
-                    let vids: Vec<VaultId> = s.state.vault_names.keys().copied().collect();
-                    let my_sign_id = s.identity.sign_id();
-                    let peers_map = s.state.peers.clone();
-                    let remotes_map = s.state.remotes.clone();
+                    Some((
+                        inner.data_dir.clone(),
+                        Arc::clone(&s.identity),
+                        inner.inflight_sync.clone(),
+                        inner.auto_sync_track.clone(),
+                        s.state.auto_sync.clone(),
+                        s.state.vault_names.keys().copied().collect::<Vec<VaultId>>(),
+                        s.state.peers.clone(),
+                        s.state.remotes.clone(),
+                        s.state.pinned_recovery_rotations.clone(),
+                    ))
+                }
+            };
 
-                    let mut targets = Vec::new();
-                    for vid in vids {
-                        let is_parked = inner
-                            .load_vault(vid)
-                            .ok()
-                            .and_then(|(_, m, _)| {
-                                let s_cur = inner.session.as_ref()?;
-                                let keys = m.derive_epoch_keys(s_cur.identity.kem_secret());
-                                Some((m.check_parking(my_sign_id, &keys).is_some(), m))
-                            });
-                        let (parked, membership_opt) = match is_parked {
-                            Some((p, m)) => (p, Some(m)),
-                            None => (false, None),
-                        };
-                        if auto_cfg.peers
-                            && let Some(ref membership) = membership_opt
-                        {
-                            for m in membership.active_members.values() {
-                                if m.bundle.sign_key == my_sign_id {
-                                    continue;
-                                }
-                                if let Some(entry) = peers_map.get(&m.bundle.net_key)
-                                    && let Some(pa) = entry.addrs.first() {
-                                        let raw_addr = if pa.host.contains(':') {
-                                            format!("[{}]:{}", pa.host, pa.port)
-                                        } else {
-                                            format!("{}:{}", pa.host, pa.port)
-                                        };
-                                        targets.push(AutoSyncTarget::Peer {
-                                            vid,
-                                            label: format!(
-                                                "{}:peer:{}",
-                                                vid.short_hex(),
-                                                m.bundle.net_key.short_hex()
-                                            ),
-                                            raw_addr,
-                                            expected_net_id: m.bundle.net_key,
-                                            is_parked: parked,
-                                        });
-                                    }
+            let Some((
+                data_dir,
+                id_arc,
+                inflight,
+                tracker,
+                auto_cfg,
+                vids,
+                peers_map,
+                remotes_map,
+                pinned_map,
+            )) = snapshot
+            else {
+                continue;
+            };
+
+            // Resolve vault membership and parking status strictly outside the daemon mutex.
+            let dd_scan = data_dir.clone();
+            let id_scan = Arc::clone(&id_arc);
+            let targets = tokio::task::spawn_blocking(move || {
+                let my_sign_id = id_scan.sign_id();
+                let mut targets = Vec::new();
+                for vid in vids {
+                    let membership_info = VaultStore::open(&dd_scan, vid)
+                        .ok()
+                        .and_then(|st| st.read_member_frames().ok())
+                        .and_then(|mf| {
+                            let pins = pinned_map.get(&vid).cloned().unwrap_or_default();
+                            MembershipState::resolve_with_pins(Some(vid), &mf, &pins).ok()
+                        })
+                        .map(|m| {
+                            let keys = m.derive_epoch_keys(id_scan.kem_secret());
+                            let parked = m.check_parking(my_sign_id, &keys).is_some();
+                            (parked, m)
+                        });
+                    let (parked, membership_opt) = match membership_info {
+                        Some((p, m)) => (p, Some(m)),
+                        None => (false, None),
+                    };
+                    if auto_cfg.peers
+                        && let Some(ref membership) = membership_opt
+                    {
+                        for m in membership.active_members.values() {
+                            if m.bundle.sign_key == my_sign_id {
+                                continue;
                             }
-                        }
-                        for rname in &auto_cfg.remotes {
-                            if let Some(rc) = remotes_map.get(rname) {
-                                targets.push(AutoSyncTarget::Remote {
+                            if let Some(entry) = peers_map.get(&m.bundle.net_key)
+                                && let Some(pa) = entry.addrs.first()
+                            {
+                                let raw_addr = if pa.host.contains(':') {
+                                    format!("[{}]:{}", pa.host, pa.port)
+                                } else {
+                                    format!("{}:{}", pa.host, pa.port)
+                                };
+                                targets.push(AutoSyncTarget::Peer {
                                     vid,
-                                    label: format!("{}:remote:{rname}", vid.short_hex()),
-                                    remote_name: rname.clone(),
-                                    config: rc.clone(),
+                                    label: format!(
+                                        "{}:peer:{}",
+                                        vid.short_hex(),
+                                        m.bundle.net_key.short_hex()
+                                    ),
+                                    raw_addr,
+                                    expected_net_id: m.bundle.net_key,
                                     is_parked: parked,
                                 });
                             }
                         }
                     }
-                    Some((data_dir, Arc::new(identity), inflight, tracker, targets))
+                    for rname in &auto_cfg.remotes {
+                        if let Some(rc) = remotes_map.get(rname) {
+                            targets.push(AutoSyncTarget::Remote {
+                                vid,
+                                label: format!("{}:remote:{rname}", vid.short_hex()),
+                                remote_name: rname.clone(),
+                                config: rc.clone(),
+                                is_parked: parked,
+                            });
+                        }
+                    }
                 }
-            };
-
-            let Some((data_dir, id_arc, inflight, tracker, targets)) = snapshot else {
-                continue;
-            };
+                targets
+            })
+            .await
+            .unwrap_or_default();
 
             for target in targets {
                 let now = now_unix();
@@ -5181,7 +5319,7 @@ fn spawn_auto_sync_scheduler(
                             (a, p)
                         };
                         let dd = data_dir.clone();
-                        let id_copy = DeviceIdentity::from_seed(*id_arc.seed_bytes());
+                        let id_remote = Arc::clone(&id_arc);
                         let blocking = tokio::task::spawn_blocking(move || {
                             let store = VaultStore::open(&dd, vid).map_err(|e| {
                                 nyx_sync::SyncError::Io(std::io::Error::other(e.to_string()))
@@ -5195,7 +5333,7 @@ fn spawn_auto_sync_scheduler(
                                 .map_err(|e| nyx_sync::SyncError::Rejected(e.to_string()))?;
                             // When parked, pass identity=None so we still pull fraud proofs / ClearFraud
                             // without pushing new DeviceHead statements.
-                            let signer = if is_parked { None } else { Some(&id_copy) };
+                            let signer = if is_parked { None } else { Some(id_remote.as_ref()) };
                             let rep = sync_with_remote(
                                 &store,
                                 &mut remote,
