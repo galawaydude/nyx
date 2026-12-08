@@ -2623,14 +2623,12 @@ fn e2e_large_import_chunks_cleanly_under_ipc_limit_and_hibp_override_not_in_ipc(
     assert!(shown.contains("HUGE-START-") && shown.contains("-HUGE-END"));
 
     // Finding 3 regression: HealthHibp no longer accepts client-supplied `base_url_override` in IPC.
-    let parsed_hibp: nyx_cli::proto::DaemonRequest = serde_json::from_str(
+    let parsed_hibp: Result<nyx_cli::proto::DaemonRequest, _> = serde_json::from_str(
         r#"{"cmd":"health-hibp","vault":null,"base_url_override":"http://127.0.0.1:9"}"#,
-    )
-    .unwrap();
-    let dbg = format!("{parsed_hibp:?}");
+    );
     assert!(
-        !dbg.contains("127.0.0.1") && !dbg.contains("base_url_override"),
-        "HealthHibp must not retain client-supplied base_url_override: {dbg}"
+        parsed_hibp.is_err(),
+        "HealthHibp must reject a client-supplied base_url_override at the IPC boundary"
     );
 }
 
@@ -2883,4 +2881,219 @@ fn passkey_requester_helper() {
         let combined = serde_json::to_string(&(&create_resp, &get_resp)).unwrap();
         std::fs::write(out_s, combined).unwrap();
     });
+}
+
+fn write_fake_pinentry(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-pinentry");
+    let mode = dir.join("pinentry-mode");
+    let runs = dir.join("pinentry-runs");
+    let desc = dir.join("pinentry-desc");
+    let env_dump = dir.join("pinentry-env");
+    std::fs::write(&mode, "correct").unwrap();
+    let body = format!(
+        "#!/bin/sh\nenv > '{env}'\necho 'OK Pleased to meet you'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    SETDESC*) printf '%s\\n' \"$line\" >> '{desc}'; echo OK;;\n    GETPIN)\n      echo run >> '{runs}'\n      m=$(cat '{mode}')\n      case \"$m\" in\n        correct) echo 'D {pw}'; echo OK;;\n        wrong) echo 'D definitely-wrong'; echo OK;;\n        *) echo 'ERR 83886179 Operation cancelled <Pinentry>';;\n      esac;;\n    BYE) echo OK; exit 0;;\n    *) echo OK;;\n  esac\ndone\n",
+        env = env_dump.display(),
+        desc = desc.display(),
+        runs = runs.display(),
+        mode = mode.display(),
+        pw = TEST_PASSPHRASE,
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (script, mode, runs, desc, env_dump)
+}
+
+fn pinentry_run_count(runs: &Path) -> usize {
+    std::fs::read_to_string(runs)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+fn attestation_flags(attestation_object: &[u8]) -> u8 {
+    let val: ciborium::Value = ciborium::from_reader(attestation_object).unwrap();
+    let ciborium::Value::Map(entries) = val else {
+        panic!("attestation object must be a map");
+    };
+    entries
+        .iter()
+        .find_map(|(k, v)| match (k, v) {
+            (ciborium::Value::Text(t), ciborium::Value::Bytes(b)) if t == "authData" => Some(b[32]),
+            _ => None,
+        })
+        .expect("authData present")
+}
+
+fn passkey_create_req(rp_name: &str) -> DaemonRequest {
+    DaemonRequest::PasskeyCreate {
+        vault: Some("main".into()),
+        origin: "https://github.com".into(),
+        rp_id: "github.com".into(),
+        rp_name: rp_name.into(),
+        user_handle: "YWxpY2U".into(),
+        user_name: "alice".into(),
+        client_data_hash: [7u8; 32],
+        algs: vec![-7],
+        exclude_ids: vec![],
+    }
+}
+
+#[test]
+fn e2e_daemon_pinentry_prompt_approves_denies_and_cools_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (script, mode, runs, desc, env_dump) = write_fake_pinentry(tmp.path());
+    let script_s = script.to_str().unwrap().to_string();
+    let (_daemon, _) = init_and_unlock_device_with_env(
+        &dir,
+        "alice",
+        "main",
+        &[],
+        &[
+            ("NYX_PINENTRY", script_s.as_str()),
+            ("NYX_PASSPHRASE", "must-not-reach-pinentry"),
+        ],
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let status = run_nyx_ok(&dir, &["approval", "status"], None, &[]);
+    assert!(status.contains("prompt=off"), "{status}");
+
+    rt.block_on(async {
+        let d = dir.clone();
+        let task = tokio::spawn(async move {
+            send_daemon_request(&d, &passkey_create_req("GitHub"), false).await
+        });
+        let mut queued = false;
+        for _ in 0..80 {
+            if let Ok(DaemonResponse::Approvals { pending }) =
+                send_daemon_request(&dir, &DaemonRequest::ApprovalList, false).await
+                && !pending.is_empty()
+            {
+                queued = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(queued, "request must queue for approval");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(pinentry_run_count(&runs), 0, "prompt must not run while disabled");
+        task.abort();
+    });
+    run_nyx_ok(&dir, &["lock"], None, &[]);
+    run_nyx_ok(&dir, &["unlock", "--passphrase-stdin"], Some(&format!("{TEST_PASSPHRASE}\n")), &[]);
+
+    let raw = run_nyx(
+        &dir,
+        &["approval", "prompt", "on"],
+        None,
+        &[("NYX_PINENTRY", "/tmp/attacker-pinentry")],
+    );
+    let on = String::from_utf8_lossy(&raw.stdout).into_owned();
+    assert!(raw.status.success(), "{on}");
+    assert!(on.contains(&format!("prompt=on ({script_s})")), "{on}");
+    assert!(!on.contains("attacker"), "client environment must not choose the prompt program");
+
+    rt.block_on(async {
+        let mut raw_sock = UnixStream::connect(socket_path(&dir)).await.unwrap();
+        let line = json!({
+            "cmd": "approval-policy",
+            "approve_mcp": null,
+            "approve_tainted": null,
+            "prompt": true,
+            "pinentry": "/tmp/attacker-pinentry"
+        })
+        .to_string();
+        raw_sock.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        TokioBufReader::new(&mut raw_sock).read_line(&mut reply).await.unwrap();
+        assert!(reply.contains("bad-request"), "unknown IPC fields must be rejected: {reply}");
+        drop(raw_sock);
+
+        let created = send_daemon_request(&dir, &passkey_create_req("SPOOFED_RP_NAME"), false)
+            .await
+            .unwrap();
+        let (cred_id, att) = match created {
+            DaemonResponse::PasskeyCreated {
+                credential_id,
+                attestation_object,
+                ..
+            } => (credential_id, attestation_object),
+            other => panic!("expected PasskeyCreated via prompt, got {other:?}"),
+        };
+        assert_eq!(attestation_flags(&att) & 0x05, 0x05, "UP and UV must be set after passphrase approval");
+        assert_eq!(pinentry_run_count(&runs), 1);
+
+        let got = send_daemon_request(
+            &dir,
+            &DaemonRequest::PasskeyGet {
+                origin: "https://github.com".into(),
+                rp_id: "github.com".into(),
+                client_data_hash: [9u8; 32],
+                allow_ids: vec![cred_id],
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        match got {
+            DaemonResponse::PasskeyAssertion {
+                authenticator_data, ..
+            } => assert_eq!(authenticator_data[32] & 0x05, 0x05),
+            other => panic!("expected assertion via prompt, got {other:?}"),
+        }
+        assert_eq!(pinentry_run_count(&runs), 2);
+
+        std::fs::write(&mode, "wrong").unwrap();
+        let wrong = send_daemon_request(&dir, &passkey_create_req("GitHub"), false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(wrong, DaemonResponse::Error { ref code, .. } if code == "approval-denied"),
+            "{wrong:?}"
+        );
+        assert_eq!(pinentry_run_count(&runs), 5, "three passphrase attempts per request");
+
+        std::fs::write(&mode, "correct").unwrap();
+        let ok_again = send_daemon_request(&dir, &passkey_create_req("GitHub"), false)
+            .await
+            .unwrap();
+        assert!(matches!(ok_again, DaemonResponse::PasskeyCreated { .. }), "{ok_again:?}");
+        assert_eq!(pinentry_run_count(&runs), 6);
+
+        std::fs::write(&mode, "cancel").unwrap();
+        let denied = send_daemon_request(&dir, &passkey_create_req("GitHub"), false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(denied, DaemonResponse::Error { ref code, .. } if code == "approval-denied"),
+            "{denied:?}"
+        );
+        assert_eq!(pinentry_run_count(&runs), 7);
+
+        std::fs::write(&mode, "correct").unwrap();
+        let cooled = send_daemon_request(&dir, &passkey_create_req("GitHub"), false)
+            .await
+            .unwrap();
+        match cooled {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, "approval-denied");
+                assert!(message.contains("recent"), "{message}");
+            }
+            other => panic!("cooldown must deny without prompting, got {other:?}"),
+        }
+        assert_eq!(pinentry_run_count(&runs), 7, "no prompt during cooldown");
+    });
+
+    let descs = std::fs::read_to_string(&desc).unwrap();
+    assert!(descs.contains("passkey create github.com"), "{descs}");
+    assert!(descs.contains("passkey get github.com"), "{descs}");
+    assert!(descs.contains("Requested by:"), "{descs}");
+    assert!(!descs.contains("SPOOFED_RP_NAME"), "prompt text must be daemon-built");
+    let env_text = std::fs::read_to_string(&env_dump).unwrap();
+    assert!(!env_text.contains("NYX_"), "daemon secrets/config env must not reach pinentry:\n{env_text}");
 }

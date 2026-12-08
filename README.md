@@ -4,7 +4,7 @@ A decentralized password manager and zero-trust secret broker, written in Rust.
 
 No accounts, no central servers. Vaults use post-quantum hybrid encryption (`ML-KEM-768 + X25519`), signed causal DAGs, crash-safe append-only storage, mutual-auth TLS 1.3 (`X25519MLKEM768` + RFC 7250 raw public keys) sync/pairing, and a local broker for running commands and AI agents without exposing raw secrets.
 
-> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; Desktop UI & browser extension next).
+> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; daemon-owned approval prompt; Desktop UI & browser extension next).
 
 ## Quick Start
 
@@ -118,6 +118,26 @@ nyx deny <ID>
 nyx passkey list
 nyx passkey rm <query>
 ```
+
+### Approval prompt (no second terminal)
+
+```sh
+nyx approval prompt on
+nyx approval status
+nyx approval policy --mcp on --tainted off
+```
+
+With the prompt on, the daemon itself opens a `pinentry` dialog for every approval request and resolves it with the passphrase you type there. `nyx approve` keeps working alongside it; whichever answers first wins.
+
+- The prompt program is chosen only from the daemon's own environment (`NYX_PINENTRY`, an absolute path) or from fixed system locations (`/usr/bin/pinentry-qt`, `pinentry-gnome3`, `pinentry-gtk`, `pinentry-mac`, ...). It can never be set over IPC, and the IPC parser rejects unknown fields.
+- `pinentry` runs with a scrubbed environment: only display, locale, `HOME` and `PATH` variables are passed through, never `NYX_*`.
+- The dialog text is built by the daemon: the request summary plus the requesting program's path and pid and its parent's. Text supplied by the requester (RP name, user name) never appears.
+- Cancelling denies the request and blocks the same requester (program + parent program) from prompting again for 60 seconds. Three denials within 60 seconds suspend the prompt for 60 seconds; requests can still be approved with `nyx approve`.
+- Wrong passphrases count toward the same limits as `nyx approve`: 3 per request, 5 per unlock session before the vault locks.
+- Passkeys approved with the passphrase are signed with `UV=1`.
+- The prompt's safety relies on the kernel's Yama ptrace restriction (`kernel.yama.ptrace_scope` of 1 or more, the default on most distributions); `nyx approval status` warns when it is 0.
+
+> **Scope of the approval gate:** approvals stop agents and other processes that run as your user but are confused or prompt-injected from using secrets or passkeys without you. They do not stop malware with full control of your user account, which can edit your shell profile, `PATH` or Nyx's configuration.
 
 > **Security note on `NYX_PASSPHRASE`:** The approval gate assumes `NYX_PASSPHRASE` is **not** exported in your interactive shell environment. If you export `NYX_PASSPHRASE`, any agent or subprocess started from that shell inherits it and can approve its own requests. Unlock interactively (TTY prompt) or via `--passphrase-stdin` in daily use, and reserve `NYX_PASSPHRASE` for isolated test/CI runs.
 

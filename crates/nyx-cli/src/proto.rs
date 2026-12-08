@@ -108,7 +108,7 @@ impl fmt::Debug for RedactedItemDetail<'_> {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "kebab-case")]
+#[serde(tag = "cmd", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum DaemonRequest {
     Status,
     Stop,
@@ -304,6 +304,8 @@ pub enum DaemonRequest {
     ApprovalPolicy {
         approve_mcp: Option<bool>,
         approve_tainted: Option<bool>,
+        #[serde(default)]
+        prompt: Option<bool>,
     },
     PasskeyCreate {
         vault: Option<String>,
@@ -623,10 +625,12 @@ impl fmt::Debug for DaemonRequest {
             Self::ApprovalPolicy {
                 approve_mcp,
                 approve_tainted,
+                prompt,
             } => f
                 .debug_struct("ApprovalPolicy")
                 .field("approve_mcp", approve_mcp)
                 .field("approve_tainted", approve_tainted)
+                .field("prompt", prompt)
                 .finish(),
             Self::PasskeyCreate {
                 vault,

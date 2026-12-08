@@ -268,6 +268,10 @@ enum Commands {
         #[command(subcommand)]
         sub: PasskeyCmd,
     },
+    Approval {
+        #[command(subcommand)]
+        sub: ApprovalCmd,
+    },
     Completions {
         shell: String,
     },
@@ -408,6 +412,21 @@ enum SyncCmd {
         no_peers: bool,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApprovalCmd {
+    Status,
+    Prompt {
+        #[arg(value_parser = ["on", "off"])]
+        mode: String,
+    },
+    Policy {
+        #[arg(long, value_parser = ["on", "off"])]
+        mcp: Option<String>,
+        #[arg(long, value_parser = ["on", "off"])]
+        tainted: Option<String>,
     },
 }
 
@@ -1879,6 +1898,28 @@ async fn main() -> Result<()> {
                 true,
             )
             .await?;
+            print_ok_or_err(resp)?;
+        }
+        Commands::Approval { sub } => {
+            let on = |v: &str| v == "on";
+            let req = match sub {
+                ApprovalCmd::Status => DaemonRequest::ApprovalPolicy {
+                    approve_mcp: None,
+                    approve_tainted: None,
+                    prompt: None,
+                },
+                ApprovalCmd::Prompt { mode } => DaemonRequest::ApprovalPolicy {
+                    approve_mcp: None,
+                    approve_tainted: None,
+                    prompt: Some(on(&mode)),
+                },
+                ApprovalCmd::Policy { mcp, tainted } => DaemonRequest::ApprovalPolicy {
+                    approve_mcp: mcp.as_deref().map(on),
+                    approve_tainted: tainted.as_deref().map(on),
+                    prompt: None,
+                },
+            };
+            let resp = send_daemon_request(&data_dir, &req, true).await?;
             print_ok_or_err(resp)?;
         }
         Commands::Deny { id } => {

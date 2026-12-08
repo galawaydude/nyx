@@ -22,6 +22,7 @@ pub const ALG_ES256: i32 = -7;
 pub const ALG_EDDSA: i32 = -8;
 
 const FLAG_UP: u8 = 0x01;
+const FLAG_UV: u8 = 0x04;
 const FLAG_BE: u8 = 0x08;
 const FLAG_BS: u8 = 0x10;
 const FLAG_AT: u8 = 0x40;
@@ -71,9 +72,13 @@ fn encode_cose_eddsa(pub_bytes: &[u8]) -> Result<Vec<u8>> {
 fn build_authenticator_data(
     rp_id: &str,
     attested_cred: Option<(&[u8], &[u8])>,
+    user_verified: bool,
 ) -> Vec<u8> {
     let rp_hash = Sha256::digest(rp_id.as_bytes());
     let mut flags = FLAG_UP | FLAG_BE | FLAG_BS;
+    if user_verified {
+        flags |= FLAG_UV;
+    }
     if attested_cred.is_some() {
         flags |= FLAG_AT;
     }
@@ -92,7 +97,7 @@ fn build_authenticator_data(
 
 /// Generate a new WebAuthn Passkey credential for `rp_id` using the first supported algorithm
 /// in `algs` (defaults to ES256 if empty).
-pub fn create_passkey(rp_id: &str, algs: &[i32]) -> Result<GeneratedPasskey> {
+pub fn create_passkey(rp_id: &str, algs: &[i32], user_verified: bool) -> Result<GeneratedPasskey> {
     let chosen_alg = if algs.is_empty() {
         ALG_ES256
     } else if let Some(&a) = algs.iter().find(|&&a| a == ALG_ES256 || a == ALG_EDDSA) {
@@ -135,7 +140,7 @@ pub fn create_passkey(rp_id: &str, algs: &[i32]) -> Result<GeneratedPasskey> {
         _ => unreachable!(),
     };
 
-    let auth_data = build_authenticator_data(rp_id, Some((&cred_id, &public_key_cose)));
+    let auth_data = build_authenticator_data(rp_id, Some((&cred_id, &public_key_cose)), user_verified);
     let attestation_val = CborValue::Map(vec![
         (
             CborValue::Text("fmt".into()),
@@ -204,6 +209,7 @@ pub fn sign_passkey_assertion(
     alg: i32,
     private_key_field: &[u8],
     client_data_hash: &[u8; 32],
+    user_verified: bool,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     // Support both raw DER bytes (native Nyx) and base64/base64url text (imported from Bitwarden).
     let pkcs8: Zeroizing<Vec<u8>> = if private_key_field.first() == Some(&0x30) {
@@ -219,7 +225,7 @@ pub fn sign_passkey_assertion(
         bail!("invalid passkey private_key format");
     };
 
-    let authenticator_data = build_authenticator_data(rp_id, None);
+    let authenticator_data = build_authenticator_data(rp_id, None, user_verified);
     let mut signed_msg = Vec::with_capacity(authenticator_data.len() + 32);
     signed_msg.extend_from_slice(&authenticator_data);
     signed_msg.extend_from_slice(client_data_hash);
@@ -277,7 +283,7 @@ mod tests {
         let client_data_hash = [0x42u8; 32];
 
         // 1. ES256 (-7)
-        let created = create_passkey(rp_id, &[ALG_ES256]).unwrap();
+        let created = create_passkey(rp_id, &[ALG_ES256], false).unwrap();
         assert_eq!(created.alg, ALG_ES256);
 
         // Verify attestation object structure & flags
@@ -308,7 +314,7 @@ mod tests {
         sec1.extend_from_slice(y);
 
         let (assert_auth_data, sig) =
-            sign_passkey_assertion(rp_id, ALG_ES256, &created.pkcs8_der, &client_data_hash)
+            sign_passkey_assertion(rp_id, ALG_ES256, &created.pkcs8_der, &client_data_hash, false)
                 .unwrap();
         // Assertion flags: UP=1, UV=0, BE=1, BS=1, AT=0 -> 0x19
         assert_eq!(assert_auth_data[32], FLAG_UP | FLAG_BE | FLAG_BS);
@@ -320,7 +326,7 @@ mod tests {
             .expect("independent aws-lc-rs verifier must accept ES256 passkey assertion");
 
         // 2. EdDSA (-8)
-        let created_ed = create_passkey(rp_id, &[ALG_EDDSA]).unwrap();
+        let created_ed = create_passkey(rp_id, &[ALG_EDDSA], true).unwrap();
         assert_eq!(created_ed.alg, ALG_EDDSA);
         let cose_ed = extract_cose_map(&created_ed.public_key_cose);
         let CborValue::Bytes(ref pk_bytes) = cose_ed[&-2] else {
@@ -328,8 +334,9 @@ mod tests {
         };
         let vk = VerifyingKey::from_bytes(&pk_bytes.as_slice().try_into().unwrap()).unwrap();
         let (ed_auth_data, ed_sig_bytes) =
-            sign_passkey_assertion(rp_id, ALG_EDDSA, &created_ed.pkcs8_der, &client_data_hash)
+            sign_passkey_assertion(rp_id, ALG_EDDSA, &created_ed.pkcs8_der, &client_data_hash, true)
                 .unwrap();
+        assert_eq!(ed_auth_data[32], FLAG_UP | FLAG_UV | FLAG_BE | FLAG_BS);
         let mut ed_msg = ed_auth_data.clone();
         ed_msg.extend_from_slice(&client_data_hash);
         let ed_sig = EdSig::from_slice(&ed_sig_bytes).unwrap();

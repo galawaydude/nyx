@@ -154,11 +154,25 @@ Invariants:
   requires constant-time vault passphrase re-verification (serialized 1-at-a-time Argon2id KDF outside the
   daemon mutex; 3 wrong guesses burn the request and 5 wrong guesses daemon-wide auto-lock the vault). Approvals
   assume `NYX_PASSPHRASE` is not exported in the interactive shell environment where agents run.
+- **Daemon-Owned Approval Prompt (`nyx-cli/src/pinentry.rs`)**: When `approval_prompt` is on, the daemon spawns
+  `pinentry` itself (Assuan over stdin/stdout, bounded 8 KiB lines, 4 KiB PIN, percent-escaped text) for each
+  queued request, one prompt at a time, and verifies the typed passphrase exactly like `ApprovalDecide`. The
+  program path comes only from the daemon's own environment (`NYX_PINENTRY`, absolute) or a fixed list of system
+  paths, never from IPC; `DaemonRequest` is `deny_unknown_fields`. The child gets a scrubbed allowlisted environment
+  (no `NYX_*`), is killed when the request resolves elsewhere, times out, or the vault locks (dropping a
+  `PendingApproval` trips its cancel flag), and a pinentry that hangs or leaves children behind cannot stall the
+  daemon. The dialog text is daemon-built from the summary plus `/proc/<pid>/exe` of the requester and its parent.
+  Anti-fatigue: a cancel denies and puts `(requester exe, parent exe)` in a 60s cooldown; 3 denials in 60s suspend
+  prompting for 60s (terminal `nyx approve` still works). A requester outside the process tree still needs the
+  passphrase, so the double-fork/`setsid` guarantee is unchanged. Safety of the prompt against same-user readers
+  relies on Yama `ptrace_scope >= 1`; `nyx approval status` warns otherwise. The gate defends against confused or
+  prompt-injected agents, not against malware with full control of the user account.
 - **Passkey Foundation (`nyx-cli/src/passkey.rs`)**: ES256 (`-7`, `aws-lc-rs`) and EdDSA (`-8`, `ed25519-dalek`)
   keys stored as PKCS#8 DER inside `FieldType::Secret` `"private_key"`, decrypted and signed strictly inside the
   daemon (never crossing IPC). Enforces origin/RP-ID suffix + PSL rules. `authenticatorData` sets `UP=1`
-  (post-approval), `BE=1`, `BS=1`, `AT=1` on create, and `UV=0` in Step 3 (relying parties requiring `UV=1` await
-  Step 4 biometrics).
+  (post-approval), `BE=1`, `BS=1`, `AT=1` on create, and `UV=1` when the approval was verified with the vault
+  passphrase (a knowledge factor checked by the authenticator, like a PIN). Every current approval path requires
+  the passphrase; a future touch-only approval (FIDO2 user presence without verification) will sign with `UV=0`.
 - **Reserved Hardware Unlock Slots**: `SealedDeviceFile` includes `#[serde(default)] extra_slots: Vec<UnlockSlot>`
   (`Fido2HmacSecret` and `Tpm2`), ignored during Step 3 unlock and ready for Step 4 platform unlockers.
 

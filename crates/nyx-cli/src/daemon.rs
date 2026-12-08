@@ -12,6 +12,7 @@
 
 use crate::clipboard::{ClipEnv, clear_clipboard_if_hash_matches};
 use crate::import::{estimate_import_item_bytes, import_item_id};
+use crate::pinentry::{PinOutcome, PinPrompt, get_pin, resolve_pinentry, sanitize_display, yama_ptrace_scope};
 use crate::proto::{
     AutoSyncTargetStatus, DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse,
     FieldHistoryEntry, FraudProofSummary, ItemDetail, ItemSummary, MemberSummary,
@@ -19,7 +20,7 @@ use crate::proto::{
 };
 use anyhow::{Context, Result};
 use nyx_broker::proc_guard::{
-    ProcId, TaintTable, is_descendant_checked, proc_exe_name, proc_id_for_pid,
+    ProcId, TaintTable, is_descendant_checked, proc_exe_name, proc_id_for_pid, read_proc_stat,
 };
 use nyx_core::fold::{SecretRef, VaultView};
 use nyx_core::frame::{
@@ -60,10 +61,11 @@ use nyx_sync::protocol::SyncStats;
 use nyx_sync::remote::{DirObjectStore, RemoteSyncReport, sync_with_remote};
 use rand_core::{OsRng, RngCore};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -77,6 +79,9 @@ const APPROVAL_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_APPROVALS: usize = 16;
 const MAX_APPROVAL_PASSPHRASE_ATTEMPTS: u8 = 3;
 const MAX_APPROVAL_FAILS_BEFORE_LOCK: u8 = 5;
+const PROMPT_DENY_COOLDOWN: Duration = Duration::from_secs(60);
+const PROMPT_DENY_BURST: usize = 3;
+const PROMPT_SUSPEND: Duration = Duration::from_secs(60);
 const MAX_IMPORT_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const AUTO_SYNC_WRITE_DEBOUNCE: Duration = Duration::from_secs(10);
 const AUTO_SYNC_BACKOFF_MIN_SECS: u64 = 30;
@@ -131,13 +136,92 @@ struct ArmedClipboard {
     cancel: Arc<Notify>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalOutcome {
+    Denied,
+    Approved { user_verified: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ApprovalGrant {
+    user_verified: bool,
+}
+
 struct PendingApproval {
     summary: String,
     requester_pid: u32,
     requester_proc: ProcId,
+    cooldown_key: String,
     created: Instant,
     failed_attempts: u8,
-    tx: oneshot::Sender<bool>,
+    tx: Option<oneshot::Sender<ApprovalOutcome>>,
+    prompt_cancel: Arc<AtomicBool>,
+}
+
+impl PendingApproval {
+    fn resolve(mut self, outcome: ApprovalOutcome) {
+        if let Some(tx) = self.tx.take() {
+            tx.send(outcome).ok();
+        }
+    }
+}
+
+impl Drop for PendingApproval {
+    fn drop(&mut self) {
+        self.prompt_cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+struct PromptState {
+    program: Option<PathBuf>,
+    sem: Arc<tokio::sync::Semaphore>,
+    cooldown: HashMap<String, Instant>,
+    recent_denies: VecDeque<Instant>,
+    suspended_until: Option<Instant>,
+}
+
+impl PromptState {
+    fn new(program: Option<PathBuf>) -> Self {
+        Self {
+            program,
+            sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            cooldown: HashMap::new(),
+            recent_denies: VecDeque::new(),
+            suspended_until: None,
+        }
+    }
+
+    fn in_cooldown(&mut self, key: &str, now: Instant) -> bool {
+        self.cooldown.retain(|_, t| now.saturating_duration_since(*t) < PROMPT_DENY_COOLDOWN);
+        self.cooldown.contains_key(key)
+    }
+
+    fn is_suspended(&mut self, now: Instant) -> bool {
+        match self.suspended_until {
+            Some(t) if now < t => true,
+            Some(_) => {
+                self.suspended_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_deny(&mut self, key: &str, now: Instant) {
+        self.cooldown.insert(key.to_string(), now);
+        self.recent_denies.push_back(now);
+        while self
+            .recent_denies
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= PROMPT_DENY_COOLDOWN)
+        {
+            self.recent_denies.pop_front();
+        }
+        if self.recent_denies.len() >= PROMPT_DENY_BURST {
+            self.suspended_until = Some(now + PROMPT_SUSPEND);
+            self.recent_denies.clear();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -187,6 +271,7 @@ struct DaemonInner {
     clipboard_seq: u64,
     pending_approvals: BTreeMap<String, PendingApproval>,
     approval_kdf_sem: Arc<tokio::sync::Semaphore>,
+    prompt: PromptState,
 }
 
 impl DaemonInner {
@@ -704,6 +789,7 @@ pub async fn run_daemon(
         clipboard_seq: 0,
         pending_approvals: BTreeMap::new(),
         approval_kdf_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        prompt: PromptState::new(resolve_pinentry()),
     }));
     let shutdown = Arc::new(Notify::new());
 
@@ -1660,7 +1746,7 @@ async fn dispatch_request(
                     let Some(pending) = inner.pending_approvals.remove(&id) else {
                         return err_resp("not-found", "approval request not found or expired");
                     };
-                    pending.tx.send(false).ok();
+                    pending.resolve(ApprovalOutcome::Denied);
                     Err(DaemonResponse::Ok {
                         message: Some(format!("denied {id}")),
                     })
@@ -2589,13 +2675,14 @@ async fn dispatch_request(
                 inner
                     .pending_approvals
                     .retain(|_, p| p.created.elapsed() <= APPROVAL_TTL);
-                let Some(pending) = inner.pending_approvals.get_mut(&id) else {
+                let Some(pending) = inner.pending_approvals.get(&id) else {
                     return err_resp("not-found", "approval request not found or expired");
                 };
-                if caller_pid == pending.requester_pid {
+                let (requester_pid, requester_proc) = (pending.requester_pid, pending.requester_proc);
+                if caller_pid == requester_pid {
                     return err_resp("forbidden", "requester cannot approve its own request");
                 }
-                match is_descendant_checked(caller_pid, pending.requester_proc) {
+                match is_descendant_checked(caller_pid, requester_proc) {
                     Some(false) => {}
                     _ => {
                         return err_resp(
@@ -2604,63 +2691,27 @@ async fn dispatch_request(
                         );
                     }
                 }
-                if !verified {
-                    pending.failed_attempts = pending.failed_attempts.saturating_add(1);
-                    let burned = pending.failed_attempts >= MAX_APPROVAL_PASSPHRASE_ATTEMPTS;
-                    if burned
-                        && let Some(p) = inner.pending_approvals.remove(&id)
-                    {
-                        p.tx.send(false).ok();
+                match apply_approval_passphrase(&mut inner, &id, verified, Some(caller_pid)) {
+                    PassphraseVerdict::Approved => DaemonResponse::Ok {
+                        message: Some(format!("approved {id}")),
+                    },
+                    PassphraseVerdict::Gone => {
+                        err_resp("not-found", "approval request not found or expired")
                     }
-                    let daemon_fails = if let Some(ref mut s) = inner.session {
-                        s.approval_fail_count = s.approval_fail_count.saturating_add(1);
-                        s.approval_fail_count
-                    } else {
-                        MAX_APPROVAL_FAILS_BEFORE_LOCK
-                    };
-                    if daemon_fails >= MAX_APPROVAL_FAILS_BEFORE_LOCK {
-                        inner.log_activity(
-                            ActivityKind::Lock,
-                            Some(caller_pid),
-                            None,
-                            "approvals",
-                            "auto-locked after repeated wrong approval passphrases",
-                            "locked",
-                        );
-                        lock_handles = Some(inner.clear_unlocked_state());
+                    PassphraseVerdict::Wrong { burned } => err_resp(
+                        "unauthorized",
+                        if burned {
+                            "invalid vault passphrase; approval request denied after too many attempts"
+                        } else {
+                            "invalid vault passphrase"
+                        },
+                    ),
+                    PassphraseVerdict::Locked(h) => {
+                        lock_handles = Some(h);
                         err_resp(
                             "locked",
                             "vault locked after too many failed approval passphrase attempts",
                         )
-                    } else {
-                        err_resp(
-                            "unauthorized",
-                            if burned {
-                                "invalid vault passphrase; approval request denied after too many attempts"
-                            } else {
-                                "invalid vault passphrase"
-                            },
-                        )
-                    }
-                } else {
-                    if let Some(ref mut s) = inner.session {
-                        s.approval_fail_count = 0;
-                    }
-                    let Some(pending) = inner.pending_approvals.remove(&id) else {
-                        return err_resp("not-found", "approval request not found or expired");
-                    };
-                    let summary = pending.summary.clone();
-                    pending.tx.send(true).ok();
-                    inner.log_activity(
-                        ActivityKind::ResolveRead,
-                        Some(caller_pid),
-                        None,
-                        &summary,
-                        format!("approved {id}"),
-                        "ok",
-                    );
-                    DaemonResponse::Ok {
-                        message: Some(format!("approved {id}")),
                     }
                 }
             };
@@ -2699,11 +2750,11 @@ async fn dispatch_request(
         } => {
             // Daemon builds the approval summary strictly from validated rp_id (never freeform text).
             let summary = format!("passkey create {rp_id}");
-            if let Err(r) =
-                await_daemon_approval(state, summary, caller_pid, requester_proc).await
-            {
-                return r;
-            }
+            let grant =
+                match await_daemon_approval(state, summary, caller_pid, requester_proc).await {
+                    Ok(g) => g,
+                    Err(r) => return r,
+                };
 
             let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
             let (_, _, view) = match inner.load_vault(vid) {
@@ -2732,7 +2783,7 @@ async fn dispatch_request(
                 }
             }
 
-            let created = match crate::passkey::create_passkey(&rp_id, &algs) {
+            let created = match crate::passkey::create_passkey(&rp_id, &algs, grant.user_verified) {
                 Ok(c) => c,
                 Err(e) => return err_resp("passkey-error", &e.to_string()),
             };
@@ -2787,11 +2838,11 @@ async fn dispatch_request(
             requester_proc,
         } => {
             let summary = format!("passkey get {rp_id}");
-            if let Err(r) =
-                await_daemon_approval(state, summary, caller_pid, requester_proc).await
-            {
-                return r;
-            }
+            let grant =
+                match await_daemon_approval(state, summary, caller_pid, requester_proc).await {
+                    Ok(g) => g,
+                    Err(r) => return r,
+                };
 
             let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
             let vids: Vec<VaultId> = match inner.session {
@@ -2867,6 +2918,7 @@ async fn dispatch_request(
                 alg,
                 &pk_bytes,
                 &client_data_hash,
+                grant.user_verified,
             ) {
                 Ok(pair) => pair,
                 Err(e) => return err_resp("passkey-error", &e.to_string()),
@@ -4450,6 +4502,7 @@ fn dispatch_sync_request(
         DaemonRequest::ApprovalPolicy {
             approve_mcp,
             approve_tainted,
+            prompt,
         } => {
             let Some(ref s) = inner.session else {
                 return err_resp("locked", "vault is locked");
@@ -4461,11 +4514,29 @@ fn dispatch_sync_request(
             if let Some(t) = approve_tainted {
                 staged.approve_tainted = t;
             }
-            let msg = format!(
-                "approval policy updated (approve_mcp={}, approve_tainted={})",
-                staged.approve_mcp, staged.approve_tainted
+            if let Some(p) = prompt {
+                staged.approval_prompt = p;
+            }
+            let changed = staged.approve_mcp != s.state.approve_mcp
+                || staged.approve_tainted != s.state.approve_tainted
+                || staged.approval_prompt != s.state.approval_prompt;
+            let prompt_desc = match (staged.approval_prompt, inner.prompt.program.as_ref()) {
+                (false, _) => "off".to_string(),
+                (true, Some(p)) => format!("on ({})", p.display()),
+                (true, None) => {
+                    "on, but no pinentry was found; install pinentry or set NYX_PINENTRY in the daemon environment".to_string()
+                }
+            };
+            let mut msg = format!(
+                "approval policy: approve_mcp={}, approve_tainted={}, prompt={}",
+                staged.approve_mcp, staged.approve_tainted, prompt_desc
             );
-            if let Err(r) = inner.save_staged_state(staged) {
+            if staged.approval_prompt && yama_ptrace_scope() == Some(0) {
+                msg.push_str(
+                    "\nwarning: kernel.yama.ptrace_scope=0 lets any process of this user read the approval prompt's memory; set it to 1 or higher",
+                );
+            }
+            if changed && let Err(r) = inner.save_staged_state(staged) {
                 return r;
             }
             DaemonResponse::Ok { message: Some(msg) }
@@ -4992,42 +5063,171 @@ pub fn today_ymd() -> String {
     format!("{yr:04}-{mo:02}-{d:02}")
 }
 
+enum PassphraseVerdict {
+    Approved,
+    Wrong { burned: bool },
+    Locked(NetHandles),
+    Gone,
+}
+
+fn apply_approval_passphrase(
+    inner: &mut DaemonInner,
+    id: &str,
+    verified: bool,
+    actor_pid: Option<u32>,
+) -> PassphraseVerdict {
+    if !inner.pending_approvals.contains_key(id) {
+        return PassphraseVerdict::Gone;
+    }
+    if verified {
+        if let Some(ref mut s) = inner.session {
+            s.approval_fail_count = 0;
+        }
+        let Some(pending) = inner.pending_approvals.remove(id) else {
+            return PassphraseVerdict::Gone;
+        };
+        let summary = pending.summary.clone();
+        pending.resolve(ApprovalOutcome::Approved {
+            user_verified: true,
+        });
+        inner.log_activity(
+            ActivityKind::ResolveRead,
+            actor_pid,
+            None,
+            &summary,
+            format!("approved {id}"),
+            "ok",
+        );
+        return PassphraseVerdict::Approved;
+    }
+    let burned = match inner.pending_approvals.get_mut(id) {
+        Some(p) => {
+            p.failed_attempts = p.failed_attempts.saturating_add(1);
+            p.failed_attempts >= MAX_APPROVAL_PASSPHRASE_ATTEMPTS
+        }
+        None => true,
+    };
+    if burned && let Some(p) = inner.pending_approvals.remove(id) {
+        p.resolve(ApprovalOutcome::Denied);
+    }
+    let daemon_fails = match inner.session {
+        Some(ref mut s) => {
+            s.approval_fail_count = s.approval_fail_count.saturating_add(1);
+            s.approval_fail_count
+        }
+        None => MAX_APPROVAL_FAILS_BEFORE_LOCK,
+    };
+    if daemon_fails >= MAX_APPROVAL_FAILS_BEFORE_LOCK {
+        inner.log_activity(
+            ActivityKind::Lock,
+            actor_pid,
+            None,
+            "approvals",
+            "auto-locked after repeated wrong approval passphrases",
+            "locked",
+        );
+        return PassphraseVerdict::Locked(inner.clear_unlocked_state());
+    }
+    PassphraseVerdict::Wrong { burned }
+}
+
+fn exe_path_of(pid: u32) -> String {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| sanitize_display(&p.to_string_lossy(), 160))
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+fn describe_requester(pid: u32) -> (String, String) {
+    let exe = exe_path_of(pid);
+    let (parent_desc, parent_exe) = match read_proc_stat(pid) {
+        Some((ppid, _)) if ppid > 0 => {
+            let pexe = exe_path_of(ppid);
+            (format!("{pexe} (pid {ppid})"), pexe)
+        }
+        _ => ("unknown".to_string(), "unknown".to_string()),
+    };
+    (
+        format!("{exe} (pid {pid}), parent {parent_desc}"),
+        format!("{exe}\u{0}{parent_exe}"),
+    )
+}
+
+fn approval_prompt_description(summary: &str, requester: &str) -> String {
+    format!(
+        "Nyx approval request\n\n{}\n\nRequested by: {}\n\nEnter your vault passphrase to approve, or cancel to deny.",
+        sanitize_display(summary, 300),
+        requester
+    )
+}
+
 async fn await_daemon_approval(
     state: &Arc<Mutex<DaemonInner>>,
     summary: String,
     requester_pid: u32,
     requester_proc: ProcId,
-) -> std::result::Result<(), DaemonResponse> {
+) -> std::result::Result<ApprovalGrant, DaemonResponse> {
     let mut id_bytes = [0u8; 16];
     OsRng.fill_bytes(&mut id_bytes);
     let id = hex::encode(id_bytes);
+    let (requester_desc, cooldown_key) = describe_requester(requester_pid);
     let (tx, rx) = oneshot::channel();
-    {
+    let prompt_cancel = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + APPROVAL_TTL;
+    let prompt_plan = {
         let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.session.is_none() {
+        let Some(ref s) = inner.session else {
             return Err(err_resp("locked", "vault is locked"));
-        }
+        };
+        let prompt_enabled = s.state.approval_prompt;
         inner
             .pending_approvals
             .retain(|_, p| p.created.elapsed() <= APPROVAL_TTL);
         if inner.pending_approvals.len() >= MAX_PENDING_APPROVALS {
             return Err(err_resp("busy", "too many pending approval requests"));
         }
+        let now = Instant::now();
+        let mut plan = None;
+        if prompt_enabled && let Some(program) = inner.prompt.program.clone() {
+            if inner.prompt.in_cooldown(&cooldown_key, now) {
+                return Err(err_resp(
+                    "approval-denied",
+                    "a recent request from this requester was denied; retry later",
+                ));
+            }
+            if !inner.prompt.is_suspended(now) {
+                plan = Some(program);
+            }
+        }
         inner.pending_approvals.insert(
             id.clone(),
             PendingApproval {
-                summary,
+                summary: summary.clone(),
                 requester_pid,
                 requester_proc,
-                created: Instant::now(),
+                cooldown_key,
+                created: now,
                 failed_attempts: 0,
-                tx,
+                tx: Some(tx),
+                prompt_cancel: Arc::clone(&prompt_cancel),
             },
         );
+        plan
+    };
+
+    if let Some(program) = prompt_plan {
+        let description = approval_prompt_description(&summary, &requester_desc);
+        tokio::spawn(run_approval_prompt(
+            Arc::clone(state),
+            id.clone(),
+            program,
+            description,
+            deadline,
+            prompt_cancel,
+        ));
     }
 
-    match tokio::time::timeout(APPROVAL_TTL, rx).await {
-        Ok(Ok(true)) => Ok(()),
+    match tokio::time::timeout_at(deadline.into(), rx).await {
+        Ok(Ok(ApprovalOutcome::Approved { user_verified })) => Ok(ApprovalGrant { user_verified }),
         _ => {
             let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
             inner.pending_approvals.remove(&id);
@@ -5035,6 +5235,119 @@ async fn await_daemon_approval(
                 "approval-denied",
                 "request denied or approval timed out",
             ))
+        }
+    }
+}
+
+async fn run_approval_prompt(
+    state: Arc<Mutex<DaemonInner>>,
+    id: String,
+    program: PathBuf,
+    description: String,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+) {
+    let sem = {
+        let inner = state.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&inner.prompt.sem)
+    };
+    let Ok(Ok(_prompt_permit)) = tokio::time::timeout_at(deadline.into(), sem.acquire_owned()).await
+    else {
+        return;
+    };
+    let mut error_text: Option<&'static str> = None;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let (slot, expected_root) = {
+            let inner = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.pending_approvals.contains_key(&id) {
+                return;
+            }
+            let Some(ref s) = inner.session else {
+                return;
+            };
+            (
+                s.passphrase_slot.clone(),
+                Zeroizing::new(*s.device_root.as_bytes()),
+            )
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_secs(1) {
+            return;
+        }
+        let prog = program.clone();
+        let desc = description.clone();
+        let cancel_bg = Arc::clone(&cancel);
+        let outcome = tokio::task::spawn_blocking(move || {
+            get_pin(
+                &prog,
+                &PinPrompt {
+                    title: "Nyx approval",
+                    description: &desc,
+                    prompt: "Passphrase:",
+                    ok: "Approve",
+                    cancel: "Deny",
+                    error: error_text,
+                },
+                remaining,
+                &cancel_bg,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| PinOutcome::Failed("prompt task panicked".into()));
+        match outcome {
+            PinOutcome::Failed(_) => return,
+            PinOutcome::Cancelled => {
+                let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = inner.pending_approvals.remove(&id) {
+                    let key = p.cooldown_key.clone();
+                    let summary = p.summary.clone();
+                    p.resolve(ApprovalOutcome::Denied);
+                    inner.prompt.record_deny(&key, Instant::now());
+                    inner.log_activity(
+                        ActivityKind::ResolveRead,
+                        None,
+                        None,
+                        &summary,
+                        format!("denied {id} via prompt"),
+                        "denied",
+                    );
+                }
+                return;
+            }
+            PinOutcome::Pin(pw) => {
+                let kdf_sem = {
+                    let inner = state.lock().unwrap_or_else(|e| e.into_inner());
+                    Arc::clone(&inner.approval_kdf_sem)
+                };
+                let Ok(_kdf_permit) = kdf_sem.acquire_owned().await else {
+                    return;
+                };
+                let verified = tokio::task::spawn_blocking(move || {
+                    verify_passphrase_slot(&slot, &expected_root, pw.as_bytes())
+                })
+                .await
+                .unwrap_or(false);
+                let verdict = {
+                    let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner.session.is_none() {
+                        return;
+                    }
+                    apply_approval_passphrase(&mut inner, &id, verified, None)
+                };
+                match verdict {
+                    PassphraseVerdict::Wrong { burned: false } => {
+                        error_text = Some("Wrong passphrase");
+                    }
+                    PassphraseVerdict::Locked(h) => {
+                        h.shutdown_all();
+                        return;
+                    }
+                    _ => return,
+                }
+            }
         }
     }
 }
@@ -5484,4 +5797,68 @@ fn record_auto_sync_failure(tracker: &AutoSyncTracker, label: &str, err: String)
     entry.backoff_secs = next_backoff;
     entry.last_err = Some(err);
     entry.next_attempt_unix = Some(now_unix().saturating_add(delay));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_cooldown_is_per_requester_and_expires() {
+        let mut p = PromptState::new(None);
+        let t0 = Instant::now();
+        p.record_deny("agent\0python", t0);
+        assert!(p.in_cooldown("agent\0python", t0 + Duration::from_secs(10)));
+        assert!(!p.in_cooldown("nyx\0firefox", t0 + Duration::from_secs(10)));
+        assert!(!p.in_cooldown("agent\0python", t0 + PROMPT_DENY_COOLDOWN + Duration::from_secs(1)));
+        assert!(!p.is_suspended(t0));
+    }
+
+    #[test]
+    fn prompt_deny_burst_suspends_prompting_then_recovers() {
+        let mut p = PromptState::new(None);
+        let t0 = Instant::now();
+        p.record_deny("a\0x", t0);
+        p.record_deny("b\0y", t0 + Duration::from_secs(1));
+        assert!(!p.is_suspended(t0 + Duration::from_secs(1)));
+        p.record_deny("c\0z", t0 + Duration::from_secs(2));
+        assert!(p.is_suspended(t0 + Duration::from_secs(3)));
+        assert!(!p.is_suspended(t0 + Duration::from_secs(2) + PROMPT_SUSPEND + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn spaced_denies_do_not_suspend() {
+        let mut p = PromptState::new(None);
+        let t0 = Instant::now();
+        p.record_deny("a\0x", t0);
+        p.record_deny("b\0y", t0 + PROMPT_DENY_COOLDOWN + Duration::from_secs(1));
+        p.record_deny("c\0z", t0 + PROMPT_DENY_COOLDOWN * 2 + Duration::from_secs(2));
+        assert!(!p.is_suspended(t0 + PROMPT_DENY_COOLDOWN * 2 + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn dropping_pending_approval_cancels_its_prompt() {
+        let (tx, rx) = oneshot::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let pending = PendingApproval {
+            summary: "s".into(),
+            requester_pid: 1,
+            requester_proc: ProcId { pid: 1, start_time: 0 },
+            cooldown_key: "k".into(),
+            created: Instant::now(),
+            failed_attempts: 0,
+            tx: Some(tx),
+            prompt_cancel: Arc::clone(&flag),
+        };
+        drop(pending);
+        assert!(flag.load(Ordering::SeqCst));
+        drop(rx);
+    }
+
+    #[test]
+    fn prompt_description_strips_control_characters() {
+        let d = approval_prompt_description("passkey get evil.com\u{1b}[2J", "x");
+        assert!(!d.contains('\u{1b}'));
+        assert!(d.contains("passkey get evil.com"));
+    }
 }

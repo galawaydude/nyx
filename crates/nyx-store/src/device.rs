@@ -218,6 +218,8 @@ pub struct DeviceStatePayload {
     /// Allow tainted callers to request interactive approval for `ResolveRefs` (default: false).
     #[serde(default)]
     pub approve_tainted: bool,
+    #[serde(default)]
+    pub approval_prompt: bool,
 }
 
 pub struct DeviceStore {
@@ -297,6 +299,7 @@ impl DeviceStore {
             auto_sync: AutoSyncConfig::default(),
             approve_mcp: true,
             approve_tainted: false,
+            approval_prompt: false,
         };
         let passphrase_slot =
             seal_with_passphrase(passphrase, ROOT_AAD, device_root.as_bytes(), argon2)?;
