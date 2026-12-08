@@ -1,0 +1,49 @@
+name: arch-package
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "extensions/browser/**"
+      - "dist/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/arch-package.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arch-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed base-devel git rust cmake
+      - uses: actions/checkout@v5
+      - name: Build package
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          version="$(sed -n 's/^pkgver=//p' dist/arch/PKGBUILD)"
+          useradd -m builder
+          mkdir -p /build
+          git archive --prefix="nyx-$version/" -o "/build/nyx-$version.tar.gz" HEAD
+          sed "s|^source=.*|source=(\"nyx-$version.tar.gz\")|" dist/arch/PKGBUILD > /build/PKGBUILD
+          chown -R builder /build
+          cd /build
+          su builder -c "makepkg -f --nocheck --noconfirm"
+          ls -la /build/*.pkg.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nyx-arch-package
+          path: |
+            /build/nyx-*-x86_64.pkg.tar.zst
+            !/build/nyx-debug-*
+          retention-days: 14
+          if-no-files-found: error
