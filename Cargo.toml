@@ -11,6 +11,7 @@ members = [
     "crates/nyx-send",
     "crates/nyx-remote-server",
     "crates/nyx-cli",
+    "crates/nyx-desktop",
 ]
 
 [workspace.package]

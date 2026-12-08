@@ -4,7 +4,7 @@ A decentralized password manager and zero-trust secret broker, written in Rust.
 
 No accounts, no central servers. Vaults use post-quantum hybrid encryption (`ML-KEM-768 + X25519`), signed causal DAGs, crash-safe append-only storage, mutual-auth TLS 1.3 (`X25519MLKEM768` + RFC 7250 raw public keys) sync/pairing, and a local broker for running commands and AI agents without exposing raw secrets.
 
-> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; daemon-owned approval prompt, browser native messaging host and MV3 extension, KeePass/1Password/browser importers, S3-compatible remotes; Desktop UI next).
+> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; daemon-owned approval prompt, browser native messaging host and MV3 extension, KeePass/1Password/browser importers, S3-compatible remotes, Linux desktop app with tray; Windows and macOS desktop next).
 
 ## Quick Start
 
@@ -35,6 +35,17 @@ nyx run --broker --tls \
 # Metadata-only MCP server for AI agents
 nyx mcp
 ```
+
+## Desktop App (Linux)
+
+`nyx-desktop` is a windowed app with a tray icon, for people who'd rather not use the terminal:
+
+- First run: create a new vault (with recovery words), or add this computer to an existing Nyx by pasting a pairing code from another device.
+- Unlock, search, view, copy (clipboard clears after 30 seconds), add, edit and delete logins and notes, with a password generator and live one-time codes.
+- Devices (pair a new computer), Sync (sync now, auto-sync), Browsers (connect Firefox, Chrome, Chromium, Brave) and approval prompts.
+- The tray shows whether Nyx is locked and offers Open, Lock and Quit. Closing the window keeps Nyx in the tray. Settings → "Start Nyx when I log in" starts it hidden.
+
+It starts the `nyx` daemon on its own (the `nyx` binary next to it, or the one on `PATH`). `nyx-desktop --data-dir <dir>` uses another data directory.
 
 ## Import
 

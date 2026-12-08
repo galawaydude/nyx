@@ -5,9 +5,12 @@ pkgdesc="Post-quantum, local-first password manager"
 arch=('x86_64' 'aarch64')
 url="https://github.com/galawaydude/nyx"
 license=('MIT OR Apache-2.0')
-depends=('gcc-libs' 'glibc')
+depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland' 'hicolor-icon-theme')
 makedepends=('cargo' 'cmake')
-optdepends=('pinentry: daemon-owned approval prompts')
+optdepends=('pinentry: daemon-owned approval prompts'
+            'vulkan-icd-loader: GPU rendering for the desktop app'
+            'libx11: desktop app on X11'
+            'libxcursor: desktop app on X11')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
@@ -22,7 +25,7 @@ build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --frozen --release -p nyx-cli -p nyx-remote-server
+  cargo build --frozen --release -p nyx-cli -p nyx-remote-server -p nyx-desktop
 }
 
 check() {
@@ -35,6 +38,11 @@ package() {
   cd "$pkgname-$pkgver"
   install -Dm755 target/release/nyx "$pkgdir/usr/bin/nyx"
   install -Dm755 target/release/nyx-remote-server "$pkgdir/usr/bin/nyx-remote-server"
+  install -Dm755 target/release/nyx-desktop "$pkgdir/usr/bin/nyx-desktop"
+  install -Dm644 dist/linux/nyx-desktop.desktop "$pkgdir/usr/share/applications/nyx-desktop.desktop"
+  for size in 16 32 48 128; do
+    install -Dm644 "extensions/browser/icons/icon-$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/nyx.png"
+  done
   install -Dm644 dist/systemd/nyx-daemon.service "$pkgdir/usr/lib/systemd/user/nyx-daemon.service"
   install -Dm644 dist/completions/nyx.bash "$pkgdir/usr/share/bash-completion/completions/nyx"
   install -Dm644 dist/completions/_nyx "$pkgdir/usr/share/zsh/site-functions/_nyx"

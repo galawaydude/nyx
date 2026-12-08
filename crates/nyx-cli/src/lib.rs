@@ -9,5 +9,6 @@ pub mod native_host;
 pub mod passkey;
 pub mod pinentry;
 pub mod proto;
+pub mod setup;
 
 pub use daemon::send_daemon_request;

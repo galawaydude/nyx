@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nyx
+GenericName=Password Manager
+Comment=Post-quantum, local-first password manager
+Exec=nyx-desktop
+Icon=nyx
+Terminal=false
+Categories=Utility;Security;
+Keywords=password;passkey;vault;secret;
+StartupWMClass=nyx-desktop

@@ -16,7 +16,6 @@ use nyx_cli::import::{
 };
 use nyx_cli::{daemon, mcp, proto, send_daemon_request};
 use nyx_core::fold::SecretRef;
-use nyx_core::frame::SignedFrame;
 use nyx_core::health::{FindingKind, generate_password};
 use nyx_crypto::kdf::Argon2Config;
 use nyx_crypto::keys::RecoveryRoot;
@@ -28,7 +27,6 @@ use nyx_send::{
     create_reverse_request, fulfill_reverse_request, open_bundle, open_reverse_submission,
 };
 use nyx_store::device::DeviceStore;
-use nyx_store::vault_store::VaultStore;
 use proto::{DaemonRequest, DaemonResponse};
 use rand_core::{OsRng, RngCore};
 use std::collections::BTreeMap;
@@ -552,16 +550,7 @@ enum RecoveryCmd {
 }
 
 fn default_data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("NYX_DATA_DIR")
-        && !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.is_empty() {
-            return PathBuf::from(xdg).join("nyx");
-        }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".local/share/nyx")
+    nyx_cli::setup::default_data_dir()
 }
 
 fn read_secret_line(prompt: &str) -> Result<Zeroizing<String>> {
@@ -632,44 +621,27 @@ async fn main() -> Result<()> {
             shamir,
             fast_kdf,
         } => {
-            let ds = DeviceStore::new(&data_dir)?;
-            if ds.is_initialized() {
+            if DeviceStore::new(&data_dir)?.is_initialized() {
                 bail!(
                     "nyx device is already initialized at {}",
                     data_dir.display()
                 );
             }
             let pw = read_passphrase(passphrase_stdin, "Create master passphrase: ")?;
-            if pw.len() < 8 {
-                bail!("passphrase must be at least 8 characters");
-            }
             let kdf = if fast_kdf {
                 Argon2Config::fast_for_tests()
             } else {
                 Argon2Config::default()
             };
-            let (root, identity, mut state) = ds.init(device.clone(), pw.as_bytes(), kdf)?;
+            let done = nyx_cli::setup::init_device(&data_dir, &device, Some(&vault), pw.as_bytes(), kdf)?;
+            let created = done.vault.context("vault was not created")?;
+            let rec = created.recovery_root;
 
-            let rec = RecoveryRoot::generate();
-            let mnemonic = rec.to_mnemonic()?;
-            let (create, vid, _) =
-                SignedFrame::create_vault(&identity, &rec, vault.clone(), device.clone())?;
-            let vs = VaultStore::open(&data_dir, vid)?;
-            vs.append_member_frame(&create)?;
-
-            state.default_vault = Some(vid);
-            state.vault_names.insert(vid, vault.clone());
-            let (_, _, _, generation, slot) = ds.unlock(pw.as_bytes())?;
-            ds.save_state(generation, slot, &root, &state)?;
-
-            println!(
-                "Initialized Nyx device '{device}' ({})",
-                identity.sign_id().short_hex()
-            );
-            println!("Created hybrid PQ vault '{vault}' ({})", vid.short_hex());
+            println!("Initialized Nyx device '{device}' ({})", done.device_short_id);
+            println!("Created hybrid PQ vault '{vault}' ({})", created.short_id);
             println!(
                 "\n24-WORD RECOVERY KIT (store offline; never transmitted):\n  {}",
-                *mnemonic
+                *created.mnemonic
             );
 
             if let Some(spec) = shamir {

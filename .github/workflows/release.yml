@@ -32,13 +32,13 @@ jobs:
             exit 1
           fi
       - name: Build
-        run: cargo build --release --locked -p nyx-cli -p nyx-remote-server
+        run: cargo build --release --locked -p nyx-cli -p nyx-remote-server -p nyx-desktop
       - name: Archive
         run: |
           name="nyx-${GITHUB_REF_NAME}-${{ matrix.arch }}-linux"
           mkdir -p "$name/bin" "$name/share/nyx"
-          cp target/release/nyx target/release/nyx-remote-server "$name/bin/"
-          cp -r dist/completions dist/systemd "$name/share/nyx/"
+          cp target/release/nyx target/release/nyx-remote-server target/release/nyx-desktop "$name/bin/"
+          cp -r dist/completions dist/systemd dist/linux "$name/share/nyx/"
           cp -r extensions/browser "$name/share/nyx/browser-extension"
           rm -rf "$name/share/nyx/browser-extension/test"
           cp README.md LICENSE-MIT LICENSE-APACHE docs/ARCHITECTURE.md "$name/"

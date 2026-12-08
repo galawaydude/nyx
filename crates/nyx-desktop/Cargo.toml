@@ -1,0 +1,25 @@
+[package]
+name = "nyx-desktop"
+description = "Desktop app for the Nyx password manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/galawaydude/nyx"
+
+[[bin]]
+name = "nyx-desktop"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+iced = { version = "0.14", features = ["tokio", "svg"] }
+ksni = "0.3"
+nyx-cli = { path = "../nyx-cli" }
+nyx-core = { path = "../nyx-core" }
+nyx-crypto = { path = "../nyx-crypto" }
+png = "0.17"
+tokio.workspace = true
+zeroize.workspace = true
