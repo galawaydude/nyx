@@ -2635,6 +2635,190 @@ fn e2e_large_import_chunks_cleanly_under_ipc_limit_and_hibp_override_not_in_ipc(
 }
 
 #[test]
+fn e2e_approval_daemon_wide_fail_limit_locks_vault_and_caps_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Pending approval queue cap: 16 requests park, 17th returns `busy` immediately!
+    rt.block_on(async {
+        let mut parked = Vec::new();
+        for _ in 0..16 {
+            let d = dir.clone();
+            parked.push(tokio::spawn(async move {
+                send_daemon_request(
+                    &d,
+                    &DaemonRequest::PasskeyCreate {
+                        vault: Some("main".into()),
+                        origin: "https://example.com".into(),
+                        rp_id: "example.com".into(),
+                        rp_name: "Ex".into(),
+                        user_handle: "dQ".into(),
+                        user_name: "u".into(),
+                        client_data_hash: [0u8; 32],
+                        algs: vec![-7],
+                        exclude_ids: vec![],
+                    },
+                    false,
+                )
+                .await
+            }));
+        }
+        for _ in 0..60 {
+            if let Ok(DaemonResponse::Approvals { pending }) =
+                send_daemon_request(&dir, &DaemonRequest::ApprovalList, false).await
+                && pending.len() == 16
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let resp_17 = send_daemon_request(
+            &dir,
+            &DaemonRequest::PasskeyCreate {
+                vault: Some("main".into()),
+                origin: "https://example.com".into(),
+                rp_id: "example.com".into(),
+                rp_name: "Ex".into(),
+                user_handle: "dQ".into(),
+                user_name: "u".into(),
+                client_data_hash: [0u8; 32],
+                algs: vec![-7],
+                exclude_ids: vec![],
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(resp_17, DaemonResponse::Error { ref code, .. } if code == "busy"),
+            "17th pending approval must be rejected with busy, got {resp_17:?}"
+        );
+        // Clean up by aborting the 16 parked tasks and relocking/unlocking cleanly.
+        for t in parked {
+            t.abort();
+        }
+    });
+
+    run_nyx_ok(&dir, &["lock"], None, &[]);
+    run_nyx_ok(
+        &dir,
+        &["unlock", "--passphrase-stdin"],
+        Some(&format!("{TEST_PASSPHRASE}\n")),
+        &[],
+    );
+
+    // 2. Daemon-wide failure counter: 3 wrong guesses on child #1 + 2 wrong guesses on child #2
+    //    = 5 total wrong guesses -> daemon automatically locks the vault!
+    let spawn_requester = |tag: &str| {
+        let out_file = tmp.path().join(format!("pk_{tag}.json"));
+        Command::new(nyx_bin_test_exe())
+            .arg("--exact")
+            .arg("passkey_requester_helper")
+            .arg("--nocapture")
+            .env("NYX_PK_HELPER_DIR", &dir)
+            .env("NYX_PK_HELPER_OUT", &out_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn passkey_requester_helper")
+    };
+
+    let mut c1 = spawn_requester("c1");
+    rt.block_on(async {
+        let mut id1 = None;
+        for _ in 0..80 {
+            if let Ok(DaemonResponse::Approvals { pending }) =
+                send_daemon_request(&dir, &DaemonRequest::ApprovalList, false).await
+                && let Some(first) = pending.first()
+            {
+                id1 = Some(first.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let id1 = id1.expect("child 1 approval queued");
+        for _ in 0..3 {
+            let r = send_daemon_request(
+                &dir,
+                &DaemonRequest::ApprovalDecide {
+                    id: id1.clone(),
+                    allow: true,
+                    passphrase: Some(Zeroizing::new("wrong-guess".into())),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(r, DaemonResponse::Error { ref code, .. } if code == "unauthorized"));
+        }
+    });
+    drop(c1.wait());
+
+    let mut c2 = spawn_requester("c2");
+    rt.block_on(async {
+        let mut id2 = None;
+        for _ in 0..80 {
+            if let Ok(DaemonResponse::Approvals { pending }) =
+                send_daemon_request(&dir, &DaemonRequest::ApprovalList, false).await
+                && let Some(first) = pending.first()
+            {
+                id2 = Some(first.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let id2 = id2.expect("child 2 approval queued");
+        // 4th daemon-wide wrong guess -> unauthorized
+        let r4 = send_daemon_request(
+            &dir,
+            &DaemonRequest::ApprovalDecide {
+                id: id2.clone(),
+                allow: true,
+                passphrase: Some(Zeroizing::new("wrong-guess-4".into())),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r4, DaemonResponse::Error { ref code, .. } if code == "unauthorized"));
+
+        // 5th daemon-wide wrong guess -> daemon auto-locks the vault!
+        let r5 = send_daemon_request(
+            &dir,
+            &DaemonRequest::ApprovalDecide {
+                id: id2,
+                allow: true,
+                passphrase: Some(Zeroizing::new("wrong-guess-5".into())),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(r5, DaemonResponse::Error { ref code, .. } if code == "locked"),
+            "5th daemon-wide wrong approval passphrase must lock vault, got {r5:?}"
+        );
+
+        let st = send_daemon_request(&dir, &DaemonRequest::Status, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(st, DaemonResponse::Status { unlocked: false, .. }),
+            "vault must be locked after 5 failed approval attempts, got {st:?}"
+        );
+    });
+    drop(c2.wait());
+}
+
+#[test]
 fn passkey_requester_helper() {
     let Ok(dir_s) = std::env::var("NYX_PK_HELPER_DIR") else {
         return;

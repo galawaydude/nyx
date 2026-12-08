@@ -28,7 +28,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,6 +44,18 @@ pub const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 pub const AUTH_FAIL_MAX_PER_IP: u32 = 20;
 pub const AUTH_FAIL_MAX_TRACKED_IPS: usize = 4096;
 pub const LIST_PAGE_SIZE: usize = 1_000;
+
+/// Canonical rate-limit key: IPv4 addresses are keyed individually (including IPv4-mapped IPv6),
+/// while IPv6 addresses are grouped by `/64` prefix so a single `/64` cannot exhaust all slots.
+fn rate_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
 
 struct PerIpConnTracker {
     counts: Mutex<HashMap<IpAddr, usize>>,
@@ -62,7 +74,7 @@ impl PerIpConnTracker {
     }
 
     fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<PerIpConnGuard> {
-        let key = ip.to_canonical();
+        let key = rate_key(ip);
         let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(key).or_insert(0);
         if *entry >= MAX_CONNS_PER_IP {
@@ -117,7 +129,7 @@ impl AuthFailLimiter {
     }
 
     fn is_blocked(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let key = ip.to_canonical();
+        let key = rate_key(ip);
         if let Some((start, count)) = self.entries.get(&key) {
             if now.saturating_duration_since(*start) < AUTH_FAIL_WINDOW {
                 return *count >= AUTH_FAIL_MAX_PER_IP;
@@ -128,7 +140,7 @@ impl AuthFailLimiter {
     }
 
     fn record_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let key = ip.to_canonical();
+        let key = rate_key(ip);
         if let Some((start, count)) = self.entries.get_mut(&key) {
             if now.saturating_duration_since(*start) >= AUTH_FAIL_WINDOW {
                 *start = now;
@@ -1089,6 +1101,42 @@ mod tests {
 
         srv.shutdown();
         srv.join().await;
+    }
+
+    #[test]
+    fn ipv6_addresses_in_same_64_share_conn_and_auth_buckets() {
+        let a1: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let a2: IpAddr = "2001:db8:1:2:ffff:ffff:ffff:ffff".parse().unwrap();
+        let other_64: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(rate_key(a1), rate_key(a2));
+        assert_ne!(rate_key(a1), rate_key(other_64));
+
+        // Connection cap applies across the entire /64 prefix.
+        let tracker = Arc::new(PerIpConnTracker::new());
+        let mut guards = Vec::new();
+        for i in 0..MAX_CONNS_PER_IP {
+            let ip: IpAddr = format!("2001:db8:1:2::{i:x}").parse().unwrap();
+            guards.push(tracker.try_acquire(ip).expect("within /64 cap"));
+        }
+        assert!(
+            tracker.try_acquire(a2).is_none(),
+            "new address in same IPv6 /64 must share MAX_CONNS_PER_IP cap"
+        );
+        assert!(
+            tracker.try_acquire(other_64).is_some(),
+            "different IPv6 /64 must have its own bucket"
+        );
+        drop(guards);
+
+        // Auth-failure limiter also groups by /64.
+        let mut lim = AuthFailLimiter::new();
+        let now = Instant::now();
+        for i in 0..AUTH_FAIL_MAX_PER_IP {
+            let ip: IpAddr = format!("2001:db8:1:2::1:{i:x}").parse().unwrap();
+            assert!(!lim.record_failure(ip, now));
+        }
+        assert!(lim.is_blocked(a2, now));
+        assert!(!lim.is_blocked(other_64, now));
     }
 
     #[derive(Debug)]

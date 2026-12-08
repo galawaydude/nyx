@@ -109,7 +109,7 @@ nyx request create --title "Send me the partner API key"
 
 ## Approvals & Passkeys
 
-Passkey operations (`create`/`get`) and policy-gated broker/MCP resolves require explicit user approval from an independent (non-tainted, non-descendant) process:
+Passkey operations (`create`/`get`) and policy-gated broker/MCP resolves require explicit user approval from an independent (non-tainted, non-descendant) process, verified by re-entering the vault unlock passphrase (5 wrong guesses daemon-wide auto-lock the vault):
 
 ```sh
 nyx approvals
@@ -118,6 +118,8 @@ nyx deny <ID>
 nyx passkey list
 nyx passkey rm <query>
 ```
+
+> **Security note on `NYX_PASSPHRASE`:** The approval gate assumes `NYX_PASSPHRASE` is **not** exported in your interactive shell environment. If you export `NYX_PASSPHRASE`, any agent or subprocess started from that shell inherits it and can approve its own requests. Unlock interactively (TTY prompt) or via `--passphrase-stdin` in daily use, and reserve `NYX_PASSPHRASE` for isolated test/CI runs.
 
 ## Shell Completions
 

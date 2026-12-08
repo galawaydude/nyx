@@ -114,9 +114,13 @@ Invariants:
 - **`nyx-remote-server` & SPKI Pinning**: Binary-only blind HTTP/TLS object store sharing `is_valid_object_key`
   and `is_valid_list_prefix` from `nyx-sync::remote`, keeping exact byte-for-byte parity with `HttpObjectStore`
   (`PUT /o/{key}` with atomic `If-None-Match: *` -> `201`/`412`, `GET /o/{key}`, `DELETE /o/{key}`, `GET /l`).
-  Stores only SHA-256 token hashes (constant-time compare, 20 failures/min -> `429`), enforces 16 MiB body /
-  16 KiB header / 64 concurrent connections / `--max-bytes` (`507`) / `--allow-prefix`. Clients can pin
-  self-signed servers via `RemoteConfig::tls_pin_sha256` (verifying both SPKI SHA-256 and TLS handshake signatures).
+  Verifies `BLAKE3(body)` against the 64-hex key on `m/` and `d/` writes (`400` on mismatch) and makes
+  content-addressed `m/` and `d/` objects immutable (`409` on overwrite, `403` on `DELETE`). Stores only SHA-256
+  token hashes (constant-time compare, valid tokens exempt from per-prefix `429` NAT lockouts, 20 failures/min
+  per IPv4 or IPv6 `/64`), serves `/l` from an in-memory `BTreeSet` index, offloads disk I/O via
+  `spawn_blocking`, and enforces 16 MiB body / 16 KiB header / 128 global & 8 per-IPv4-or-IPv6-`/64`
+  connections / `--max-bytes` (`507`) / `--allow-prefix`. Clients can pin self-signed servers via
+  `RemoteConfig::tls_pin_sha256` (verifying both SPKI SHA-256 and TLS handshake signatures).
 
 ## 8. Origin Matching & PSL Refresh (`nyx-core/src/origin.rs`)
 
@@ -144,9 +148,12 @@ Invariants:
   10s debounced local-write notify, unlock, or inbound sync. Snapshots targets briefly under the daemon mutex,
   executes all network/blocking I/O outside the mutex, enforces single-flight locking per `(VaultId, target)`
   shared with manual `nyx sync`, applies exponential backoff (30s → 1h ±20%), and only pulls on parked vaults.
-- **Approval Queue (`nyx approve` / `deny`)**: Parks user-presence requests for up to 60s with daemon-generated
-  summaries (never verbatim requester text). `ApprovalDecide` fails closed and refuses tainted callers, self-approval,
-  and any descendant of the requester's `ProcId` tree (`is_descendant_checked`).
+- **Approval Queue (`nyx approve` / `deny`)**: Parks up to 16 user-presence requests for up to 60s with
+  daemon-generated summaries (never verbatim requester text). `ApprovalDecide` fails closed and refuses tainted
+  callers, self-approval, and any descendant of the requester's `ProcId` tree (`is_descendant_checked`), and
+  requires constant-time vault passphrase re-verification (serialized 1-at-a-time Argon2id KDF outside the
+  daemon mutex; 3 wrong guesses burn the request and 5 wrong guesses daemon-wide auto-lock the vault). Approvals
+  assume `NYX_PASSPHRASE` is not exported in the interactive shell environment where agents run.
 - **Passkey Foundation (`nyx-cli/src/passkey.rs`)**: ES256 (`-7`, `aws-lc-rs`) and EdDSA (`-8`, `ed25519-dalek`)
   keys stored as PKCS#8 DER inside `FieldType::Secret` `"private_key"`, decrypted and signed strictly inside the
   daemon (never crossing IPC). Enforces origin/RP-ID suffix + PSL rules. `authenticatorData` sets `UP=1`

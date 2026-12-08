@@ -74,7 +74,9 @@ use zeroize::Zeroizing;
 const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 const RECOVERY_ROTATE_TTL: Duration = Duration::from_secs(600);
 const APPROVAL_TTL: Duration = Duration::from_secs(60);
+const MAX_PENDING_APPROVALS: usize = 16;
 const MAX_APPROVAL_PASSPHRASE_ATTEMPTS: u8 = 3;
+const MAX_APPROVAL_FAILS_BEFORE_LOCK: u8 = 5;
 const MAX_IMPORT_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const AUTO_SYNC_WRITE_DEBOUNCE: Duration = Duration::from_secs(10);
 const AUTO_SYNC_BACKOFF_MIN_SECS: u64 = 30;
@@ -87,6 +89,7 @@ struct UnlockedSession {
     state_gen: u64,
     passphrase_slot: PassphraseSealed,
     last_active: Instant,
+    approval_fail_count: u8,
 }
 
 struct PendingRecoveryRotate {
@@ -183,6 +186,7 @@ struct DaemonInner {
     armed_clipboard: Option<ArmedClipboard>,
     clipboard_seq: u64,
     pending_approvals: BTreeMap<String, PendingApproval>,
+    approval_kdf_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl DaemonInner {
@@ -699,6 +703,7 @@ pub async fn run_daemon(
         armed_clipboard: None,
         clipboard_seq: 0,
         pending_approvals: BTreeMap::new(),
+        approval_kdf_sem: Arc::new(tokio::sync::Semaphore::new(1)),
     }));
     let shutdown = Arc::new(Notify::new());
 
@@ -947,6 +952,7 @@ async fn dispatch_request(
             passphrase: Zeroizing<String>,
             slot: PassphraseSealed,
             expected_root: Zeroizing<[u8; 32]>,
+            _kdf_permit: tokio::sync::OwnedSemaphorePermit,
         },
         ResolveRefsWithApproval {
             refs: Vec<String>,
@@ -1081,6 +1087,7 @@ async fn dispatch_request(
                             state_gen: outcome.generation,
                             passphrase_slot: outcome.passphrase_slot,
                             last_active: Instant::now(),
+                            approval_fail_count: 0,
                         });
 
                         // Load every known vault so unpinned conflict-free RotateRecovery frames repin immediately.
@@ -1664,6 +1671,9 @@ async fn dispatch_request(
                             "vault passphrase required to approve request",
                         );
                     };
+                    let Ok(kdf_permit) = Arc::clone(&inner.approval_kdf_sem).try_acquire_owned() else {
+                        return err_resp("busy", "another approval verification is already in progress");
+                    };
                     let Some(ref s) = inner.session else {
                         return err_resp("locked", "vault is locked");
                     };
@@ -1674,6 +1684,7 @@ async fn dispatch_request(
                         passphrase: pw,
                         slot,
                         expected_root,
+                        _kdf_permit: kdf_permit,
                     })
                 }
             }
@@ -2557,72 +2568,106 @@ async fn dispatch_request(
             passphrase,
             slot,
             expected_root,
+            _kdf_permit,
         } => {
-            // Run Argon2id passphrase re-verification outside the daemon mutex.
+            // Run Argon2id passphrase re-verification outside the daemon mutex (1 concurrent KDF).
             let verified = tokio::task::spawn_blocking(move || {
                 verify_passphrase_slot(&slot, &expected_root, passphrase.as_bytes())
             })
             .await
             .unwrap_or(false);
 
-            let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.session.is_none() {
-                return err_resp("locked", "vault is locked");
-            }
-            if *sticky_tainted || inner.taint.is_tainted(caller_pid) {
-                return err_resp("forbidden", "tainted process cannot decide approvals");
-            }
-            inner
-                .pending_approvals
-                .retain(|_, p| p.created.elapsed() <= APPROVAL_TTL);
-            let Some(pending) = inner.pending_approvals.get_mut(&id) else {
-                return err_resp("not-found", "approval request not found or expired");
-            };
-            if caller_pid == pending.requester_pid {
-                return err_resp("forbidden", "requester cannot approve its own request");
-            }
-            match is_descendant_checked(caller_pid, pending.requester_proc) {
-                Some(false) => {}
-                _ => {
-                    return err_resp(
-                        "forbidden",
-                        "approver cannot be in requester process tree",
-                    );
+            let mut lock_handles: Option<NetHandles> = None;
+            let resp = {
+                let mut inner = state.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.session.is_none() {
+                    return err_resp("locked", "vault is locked");
                 }
-            }
-            if !verified {
-                pending.failed_attempts = pending.failed_attempts.saturating_add(1);
-                let burned = pending.failed_attempts >= MAX_APPROVAL_PASSPHRASE_ATTEMPTS;
-                if burned
-                    && let Some(p) = inner.pending_approvals.remove(&id)
-                {
-                    p.tx.send(false).ok();
+                if *sticky_tainted || inner.taint.is_tainted(caller_pid) {
+                    return err_resp("forbidden", "tainted process cannot decide approvals");
                 }
-                return err_resp(
-                    "unauthorized",
-                    if burned {
-                        "invalid vault passphrase; approval request denied after too many attempts"
+                inner
+                    .pending_approvals
+                    .retain(|_, p| p.created.elapsed() <= APPROVAL_TTL);
+                let Some(pending) = inner.pending_approvals.get_mut(&id) else {
+                    return err_resp("not-found", "approval request not found or expired");
+                };
+                if caller_pid == pending.requester_pid {
+                    return err_resp("forbidden", "requester cannot approve its own request");
+                }
+                match is_descendant_checked(caller_pid, pending.requester_proc) {
+                    Some(false) => {}
+                    _ => {
+                        return err_resp(
+                            "forbidden",
+                            "approver cannot be in requester process tree",
+                        );
+                    }
+                }
+                if !verified {
+                    pending.failed_attempts = pending.failed_attempts.saturating_add(1);
+                    let burned = pending.failed_attempts >= MAX_APPROVAL_PASSPHRASE_ATTEMPTS;
+                    if burned
+                        && let Some(p) = inner.pending_approvals.remove(&id)
+                    {
+                        p.tx.send(false).ok();
+                    }
+                    let daemon_fails = if let Some(ref mut s) = inner.session {
+                        s.approval_fail_count = s.approval_fail_count.saturating_add(1);
+                        s.approval_fail_count
                     } else {
-                        "invalid vault passphrase"
-                    },
-                );
-            }
-            let Some(pending) = inner.pending_approvals.remove(&id) else {
-                return err_resp("not-found", "approval request not found or expired");
+                        MAX_APPROVAL_FAILS_BEFORE_LOCK
+                    };
+                    if daemon_fails >= MAX_APPROVAL_FAILS_BEFORE_LOCK {
+                        inner.log_activity(
+                            ActivityKind::Lock,
+                            Some(caller_pid),
+                            None,
+                            "approvals",
+                            "auto-locked after repeated wrong approval passphrases",
+                            "locked",
+                        );
+                        lock_handles = Some(inner.clear_unlocked_state());
+                        err_resp(
+                            "locked",
+                            "vault locked after too many failed approval passphrase attempts",
+                        )
+                    } else {
+                        err_resp(
+                            "unauthorized",
+                            if burned {
+                                "invalid vault passphrase; approval request denied after too many attempts"
+                            } else {
+                                "invalid vault passphrase"
+                            },
+                        )
+                    }
+                } else {
+                    if let Some(ref mut s) = inner.session {
+                        s.approval_fail_count = 0;
+                    }
+                    let Some(pending) = inner.pending_approvals.remove(&id) else {
+                        return err_resp("not-found", "approval request not found or expired");
+                    };
+                    let summary = pending.summary.clone();
+                    pending.tx.send(true).ok();
+                    inner.log_activity(
+                        ActivityKind::ResolveRead,
+                        Some(caller_pid),
+                        None,
+                        &summary,
+                        format!("approved {id}"),
+                        "ok",
+                    );
+                    DaemonResponse::Ok {
+                        message: Some(format!("approved {id}")),
+                    }
+                }
             };
-            let summary = pending.summary.clone();
-            pending.tx.send(true).ok();
-            inner.log_activity(
-                ActivityKind::ResolveRead,
-                Some(caller_pid),
-                None,
-                &summary,
-                format!("approved {id}"),
-                "ok",
-            );
-            DaemonResponse::Ok {
-                message: Some(format!("approved {id}")),
+            if let Some(handles) = lock_handles {
+                handles.shutdown_all();
             }
+            resp
         }
         AsyncAction::ResolveRefsWithApproval {
             refs,
@@ -4965,6 +5010,9 @@ async fn await_daemon_approval(
         inner
             .pending_approvals
             .retain(|_, p| p.created.elapsed() <= APPROVAL_TTL);
+        if inner.pending_approvals.len() >= MAX_PENDING_APPROVALS {
+            return Err(err_resp("busy", "too many pending approval requests"));
+        }
         inner.pending_approvals.insert(
             id.clone(),
             PendingApproval {
