@@ -31,6 +31,8 @@ assets = [
     ["../../dist/completions/_nyx", "usr/share/zsh/vendor-completions/_nyx", "644"],
     ["../../dist/completions/nyx.fish", "usr/share/fish/vendor_completions.d/nyx.fish", "644"],
     ["../../README.md", "usr/share/doc/nyx/README.md", "644"],
+    ["../../LICENSE-MIT", "usr/share/doc/nyx/LICENSE-MIT", "644"],
+    ["../../LICENSE-APACHE", "usr/share/doc/nyx/LICENSE-APACHE", "644"],
     ["../../docs/ARCHITECTURE.md", "usr/share/doc/nyx/ARCHITECTURE.md", "644"],
     ["../../extensions/browser/*.js", "usr/share/nyx/browser-extension/", "644"],
     ["../../extensions/browser/*.json", "usr/share/nyx/browser-extension/", "644"],

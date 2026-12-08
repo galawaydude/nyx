@@ -243,6 +243,7 @@ Pre-generated copies live in `dist/completions/`. CI fails if they drift from th
 | `[package.metadata.deb]` in `crates/nyx-cli/Cargo.toml` | Debian/Ubuntu package via `cargo deb -p nyx-cli` (build both release binaries first). |
 | `dist/homebrew/nyx.rb` | Homebrew formula template. Fill in `sha256` from the release tarball. Includes a `brew services` entry. |
 | `.github/workflows/ci.yml` | CI: clippy, tests, the unsafe audit, completion drift, extension tests, and a `.deb` artifact. |
+| `.github/workflows/release.yml` | Runs on a `v*` tag. Builds x86_64 and aarch64 Linux tarballs and `.deb`s, zips the extension, and publishes a GitHub release with `SHA256SUMS`. |
 
 ```sh
 systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY   # so pinentry approval prompts can open

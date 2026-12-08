@@ -39,6 +39,8 @@ package() {
   install -Dm644 dist/completions/nyx.bash "$pkgdir/usr/share/bash-completion/completions/nyx"
   install -Dm644 dist/completions/_nyx "$pkgdir/usr/share/zsh/site-functions/_nyx"
   install -Dm644 dist/completions/nyx.fish "$pkgdir/usr/share/fish/vendor_completions.d/nyx.fish"
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/nyx/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/nyx/LICENSE-APACHE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/nyx/README.md"
   install -Dm644 docs/ARCHITECTURE.md "$pkgdir/usr/share/doc/nyx/ARCHITECTURE.md"
   install -d "$pkgdir/usr/share/nyx"

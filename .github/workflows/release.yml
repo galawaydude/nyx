@@ -1,0 +1,91 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tag matches crate version
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "nyx-cli") | .version')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match nyx-cli version $version"
+            exit 1
+          fi
+      - name: Build
+        run: cargo build --release --locked -p nyx-cli -p nyx-remote-server
+      - name: Archive
+        run: |
+          name="nyx-${GITHUB_REF_NAME}-${{ matrix.arch }}-linux"
+          mkdir -p "$name/bin" "$name/share/nyx"
+          cp target/release/nyx target/release/nyx-remote-server "$name/bin/"
+          cp -r dist/completions dist/systemd "$name/share/nyx/"
+          cp -r extensions/browser "$name/share/nyx/browser-extension"
+          rm -rf "$name/share/nyx/browser-extension/test"
+          cp README.md LICENSE-MIT LICENSE-APACHE docs/ARCHITECTURE.md "$name/"
+          tar -czf "$name.tar.gz" "$name"
+      - name: Debian package
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb -p nyx-cli --no-build
+          cp target/debian/*.deb .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: |
+            *.tar.gz
+            *.deb
+
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zip extension
+        run: |
+          cd extensions/browser
+          zip -r "../../nyx-browser-extension-${GITHUB_REF_NAME}.zip" . -x 'test/*'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-extension
+          path: "*.zip"
+
+  publish:
+    needs: [build, extension]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: out
+      - name: Checksums
+        run: cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Nyx $GITHUB_REF_NAME" \
+            --generate-notes

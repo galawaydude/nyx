@@ -269,5 +269,7 @@ webauthn-shim.js  --"nyx-req:"JSON-->  content.js  --runtime.sendMessage-->  bac
    `sha256sums` from the tagged tarball.
 6. Build the Debian package with `cargo build --release -p nyx-cli -p nyx-remote-server && cargo deb -p nyx-cli
    --no-build`. It ships both binaries, the systemd user unit, completions, docs and the unpacked extension.
-7. `node --test extensions/browser/test/` must pass. To publish a packed CRX, sign it with the key whose public half
+7. Push a `vX.Y.Z` tag that matches the `nyx-cli` version. `release.yml` builds and publishes the release, and fails if
+   the tag and the version disagree.
+8. `node --test extensions/browser/test/` must pass. To publish a packed CRX, sign it with the key whose public half
    is the manifest `key`; that private key is never stored in the repository.
