@@ -1,0 +1,110 @@
+:root {
+  color-scheme: dark;
+  --bg: #1d2021;
+  --fg: #d4be98;
+  --dim: #928374;
+  --accent: #a9b665;
+  --line: #3c3836;
+}
+
+body {
+  margin: 0;
+  width: 320px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.4 system-ui, sans-serif;
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.brand {
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.origin {
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status {
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--dim);
+}
+
+.status:empty {
+  display: none;
+}
+
+.save {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.save p {
+  margin: 0 0 8px;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+}
+
+.logins {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.logins li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.who {
+  flex: 1;
+  min-width: 0;
+}
+
+.who div {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.who .sub {
+  color: var(--dim);
+}
+
+button {
+  background: var(--accent);
+  color: var(--bg);
+  border: 0;
+  border-radius: 4px;
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+button.ghost {
+  background: transparent;
+  color: var(--dim);
+  border: 1px solid var(--line);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

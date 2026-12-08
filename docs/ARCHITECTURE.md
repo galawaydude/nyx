@@ -198,7 +198,37 @@ Invariants:
 - **Installer**: `nyx browser install` writes a `0700` wrapper (single-quoted, validated extension IDs, absolute
   paths) and the manifest (`allowed_origins` for Chromium-family browsers, `allowed_extensions` for Firefox).
 
-## 12. Release Checklist
+## 12. Browser Extension (`extensions/browser`)
+
+```
+page (MAIN world)            content script (isolated)        background (SW / event page)      nyx native-host
+webauthn-shim.js  --"nyx-req:"JSON-->  content.js  --runtime.sendMessage-->  background.js  --connectNative-->  daemon
+```
+
+- **Origin**: `NyxLib.senderOrigin` accepts only messages from this extension's own content script in frame 0 of a
+  tab, with an `http(s)` URL whose origin equals `sender.origin` when the browser supplies one. That origin is the
+  only origin forwarded to the host.
+- **Page bridge**: the shim and content script exchange JSON strings carrying base64url fields, so page objects
+  never cross the world boundary. The page could forge requests to the content script, but they only lead to
+  calls a page can already make (WebAuthn for its own origin, still gated by daemon approval).
+- **WebAuthn**: the content script validates the options (`NyxLib.prepareCreate/prepareGet`: challenge 16–1024 bytes,
+  user handle ≤ 64 bytes, ≤ 64 credential ids, ES256/Ed25519 only), builds `clientDataJSON` from its own
+  `location.origin`, and sends only the SHA-256 to the host. The returned objects inherit from the native prototypes
+  and implement `getPublicKey()`, `getAuthenticatorData()`, `getPublicKeyAlgorithm()` and `toJSON()`.
+- **Fallback rules**: `daemon-unavailable`, `locked`, `not-found` and unsupported options defer to the native
+  implementation. `approval-denied` maps to `NotAllowedError` and `already-exists` to `InvalidStateError`;
+  neither falls through.
+- **Fill**: triggered only by a popup click or the `fill-login` command. The background checks the active tab is
+  the one the popup was rendered for, gets the credential from the host, and sends it to frame 0. The content script
+  refuses if `location.origin` changed and fills only visible, enabled inputs. React-style inputs get the native
+  value setter plus `input`/`change` events.
+- **Save**: trusted `submit`/Enter/click events record `{origin, username, password}` per tab in background memory
+  (5 min TTL, dropped on cross-origin navigation or tab close). The host `save` request is sent only after the user
+  confirms in the popup.
+- **Known limitations**: logins inside cross-origin iframes are not filled. With several discoverable passkeys for
+  one RP and no `allowCredentials`, the first is used.
+
+## 13. Release Checklist
 
 1. Refresh `crates/nyx-core/data/public_suffix_list.dat` and bump `PSL_VERSION`.
 2. Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.

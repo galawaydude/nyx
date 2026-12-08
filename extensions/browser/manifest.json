@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "Nyx",
+  "version": "0.4.0",
+  "description": "Autofill and passkeys backed by the local Nyx daemon.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4tPveFKogwcu9FeuXsM5EnzrPQEyhLa16B2SzXwTChGMp/0b5f0iuVJEW4EXOwzlpw95XNknYGgz1LG3EoJw5Gylk5KBi6gO4m7FqEzs2BjcBA8zFl/7J8zw20cLF+ntA2XLqiFYDCj9uV02XyOU/KaRmHyvoSx10KZducSzG3zc1zwqzmAhh1/Eda2uiUO8LQ55wvOVQ2sbQ/JplDmMcx4gyehaKGl21T2bagNmXZAme8+gFYzvSPd+ycfjzbqQlS8/vyQihWNWGWH3gGBqVOHCUB32ohtLbYampf+r7693sU/UGOFOsntGT8PdNhrb6YsbeF3U0HMsxQorW/OlhQIDAQAB",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "nyx-extension@nyx.invalid",
+      "strict_min_version": "128.0"
+    }
+  },
+  "minimum_chrome_version": "121",
+  "permissions": ["nativeMessaging", "tabs"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["lib.js", "background.js"]
+  },
+  "action": {
+    "default_title": "Nyx",
+    "default_popup": "popup.html"
+  },
+  "commands": {
+    "fill-login": {
+      "suggested_key": { "default": "Ctrl+Shift+L" },
+      "description": "Fill the only matching login on this page"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://*/*"],
+      "js": ["lib.js", "content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["webauthn-shim.js"],
+      "run_at": "document_start",
+      "all_frames": false,
+      "world": "MAIN"
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'"
+  }
+}

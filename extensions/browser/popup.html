@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Nyx</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <span class="brand">nyx</span>
+      <span id="origin" class="origin"></span>
+    </header>
+    <p id="status" class="status"></p>
+    <section id="save" class="save" hidden>
+      <p id="save-text"></p>
+      <div class="row">
+        <button id="save-yes" type="button">Save</button>
+        <button id="save-no" type="button" class="ghost">Not now</button>
+      </div>
+    </section>
+    <ul id="logins" class="logins"></ul>
+    <script src="popup.js"></script>
+  </body>
+</html>

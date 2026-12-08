@@ -4,7 +4,7 @@ A decentralized password manager and zero-trust secret broker, written in Rust.
 
 No accounts, no central servers. Vaults use post-quantum hybrid encryption (`ML-KEM-768 + X25519`), signed causal DAGs, crash-safe append-only storage, mutual-auth TLS 1.3 (`X25519MLKEM768` + RFC 7250 raw public keys) sync/pairing, and a local broker for running commands and AI agents without exposing raw secrets.
 
-> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; daemon-owned approval prompt, browser native messaging host; Desktop UI & browser extension next).
+> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; daemon-owned approval prompt, browser native messaging host and MV3 extension; Desktop UI next).
 
 ## Quick Start
 
@@ -158,6 +158,26 @@ The host (`nyx native-host`, started by the browser) speaks the standard native 
 - Match results never carry secrets; a fill returns only the username, password and current TOTP code of the one item the user picked.
 - Passkey create/get go through the normal approval queue (with `nyx approval prompt on`, a pinentry dialog appears), and private keys never leave the daemon.
 - The extension ID check stops other extensions in the same browser. It does not authenticate the host binary to the daemon: any local process could run `nyx native-host`, and such a process could already call the daemon directly, so the host adds no new access.
+
+### Browser extension (`extensions/browser`)
+
+One Manifest V3 source tree runs in Chromium-family browsers (121+) and Firefox (128+).
+
+- Chromium, Chrome, Brave: open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and pick `extensions/browser`. The `key` in the manifest pins the ID to `cefpimjdhoajpionmpnehpljoijdbnfc`, which is the ID `nyx browser install` allows.
+- Firefox: open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and pick `extensions/browser/manifest.json` (ID `nyx-extension@nyx.invalid`). If Firefox asks, allow the extension on all sites.
+- Tests: `node --test extensions/browser/test/`.
+
+What it does:
+
+- **Fill**: the toolbar popup lists the logins that match the current tab (title, username, whether a TOTP is stored) and fills the one you click. `Ctrl+Shift+L` fills when exactly one login matches. Nothing is filled without a click or the shortcut, and filling only targets the top frame of the page the popup was opened on.
+- **Save**: when you submit a login form, the badge shows `1`. The popup then offers to save the login, or to update it if a login with that username already exists. Nothing is written until you confirm in the popup.
+- **Passkeys**: a page-world shim answers `navigator.credentials.create/get` from Nyx (ES256 and Ed25519). Every operation goes through the daemon's approval queue. If Nyx can't help (daemon down, vault locked, no matching passkey, unsupported algorithm, conditional mediation), the browser's own WebAuthn takes over. If you deny the request, the page gets `NotAllowedError` and no other authenticator is tried.
+
+Trust boundaries:
+
+- The background script takes the page origin from the browser's `sender` info (top frame only, and the sender's `origin` must match its URL), never from the message.
+- `clientDataJSON` is built in the isolated content script from its own `location.origin`.
+- The popup never receives passwords: the background passes a fill straight to the tab's content script, which checks that the page origin is still the one the fill was issued for.
 
 ## Shell Completions
 
