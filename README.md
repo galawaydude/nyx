@@ -232,6 +232,26 @@ nyx completions zsh  > ~/.zsh/completions/_nyx
 nyx completions fish > ~/.config/fish/completions/nyx.fish
 ```
 
+Pre-generated copies live in `dist/completions/`. CI fails if they drift from the CLI.
+
+## Packaging & Running the Daemon as a Service
+
+| Path | What it is |
+| --- | --- |
+| `dist/systemd/nyx-daemon.service` | systemd **user** unit (`UMask=0077`, no core dumps, `NoNewPrivileges`). |
+| `dist/arch/PKGBUILD` | Arch Linux package: both binaries, unit, completions, docs, and the unpacked extension under `/usr/share/nyx/browser-extension`. |
+| `[package.metadata.deb]` in `crates/nyx-cli/Cargo.toml` | Debian/Ubuntu package via `cargo deb -p nyx-cli` (build both release binaries first). |
+| `dist/homebrew/nyx.rb` | Homebrew formula template. Fill in `sha256` from the release tarball. Includes a `brew services` entry. |
+| `.github/workflows/ci.yml` | CI: clippy, tests, the unsafe audit, completion drift, extension tests, and a `.deb` artifact. |
+
+```sh
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY   # so pinentry approval prompts can open
+systemctl --user enable --now nyx-daemon.service
+nyx unlock
+```
+
+The unit starts the daemon locked. Unlocking is still an explicit `nyx unlock`. If the pinentry can't open a window, for example because the daemon has no display in its environment, the request stays in the approval queue and can still be decided from the CLI (`nyx approvals`, then `nyx approve [id]` or `nyx deny <id>`).
+
 ## Exit Codes
 
 | Code | Meaning |

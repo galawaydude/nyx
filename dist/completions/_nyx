@@ -1,0 +1,2865 @@
+#compdef nyx
+
+autoload -U is-at-least
+
+_nyx() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+'-V[Print version]' \
+'--version[Print version]' \
+":: :_nyx_commands" \
+"*::: :->nyx" \
+&& ret=0
+    case $state in
+    (nyx)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-command-$line[1]:"
+        case $line[1] in
+            (init)
+_arguments "${_arguments_options[@]}" : \
+'--device=[]:DEVICE:_default' \
+'--vault=[]:VAULT:_default' \
+'--shamir=[]:SHAMIR:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--passphrase-stdin[]' \
+'--fast-kdf[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(daemon)
+_arguments "${_arguments_options[@]}" : \
+'--listen=[]::LISTEN:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--lan[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--json[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(unlock)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--passphrase-stdin[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(lock)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(stop)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(vault)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__vault_commands" \
+"*::: :->vault" \
+&& ret=0
+
+    case $state in
+    (vault)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-vault-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(create)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':name:_default' \
+&& ret=0
+;;
+(compact)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__vault__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-vault-help-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(compact)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(add)
+_arguments "${_arguments_options[@]}" : \
+'--kind=[]:KIND:_default' \
+'--vault=[]:VAULT:_default' \
+'*-f+[Field entries as KEY=VALUE (use KEY=- to read from stdin)]:FIELDS:_default' \
+'*--field=[Field entries as KEY=VALUE (use KEY=- to read from stdin)]:FIELDS:_default' \
+'*-t+[]:TAGS:_default' \
+'*--tag=[]:TAGS:_default' \
+'--expires=[]:EXPIRES:_default' \
+'--rotate-days=[]:ROTATE_DAYS:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--favorite[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':title:_default' \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--deleted[]' \
+'--json[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::query:_default' \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--reveal[]' \
+'--json[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':query:_default' \
+&& ret=0
+;;
+(edit)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--title=[]:TITLE:_default' \
+'*-f+[]:FIELDS:_default' \
+'*--field=[]:FIELDS:_default' \
+'--favorite=[]:FAVORITE:(true false)' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':query:_default' \
+&& ret=0
+;;
+(rm)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':query:_default' \
+&& ret=0
+;;
+(restore)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':query:_default' \
+&& ret=0
+;;
+(history)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':query:_default' \
+&& ret=0
+;;
+(code)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':query:_default' \
+&& ret=0
+;;
+(gen)
+_arguments "${_arguments_options[@]}" : \
+'-l+[]:LENGTH:_default' \
+'--length=[]:LENGTH:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--no-symbols[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(health)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--hibp[Opt-in Have I Been Pwned k-anonymity check (5-char SHA-1 prefixes only)]' \
+'--json[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(copy)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--field=[]:FIELD:_default' \
+'--clear-after=[]:CLEAR_AFTER:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':query:_default' \
+&& ret=0
+;;
+(import)
+_arguments "${_arguments_options[@]}" : \
+'--key-file=[]:KEY_FILE:_files' \
+'--vault=[]:VAULT:_default' \
+'*-t+[]:TAGS:_default' \
+'*--tag=[]:TAGS:_default' \
+'--resume=[]:RESUME:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--dry-run[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':format -- bitwarden, 1password-csv, 1pux, keepassxc-csv, kdbx, chrome-csv, firefox-csv, or env:_default' \
+':file:_files' \
+&& ret=0
+;;
+(read)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':reference:_default' \
+&& ret=0
+;;
+(inject)
+_arguments "${_arguments_options[@]}" : \
+'-i+[]:INPUT:_files' \
+'--input=[]:INPUT:_files' \
+'-o+[]:OUTPUT:_files' \
+'--output=[]:OUTPUT:_files' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--force[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(run)
+_arguments "${_arguments_options[@]}" : \
+'*--env=[]:ENVS:_default' \
+'--env-file=[]:ENV_FILE:_files' \
+'*--route=[]:ROUTES:_default' \
+'*--ssh-key=[]:SSH_KEYS:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--broker[]' \
+'--tls[]' \
+'--no-mask[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::command:_default' \
+&& ret=0
+;;
+(send)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__send_commands" \
+"*::: :->send" \
+&& ret=0
+
+    case $state in
+    (send)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-send-command-$line[1]:"
+        case $line[1] in
+            (create)
+_arguments "${_arguments_options[@]}" : \
+'--file=[]:FILE:_files' \
+'--title=[]:TITLE:_default' \
+'--note=[]:NOTE:_default' \
+'--ttl=[]:TTL:_default' \
+'--opens=[]:OPENS:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--passphrase[Prompt for a passphrase to lock the share content key]' \
+'--serve[Serve share live over the daemon'\''s sync/send TLS listener (\`nyx/send/1\`)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::value:_default' \
+&& ret=0
+;;
+(ls)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(revoke)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':id:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__send__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-send-help-command-$line[1]:"
+        case $line[1] in
+            (create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ls)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(revoke)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(receive)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':ticket:_default' \
+&& ret=0
+;;
+(request)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__request_commands" \
+"*::: :->request" \
+&& ret=0
+
+    case $state in
+    (request)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-request-command-$line[1]:"
+        case $line[1] in
+            (create)
+_arguments "${_arguments_options[@]}" : \
+'--title=[]:TITLE:_default' \
+'--ttl=[]:TTL:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(fulfill)
+_arguments "${_arguments_options[@]}" : \
+'--name=[]:NAME:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':token:_default' \
+':value:_default' \
+&& ret=0
+;;
+(open)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':submission:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__request__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-request-help-command-$line[1]:"
+        case $line[1] in
+            (create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(fulfill)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(open)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(pair)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__pair_commands" \
+"*::: :->pair" \
+&& ret=0
+
+    case $state in
+    (pair)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-pair-command-$line[1]:"
+        case $line[1] in
+            (start)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--role=[]:ROLE:_default' \
+'--listen=[]:LISTEN:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(join)
+_arguments "${_arguments_options[@]}" : \
+'--expect-fp=[]:EXPECT_FP:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':addr:_default' \
+'::code:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__pair__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-pair-help-command-$line[1]:"
+        case $line[1] in
+            (start)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(join)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(member)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__member_commands" \
+"*::: :->member" \
+&& ret=0
+
+    case $state in
+    (member)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-member-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--json[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(role)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':who:_default' \
+':role:_default' \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':who:_default' \
+&& ret=0
+;;
+(rotate)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__member__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-member-help-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(role)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(rotate)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(recovery)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__recovery_commands" \
+"*::: :->recovery" \
+&& ret=0
+
+    case $state in
+    (recovery)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-recovery-command-$line[1]:"
+        case $line[1] in
+            (split)
+_arguments "${_arguments_options[@]}" : \
+'-m+[]:THRESHOLD:_default' \
+'--threshold=[]:THRESHOLD:_default' \
+'-n+[]:SHARES:_default' \
+'--shares=[]:SHARES:_default' \
+'--mnemonic=[]:MNEMONIC:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(combine)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::shards:_default' \
+&& ret=0
+;;
+(rotate)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(clear-fraud)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':who:_default' \
+&& ret=0
+;;
+(pin)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':rotation_hash:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__recovery__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-recovery-help-command-$line[1]:"
+        case $line[1] in
+            (split)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(combine)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(rotate)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(clear-fraud)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pin)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(remote)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__remote_commands" \
+"*::: :->remote" \
+&& ret=0
+
+    case $state in
+    (remote)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-remote-command-$line[1]:"
+        case $line[1] in
+            (add)
+_arguments "${_arguments_options[@]}" : \
+'--pin-sha256=[]:PIN_SHA256:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--allow-insecure-loopback[]' \
+'--allow-private[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':name:_default' \
+':url:_default' \
+&& ret=0
+;;
+(add-s3)
+_arguments "${_arguments_options[@]}" : \
+'--endpoint=[]:ENDPOINT:_default' \
+'--bucket=[]:BUCKET:_default' \
+'--region=[]:REGION:_default' \
+'--prefix=[]:PREFIX:_default' \
+'--access-key-id=[]:ACCESS_KEY_ID:_default' \
+'--pin-sha256=[]:PIN_SHA256:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--virtual-hosted[]' \
+'--allow-insecure-loopback[]' \
+'--allow-private[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':name:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__remote__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-remote-help-command-$line[1]:"
+        case $line[1] in
+            (add)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(add-s3)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(sync)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__sync_commands" \
+"*::: :->sync" \
+&& ret=0
+
+    case $state in
+    (sync)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-sync-command-$line[1]:"
+        case $line[1] in
+            (peer)
+_arguments "${_arguments_options[@]}" : \
+'--expect-fp=[]:EXPECT_FP:_default' \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::addr:_default' \
+&& ret=0
+;;
+(remote)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':target:_default' \
+&& ret=0
+;;
+(auto)
+_arguments "${_arguments_options[@]}" : \
+'--interval=[]:INTERVAL:_default' \
+'*--remote=[]:REMOTES:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--no-peers[]' \
+'--json[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':action -- Action\: on, off, or status:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__sync__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-sync-help-command-$line[1]:"
+        case $line[1] in
+            (peer)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(remote)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(auto)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(activity)
+_arguments "${_arguments_options[@]}" : \
+'--limit=[]:LIMIT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--json[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(approvals)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--json[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(approve)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::id:_default' \
+&& ret=0
+;;
+(deny)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':id:_default' \
+&& ret=0
+;;
+(passkey)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__passkey_commands" \
+"*::: :->passkey" \
+&& ret=0
+
+    case $state in
+    (passkey)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-passkey-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'--json[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(rm)
+_arguments "${_arguments_options[@]}" : \
+'--vault=[]:VAULT:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':query:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__passkey__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-passkey-help-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(rm)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(approval)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__approval_commands" \
+"*::: :->approval" \
+&& ret=0
+
+    case $state in
+    (approval)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-approval-command-$line[1]:"
+        case $line[1] in
+            (status)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(prompt)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':mode:(on off)' \
+&& ret=0
+;;
+(policy)
+_arguments "${_arguments_options[@]}" : \
+'--mcp=[]:MCP:(on off)' \
+'--tainted=[]:TAINTED:(on off)' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__approval__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-approval-help-command-$line[1]:"
+        case $line[1] in
+            (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(prompt)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(policy)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(browser)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_nyx__subcmd__browser_commands" \
+"*::: :->browser" \
+&& ret=0
+
+    case $state in
+    (browser)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-browser-command-$line[1]:"
+        case $line[1] in
+            (install)
+_arguments "${_arguments_options[@]}" : \
+'*--extension-id=[]:EXTENSION_IDS:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':target:(chromium chrome brave firefox)' \
+&& ret=0
+;;
+(uninstall)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':target:(chromium chrome brave firefox)' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__browser__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-browser-help-command-$line[1]:"
+        case $line[1] in
+            (install)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(uninstall)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(native-host)
+_arguments "${_arguments_options[@]}" : \
+'*--allow-extension=[]:ALLOW:_default' \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::browser_args:_default' \
+&& ret=0
+;;
+(completions)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':shell:_default' \
+&& ret=0
+;;
+(mcp)
+_arguments "${_arguments_options[@]}" : \
+'--data-dir=[Override data directory (defaults to \$NYX_DATA_DIR or ~/.local/share/nyx)]:DATA_DIR:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-command-$line[1]:"
+        case $line[1] in
+            (init)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(daemon)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(unlock)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(lock)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(stop)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(vault)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__vault_commands" \
+"*::: :->vault" \
+&& ret=0
+
+    case $state in
+    (vault)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-vault-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(compact)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(add)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(edit)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(rm)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(restore)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(history)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(code)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(gen)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(health)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(copy)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(import)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(read)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(inject)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(run)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(send)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__send_commands" \
+"*::: :->send" \
+&& ret=0
+
+    case $state in
+    (send)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-send-command-$line[1]:"
+        case $line[1] in
+            (create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ls)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(revoke)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(receive)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(request)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__request_commands" \
+"*::: :->request" \
+&& ret=0
+
+    case $state in
+    (request)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-request-command-$line[1]:"
+        case $line[1] in
+            (create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(fulfill)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(open)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(pair)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__pair_commands" \
+"*::: :->pair" \
+&& ret=0
+
+    case $state in
+    (pair)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-pair-command-$line[1]:"
+        case $line[1] in
+            (start)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(join)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(member)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__member_commands" \
+"*::: :->member" \
+&& ret=0
+
+    case $state in
+    (member)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-member-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(role)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(rotate)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(recovery)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__recovery_commands" \
+"*::: :->recovery" \
+&& ret=0
+
+    case $state in
+    (recovery)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-recovery-command-$line[1]:"
+        case $line[1] in
+            (split)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(combine)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(rotate)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(clear-fraud)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pin)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(remote)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__remote_commands" \
+"*::: :->remote" \
+&& ret=0
+
+    case $state in
+    (remote)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-remote-command-$line[1]:"
+        case $line[1] in
+            (add)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(add-s3)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(sync)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__sync_commands" \
+"*::: :->sync" \
+&& ret=0
+
+    case $state in
+    (sync)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-sync-command-$line[1]:"
+        case $line[1] in
+            (peer)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(remote)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(auto)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(activity)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(approvals)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(approve)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(deny)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(passkey)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__passkey_commands" \
+"*::: :->passkey" \
+&& ret=0
+
+    case $state in
+    (passkey)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-passkey-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(rm)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(approval)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__approval_commands" \
+"*::: :->approval" \
+&& ret=0
+
+    case $state in
+    (approval)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-approval-command-$line[1]:"
+        case $line[1] in
+            (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(prompt)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(policy)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(browser)
+_arguments "${_arguments_options[@]}" : \
+":: :_nyx__subcmd__help__subcmd__browser_commands" \
+"*::: :->browser" \
+&& ret=0
+
+    case $state in
+    (browser)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:nyx-help-browser-command-$line[1]:"
+        case $line[1] in
+            (install)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(uninstall)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(native-host)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(completions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(mcp)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+}
+
+(( $+functions[_nyx_commands] )) ||
+_nyx_commands() {
+    local commands; commands=(
+'init:' \
+'daemon:' \
+'status:' \
+'unlock:' \
+'lock:' \
+'stop:' \
+'vault:' \
+'add:' \
+'list:' \
+'show:' \
+'edit:' \
+'rm:' \
+'restore:' \
+'history:' \
+'code:' \
+'gen:' \
+'health:' \
+'copy:' \
+'import:' \
+'read:' \
+'inject:' \
+'run:' \
+'send:' \
+'receive:' \
+'request:' \
+'pair:' \
+'member:' \
+'recovery:' \
+'remote:' \
+'sync:' \
+'activity:' \
+'approvals:' \
+'approve:' \
+'deny:' \
+'passkey:' \
+'approval:' \
+'browser:' \
+'native-host:' \
+'completions:' \
+'mcp:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__activity_commands] )) ||
+_nyx__subcmd__activity_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx activity commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__add_commands] )) ||
+_nyx__subcmd__add_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx add commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approval_commands] )) ||
+_nyx__subcmd__approval_commands() {
+    local commands; commands=(
+'status:' \
+'prompt:' \
+'policy:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx approval commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approval__subcmd__help_commands] )) ||
+_nyx__subcmd__approval__subcmd__help_commands() {
+    local commands; commands=(
+'status:' \
+'prompt:' \
+'policy:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx approval help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approval__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__approval__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx approval help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approval__subcmd__help__subcmd__policy_commands] )) ||
+_nyx__subcmd__approval__subcmd__help__subcmd__policy_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx approval help policy commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approval__subcmd__help__subcmd__prompt_commands] )) ||
+_nyx__subcmd__approval__subcmd__help__subcmd__prompt_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx approval help prompt commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approval__subcmd__help__subcmd__status_commands] )) ||
+_nyx__subcmd__approval__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx approval help status commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approval__subcmd__policy_commands] )) ||
+_nyx__subcmd__approval__subcmd__policy_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx approval policy commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approval__subcmd__prompt_commands] )) ||
+_nyx__subcmd__approval__subcmd__prompt_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx approval prompt commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approval__subcmd__status_commands] )) ||
+_nyx__subcmd__approval__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx approval status commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approvals_commands] )) ||
+_nyx__subcmd__approvals_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx approvals commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__approve_commands] )) ||
+_nyx__subcmd__approve_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx approve commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__browser_commands] )) ||
+_nyx__subcmd__browser_commands() {
+    local commands; commands=(
+'install:' \
+'uninstall:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx browser commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__browser__subcmd__help_commands] )) ||
+_nyx__subcmd__browser__subcmd__help_commands() {
+    local commands; commands=(
+'install:' \
+'uninstall:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx browser help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__browser__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__browser__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx browser help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__browser__subcmd__help__subcmd__install_commands] )) ||
+_nyx__subcmd__browser__subcmd__help__subcmd__install_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx browser help install commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__browser__subcmd__help__subcmd__uninstall_commands] )) ||
+_nyx__subcmd__browser__subcmd__help__subcmd__uninstall_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx browser help uninstall commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__browser__subcmd__install_commands] )) ||
+_nyx__subcmd__browser__subcmd__install_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx browser install commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__browser__subcmd__uninstall_commands] )) ||
+_nyx__subcmd__browser__subcmd__uninstall_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx browser uninstall commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__code_commands] )) ||
+_nyx__subcmd__code_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx code commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__completions_commands] )) ||
+_nyx__subcmd__completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx completions commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__copy_commands] )) ||
+_nyx__subcmd__copy_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx copy commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__daemon_commands] )) ||
+_nyx__subcmd__daemon_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx daemon commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__deny_commands] )) ||
+_nyx__subcmd__deny_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx deny commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__edit_commands] )) ||
+_nyx__subcmd__edit_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx edit commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__gen_commands] )) ||
+_nyx__subcmd__gen_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx gen commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__health_commands] )) ||
+_nyx__subcmd__health_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx health commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help_commands] )) ||
+_nyx__subcmd__help_commands() {
+    local commands; commands=(
+'init:' \
+'daemon:' \
+'status:' \
+'unlock:' \
+'lock:' \
+'stop:' \
+'vault:' \
+'add:' \
+'list:' \
+'show:' \
+'edit:' \
+'rm:' \
+'restore:' \
+'history:' \
+'code:' \
+'gen:' \
+'health:' \
+'copy:' \
+'import:' \
+'read:' \
+'inject:' \
+'run:' \
+'send:' \
+'receive:' \
+'request:' \
+'pair:' \
+'member:' \
+'recovery:' \
+'remote:' \
+'sync:' \
+'activity:' \
+'approvals:' \
+'approve:' \
+'deny:' \
+'passkey:' \
+'approval:' \
+'browser:' \
+'native-host:' \
+'completions:' \
+'mcp:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__activity_commands] )) ||
+_nyx__subcmd__help__subcmd__activity_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help activity commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__add_commands] )) ||
+_nyx__subcmd__help__subcmd__add_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help add commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__approval_commands] )) ||
+_nyx__subcmd__help__subcmd__approval_commands() {
+    local commands; commands=(
+'status:' \
+'prompt:' \
+'policy:' \
+    )
+    _describe -t commands 'nyx help approval commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__approval__subcmd__policy_commands] )) ||
+_nyx__subcmd__help__subcmd__approval__subcmd__policy_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help approval policy commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__approval__subcmd__prompt_commands] )) ||
+_nyx__subcmd__help__subcmd__approval__subcmd__prompt_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help approval prompt commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__approval__subcmd__status_commands] )) ||
+_nyx__subcmd__help__subcmd__approval__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help approval status commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__approvals_commands] )) ||
+_nyx__subcmd__help__subcmd__approvals_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help approvals commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__approve_commands] )) ||
+_nyx__subcmd__help__subcmd__approve_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help approve commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__browser_commands] )) ||
+_nyx__subcmd__help__subcmd__browser_commands() {
+    local commands; commands=(
+'install:' \
+'uninstall:' \
+    )
+    _describe -t commands 'nyx help browser commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__browser__subcmd__install_commands] )) ||
+_nyx__subcmd__help__subcmd__browser__subcmd__install_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help browser install commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__browser__subcmd__uninstall_commands] )) ||
+_nyx__subcmd__help__subcmd__browser__subcmd__uninstall_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help browser uninstall commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__code_commands] )) ||
+_nyx__subcmd__help__subcmd__code_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help code commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__completions_commands] )) ||
+_nyx__subcmd__help__subcmd__completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help completions commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__copy_commands] )) ||
+_nyx__subcmd__help__subcmd__copy_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help copy commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__daemon_commands] )) ||
+_nyx__subcmd__help__subcmd__daemon_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help daemon commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__deny_commands] )) ||
+_nyx__subcmd__help__subcmd__deny_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help deny commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__edit_commands] )) ||
+_nyx__subcmd__help__subcmd__edit_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help edit commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__gen_commands] )) ||
+_nyx__subcmd__help__subcmd__gen_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help gen commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__health_commands] )) ||
+_nyx__subcmd__help__subcmd__health_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help health commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__history_commands] )) ||
+_nyx__subcmd__help__subcmd__history_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help history commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__import_commands] )) ||
+_nyx__subcmd__help__subcmd__import_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help import commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__init_commands] )) ||
+_nyx__subcmd__help__subcmd__init_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help init commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__inject_commands] )) ||
+_nyx__subcmd__help__subcmd__inject_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help inject commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__list_commands] )) ||
+_nyx__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__lock_commands] )) ||
+_nyx__subcmd__help__subcmd__lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help lock commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__mcp_commands] )) ||
+_nyx__subcmd__help__subcmd__mcp_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help mcp commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__member_commands] )) ||
+_nyx__subcmd__help__subcmd__member_commands() {
+    local commands; commands=(
+'list:' \
+'role:' \
+'remove:' \
+'rotate:' \
+    )
+    _describe -t commands 'nyx help member commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__member__subcmd__list_commands] )) ||
+_nyx__subcmd__help__subcmd__member__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help member list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__member__subcmd__remove_commands] )) ||
+_nyx__subcmd__help__subcmd__member__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help member remove commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__member__subcmd__role_commands] )) ||
+_nyx__subcmd__help__subcmd__member__subcmd__role_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help member role commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__member__subcmd__rotate_commands] )) ||
+_nyx__subcmd__help__subcmd__member__subcmd__rotate_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help member rotate commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__native-host_commands] )) ||
+_nyx__subcmd__help__subcmd__native-host_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help native-host commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__pair_commands] )) ||
+_nyx__subcmd__help__subcmd__pair_commands() {
+    local commands; commands=(
+'start:' \
+'join:' \
+    )
+    _describe -t commands 'nyx help pair commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__pair__subcmd__join_commands] )) ||
+_nyx__subcmd__help__subcmd__pair__subcmd__join_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help pair join commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__pair__subcmd__start_commands] )) ||
+_nyx__subcmd__help__subcmd__pair__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help pair start commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__passkey_commands] )) ||
+_nyx__subcmd__help__subcmd__passkey_commands() {
+    local commands; commands=(
+'list:' \
+'rm:' \
+    )
+    _describe -t commands 'nyx help passkey commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__passkey__subcmd__list_commands] )) ||
+_nyx__subcmd__help__subcmd__passkey__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help passkey list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__passkey__subcmd__rm_commands] )) ||
+_nyx__subcmd__help__subcmd__passkey__subcmd__rm_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help passkey rm commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__read_commands] )) ||
+_nyx__subcmd__help__subcmd__read_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help read commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__receive_commands] )) ||
+_nyx__subcmd__help__subcmd__receive_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help receive commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__recovery_commands] )) ||
+_nyx__subcmd__help__subcmd__recovery_commands() {
+    local commands; commands=(
+'split:' \
+'combine:' \
+'rotate:' \
+'clear-fraud:' \
+'pin:' \
+    )
+    _describe -t commands 'nyx help recovery commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__recovery__subcmd__clear-fraud_commands] )) ||
+_nyx__subcmd__help__subcmd__recovery__subcmd__clear-fraud_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help recovery clear-fraud commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__recovery__subcmd__combine_commands] )) ||
+_nyx__subcmd__help__subcmd__recovery__subcmd__combine_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help recovery combine commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__recovery__subcmd__pin_commands] )) ||
+_nyx__subcmd__help__subcmd__recovery__subcmd__pin_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help recovery pin commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__recovery__subcmd__rotate_commands] )) ||
+_nyx__subcmd__help__subcmd__recovery__subcmd__rotate_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help recovery rotate commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__recovery__subcmd__split_commands] )) ||
+_nyx__subcmd__help__subcmd__recovery__subcmd__split_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help recovery split commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__remote_commands] )) ||
+_nyx__subcmd__help__subcmd__remote_commands() {
+    local commands; commands=(
+'add:' \
+'add-s3:' \
+    )
+    _describe -t commands 'nyx help remote commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__remote__subcmd__add_commands] )) ||
+_nyx__subcmd__help__subcmd__remote__subcmd__add_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help remote add commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__remote__subcmd__add-s3_commands] )) ||
+_nyx__subcmd__help__subcmd__remote__subcmd__add-s3_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help remote add-s3 commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__request_commands] )) ||
+_nyx__subcmd__help__subcmd__request_commands() {
+    local commands; commands=(
+'create:' \
+'fulfill:' \
+'open:' \
+    )
+    _describe -t commands 'nyx help request commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__request__subcmd__create_commands] )) ||
+_nyx__subcmd__help__subcmd__request__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help request create commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__request__subcmd__fulfill_commands] )) ||
+_nyx__subcmd__help__subcmd__request__subcmd__fulfill_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help request fulfill commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__request__subcmd__open_commands] )) ||
+_nyx__subcmd__help__subcmd__request__subcmd__open_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help request open commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__restore_commands] )) ||
+_nyx__subcmd__help__subcmd__restore_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help restore commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__rm_commands] )) ||
+_nyx__subcmd__help__subcmd__rm_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help rm commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__run_commands] )) ||
+_nyx__subcmd__help__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help run commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__send_commands] )) ||
+_nyx__subcmd__help__subcmd__send_commands() {
+    local commands; commands=(
+'create:' \
+'ls:' \
+'revoke:' \
+    )
+    _describe -t commands 'nyx help send commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__send__subcmd__create_commands] )) ||
+_nyx__subcmd__help__subcmd__send__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help send create commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__send__subcmd__ls_commands] )) ||
+_nyx__subcmd__help__subcmd__send__subcmd__ls_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help send ls commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__send__subcmd__revoke_commands] )) ||
+_nyx__subcmd__help__subcmd__send__subcmd__revoke_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help send revoke commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__show_commands] )) ||
+_nyx__subcmd__help__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help show commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__status_commands] )) ||
+_nyx__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help status commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__stop_commands] )) ||
+_nyx__subcmd__help__subcmd__stop_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help stop commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__sync_commands] )) ||
+_nyx__subcmd__help__subcmd__sync_commands() {
+    local commands; commands=(
+'peer:' \
+'remote:' \
+'auto:' \
+    )
+    _describe -t commands 'nyx help sync commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__sync__subcmd__auto_commands] )) ||
+_nyx__subcmd__help__subcmd__sync__subcmd__auto_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help sync auto commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__sync__subcmd__peer_commands] )) ||
+_nyx__subcmd__help__subcmd__sync__subcmd__peer_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help sync peer commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__sync__subcmd__remote_commands] )) ||
+_nyx__subcmd__help__subcmd__sync__subcmd__remote_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help sync remote commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__unlock_commands] )) ||
+_nyx__subcmd__help__subcmd__unlock_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help unlock commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__vault_commands] )) ||
+_nyx__subcmd__help__subcmd__vault_commands() {
+    local commands; commands=(
+'list:' \
+'create:' \
+'compact:' \
+    )
+    _describe -t commands 'nyx help vault commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__vault__subcmd__compact_commands] )) ||
+_nyx__subcmd__help__subcmd__vault__subcmd__compact_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help vault compact commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__vault__subcmd__create_commands] )) ||
+_nyx__subcmd__help__subcmd__vault__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help vault create commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__help__subcmd__vault__subcmd__list_commands] )) ||
+_nyx__subcmd__help__subcmd__vault__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx help vault list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__history_commands] )) ||
+_nyx__subcmd__history_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx history commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__import_commands] )) ||
+_nyx__subcmd__import_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx import commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__init_commands] )) ||
+_nyx__subcmd__init_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx init commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__inject_commands] )) ||
+_nyx__subcmd__inject_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx inject commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__list_commands] )) ||
+_nyx__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__lock_commands] )) ||
+_nyx__subcmd__lock_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx lock commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__mcp_commands] )) ||
+_nyx__subcmd__mcp_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx mcp commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member_commands] )) ||
+_nyx__subcmd__member_commands() {
+    local commands; commands=(
+'list:' \
+'role:' \
+'remove:' \
+'rotate:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx member commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__help_commands] )) ||
+_nyx__subcmd__member__subcmd__help_commands() {
+    local commands; commands=(
+'list:' \
+'role:' \
+'remove:' \
+'rotate:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx member help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__member__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx member help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__help__subcmd__list_commands] )) ||
+_nyx__subcmd__member__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx member help list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__help__subcmd__remove_commands] )) ||
+_nyx__subcmd__member__subcmd__help__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx member help remove commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__help__subcmd__role_commands] )) ||
+_nyx__subcmd__member__subcmd__help__subcmd__role_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx member help role commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__help__subcmd__rotate_commands] )) ||
+_nyx__subcmd__member__subcmd__help__subcmd__rotate_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx member help rotate commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__list_commands] )) ||
+_nyx__subcmd__member__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx member list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__remove_commands] )) ||
+_nyx__subcmd__member__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx member remove commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__role_commands] )) ||
+_nyx__subcmd__member__subcmd__role_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx member role commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__member__subcmd__rotate_commands] )) ||
+_nyx__subcmd__member__subcmd__rotate_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx member rotate commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__native-host_commands] )) ||
+_nyx__subcmd__native-host_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx native-host commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__pair_commands] )) ||
+_nyx__subcmd__pair_commands() {
+    local commands; commands=(
+'start:' \
+'join:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx pair commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__pair__subcmd__help_commands] )) ||
+_nyx__subcmd__pair__subcmd__help_commands() {
+    local commands; commands=(
+'start:' \
+'join:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx pair help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__pair__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__pair__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx pair help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__pair__subcmd__help__subcmd__join_commands] )) ||
+_nyx__subcmd__pair__subcmd__help__subcmd__join_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx pair help join commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__pair__subcmd__help__subcmd__start_commands] )) ||
+_nyx__subcmd__pair__subcmd__help__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx pair help start commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__pair__subcmd__join_commands] )) ||
+_nyx__subcmd__pair__subcmd__join_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx pair join commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__pair__subcmd__start_commands] )) ||
+_nyx__subcmd__pair__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx pair start commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__passkey_commands] )) ||
+_nyx__subcmd__passkey_commands() {
+    local commands; commands=(
+'list:' \
+'rm:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx passkey commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__passkey__subcmd__help_commands] )) ||
+_nyx__subcmd__passkey__subcmd__help_commands() {
+    local commands; commands=(
+'list:' \
+'rm:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx passkey help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__passkey__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__passkey__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx passkey help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__passkey__subcmd__help__subcmd__list_commands] )) ||
+_nyx__subcmd__passkey__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx passkey help list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__passkey__subcmd__help__subcmd__rm_commands] )) ||
+_nyx__subcmd__passkey__subcmd__help__subcmd__rm_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx passkey help rm commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__passkey__subcmd__list_commands] )) ||
+_nyx__subcmd__passkey__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx passkey list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__passkey__subcmd__rm_commands] )) ||
+_nyx__subcmd__passkey__subcmd__rm_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx passkey rm commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__read_commands] )) ||
+_nyx__subcmd__read_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx read commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__receive_commands] )) ||
+_nyx__subcmd__receive_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx receive commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery_commands] )) ||
+_nyx__subcmd__recovery_commands() {
+    local commands; commands=(
+'split:' \
+'combine:' \
+'rotate:' \
+'clear-fraud:' \
+'pin:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx recovery commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__clear-fraud_commands] )) ||
+_nyx__subcmd__recovery__subcmd__clear-fraud_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery clear-fraud commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__combine_commands] )) ||
+_nyx__subcmd__recovery__subcmd__combine_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery combine commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__help_commands] )) ||
+_nyx__subcmd__recovery__subcmd__help_commands() {
+    local commands; commands=(
+'split:' \
+'combine:' \
+'rotate:' \
+'clear-fraud:' \
+'pin:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx recovery help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__help__subcmd__clear-fraud_commands] )) ||
+_nyx__subcmd__recovery__subcmd__help__subcmd__clear-fraud_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery help clear-fraud commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__help__subcmd__combine_commands] )) ||
+_nyx__subcmd__recovery__subcmd__help__subcmd__combine_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery help combine commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__recovery__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__help__subcmd__pin_commands] )) ||
+_nyx__subcmd__recovery__subcmd__help__subcmd__pin_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery help pin commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__help__subcmd__rotate_commands] )) ||
+_nyx__subcmd__recovery__subcmd__help__subcmd__rotate_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery help rotate commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__help__subcmd__split_commands] )) ||
+_nyx__subcmd__recovery__subcmd__help__subcmd__split_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery help split commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__pin_commands] )) ||
+_nyx__subcmd__recovery__subcmd__pin_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery pin commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__rotate_commands] )) ||
+_nyx__subcmd__recovery__subcmd__rotate_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery rotate commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__recovery__subcmd__split_commands] )) ||
+_nyx__subcmd__recovery__subcmd__split_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx recovery split commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__remote_commands] )) ||
+_nyx__subcmd__remote_commands() {
+    local commands; commands=(
+'add:' \
+'add-s3:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx remote commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__remote__subcmd__add_commands] )) ||
+_nyx__subcmd__remote__subcmd__add_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx remote add commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__remote__subcmd__add-s3_commands] )) ||
+_nyx__subcmd__remote__subcmd__add-s3_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx remote add-s3 commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__remote__subcmd__help_commands] )) ||
+_nyx__subcmd__remote__subcmd__help_commands() {
+    local commands; commands=(
+'add:' \
+'add-s3:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx remote help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__remote__subcmd__help__subcmd__add_commands] )) ||
+_nyx__subcmd__remote__subcmd__help__subcmd__add_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx remote help add commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__remote__subcmd__help__subcmd__add-s3_commands] )) ||
+_nyx__subcmd__remote__subcmd__help__subcmd__add-s3_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx remote help add-s3 commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__remote__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__remote__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx remote help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__request_commands] )) ||
+_nyx__subcmd__request_commands() {
+    local commands; commands=(
+'create:' \
+'fulfill:' \
+'open:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx request commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__request__subcmd__create_commands] )) ||
+_nyx__subcmd__request__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx request create commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__request__subcmd__fulfill_commands] )) ||
+_nyx__subcmd__request__subcmd__fulfill_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx request fulfill commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__request__subcmd__help_commands] )) ||
+_nyx__subcmd__request__subcmd__help_commands() {
+    local commands; commands=(
+'create:' \
+'fulfill:' \
+'open:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx request help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__request__subcmd__help__subcmd__create_commands] )) ||
+_nyx__subcmd__request__subcmd__help__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx request help create commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__request__subcmd__help__subcmd__fulfill_commands] )) ||
+_nyx__subcmd__request__subcmd__help__subcmd__fulfill_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx request help fulfill commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__request__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__request__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx request help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__request__subcmd__help__subcmd__open_commands] )) ||
+_nyx__subcmd__request__subcmd__help__subcmd__open_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx request help open commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__request__subcmd__open_commands] )) ||
+_nyx__subcmd__request__subcmd__open_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx request open commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__restore_commands] )) ||
+_nyx__subcmd__restore_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx restore commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__rm_commands] )) ||
+_nyx__subcmd__rm_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx rm commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__run_commands] )) ||
+_nyx__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx run commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__send_commands] )) ||
+_nyx__subcmd__send_commands() {
+    local commands; commands=(
+'create:' \
+'ls:' \
+'revoke:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx send commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__send__subcmd__create_commands] )) ||
+_nyx__subcmd__send__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx send create commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__send__subcmd__help_commands] )) ||
+_nyx__subcmd__send__subcmd__help_commands() {
+    local commands; commands=(
+'create:' \
+'ls:' \
+'revoke:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx send help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__send__subcmd__help__subcmd__create_commands] )) ||
+_nyx__subcmd__send__subcmd__help__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx send help create commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__send__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__send__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx send help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__send__subcmd__help__subcmd__ls_commands] )) ||
+_nyx__subcmd__send__subcmd__help__subcmd__ls_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx send help ls commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__send__subcmd__help__subcmd__revoke_commands] )) ||
+_nyx__subcmd__send__subcmd__help__subcmd__revoke_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx send help revoke commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__send__subcmd__ls_commands] )) ||
+_nyx__subcmd__send__subcmd__ls_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx send ls commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__send__subcmd__revoke_commands] )) ||
+_nyx__subcmd__send__subcmd__revoke_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx send revoke commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__show_commands] )) ||
+_nyx__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx show commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__status_commands] )) ||
+_nyx__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx status commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__stop_commands] )) ||
+_nyx__subcmd__stop_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx stop commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__sync_commands] )) ||
+_nyx__subcmd__sync_commands() {
+    local commands; commands=(
+'peer:' \
+'remote:' \
+'auto:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx sync commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__sync__subcmd__auto_commands] )) ||
+_nyx__subcmd__sync__subcmd__auto_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx sync auto commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__sync__subcmd__help_commands] )) ||
+_nyx__subcmd__sync__subcmd__help_commands() {
+    local commands; commands=(
+'peer:' \
+'remote:' \
+'auto:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx sync help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__sync__subcmd__help__subcmd__auto_commands] )) ||
+_nyx__subcmd__sync__subcmd__help__subcmd__auto_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx sync help auto commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__sync__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__sync__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx sync help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__sync__subcmd__help__subcmd__peer_commands] )) ||
+_nyx__subcmd__sync__subcmd__help__subcmd__peer_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx sync help peer commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__sync__subcmd__help__subcmd__remote_commands] )) ||
+_nyx__subcmd__sync__subcmd__help__subcmd__remote_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx sync help remote commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__sync__subcmd__peer_commands] )) ||
+_nyx__subcmd__sync__subcmd__peer_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx sync peer commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__sync__subcmd__remote_commands] )) ||
+_nyx__subcmd__sync__subcmd__remote_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx sync remote commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__unlock_commands] )) ||
+_nyx__subcmd__unlock_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx unlock commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__vault_commands] )) ||
+_nyx__subcmd__vault_commands() {
+    local commands; commands=(
+'list:' \
+'create:' \
+'compact:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx vault commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__vault__subcmd__compact_commands] )) ||
+_nyx__subcmd__vault__subcmd__compact_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx vault compact commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__vault__subcmd__create_commands] )) ||
+_nyx__subcmd__vault__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx vault create commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__vault__subcmd__help_commands] )) ||
+_nyx__subcmd__vault__subcmd__help_commands() {
+    local commands; commands=(
+'list:' \
+'create:' \
+'compact:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'nyx vault help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__vault__subcmd__help__subcmd__compact_commands] )) ||
+_nyx__subcmd__vault__subcmd__help__subcmd__compact_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx vault help compact commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__vault__subcmd__help__subcmd__create_commands] )) ||
+_nyx__subcmd__vault__subcmd__help__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx vault help create commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__vault__subcmd__help__subcmd__help_commands] )) ||
+_nyx__subcmd__vault__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx vault help help commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__vault__subcmd__help__subcmd__list_commands] )) ||
+_nyx__subcmd__vault__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx vault help list commands' commands "$@"
+}
+(( $+functions[_nyx__subcmd__vault__subcmd__list_commands] )) ||
+_nyx__subcmd__vault__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'nyx vault list commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_nyx" ]; then
+    _nyx "$@"
+else
+    compdef _nyx nyx
+fi

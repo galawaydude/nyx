@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy (test-support)
+        run: cargo clippy -p nyx-net --features test-support --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Unsafe audit
+        run: |
+          found="$(grep -rln 'unsafe {' crates/ | sort -u)"
+          expected="$(printf '%s\n' crates/nyx-broker/src/proc_guard.rs crates/nyx-crypto/src/mem.rs crates/nyx-store/src/lock.rs)"
+          if [ "$found" != "$expected" ]; then
+            echo "unexpected unsafe blocks:"
+            echo "$found"
+            exit 1
+          fi
+      - name: Completions are current
+        run: |
+          cargo build --locked -p nyx-cli
+          ./target/debug/nyx completions bash | diff -u dist/completions/nyx.bash -
+          ./target/debug/nyx completions zsh | diff -u dist/completions/_nyx -
+          ./target/debug/nyx completions fish | diff -u dist/completions/nyx.fish -
+
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax
+        run: for f in extensions/browser/*.js; do node --check "$f"; done
+      - name: Tests
+        run: node --test extensions/browser/test/
+
+  deb:
+    runs-on: ubuntu-latest
+    needs: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+      - name: Build package
+        run: |
+          cargo build --release --locked -p nyx-cli -p nyx-remote-server
+          cargo deb -p nyx-cli --no-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nyx-deb
+          path: target/debian/*.deb

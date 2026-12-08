@@ -1,8 +1,11 @@
 [package]
 name = "nyx-cli"
+description = "Post-quantum, local-first password manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage = "https://github.com/galawaydude/nyx"
+repository = "https://github.com/galawaydude/nyx"
 
 [[bin]]
 name = "nyx"
@@ -10,6 +13,30 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[package.metadata.deb]
+name = "nyx"
+maintainer = "Nyx developers"
+copyright = "Nyx developers"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+recommends = "pinentry-gnome3 | pinentry-qt | pinentry-curses"
+extended-description = "Local-first password manager with post-quantum sync, a key-holding daemon, browser integration and S3-compatible blind remotes."
+assets = [
+    ["target/release/nyx", "usr/bin/", "755"],
+    ["target/release/nyx-remote-server", "usr/bin/", "755"],
+    ["../../dist/systemd/nyx-daemon.service", "usr/lib/systemd/user/", "644"],
+    ["../../dist/completions/nyx.bash", "usr/share/bash-completion/completions/nyx", "644"],
+    ["../../dist/completions/_nyx", "usr/share/zsh/vendor-completions/_nyx", "644"],
+    ["../../dist/completions/nyx.fish", "usr/share/fish/vendor_completions.d/nyx.fish", "644"],
+    ["../../README.md", "usr/share/doc/nyx/README.md", "644"],
+    ["../../docs/ARCHITECTURE.md", "usr/share/doc/nyx/ARCHITECTURE.md", "644"],
+    ["../../extensions/browser/*.js", "usr/share/nyx/browser-extension/", "644"],
+    ["../../extensions/browser/*.json", "usr/share/nyx/browser-extension/", "644"],
+    ["../../extensions/browser/*.html", "usr/share/nyx/browser-extension/", "644"],
+    ["../../extensions/browser/*.css", "usr/share/nyx/browser-extension/", "644"],
+]
 
 [dependencies]
 aes.workspace = true

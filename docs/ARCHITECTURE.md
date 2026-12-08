@@ -263,4 +263,11 @@ webauthn-shim.js  --"nyx-req:"JSON-->  content.js  --runtime.sendMessage-->  bac
 2. Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
 3. Verify no `unsafe` was added outside the three audited low-level files (`rg "unsafe \{" crates/` must match only
    `nyx-crypto/src/mem.rs`, `nyx-store/src/lock.rs`, and `nyx-broker/src/proc_guard.rs`).
-4. Generate shell completions (`nyx completions bash|zsh|fish`) into `dist/completions/`.
+4. Regenerate shell completions (`nyx completions bash|zsh|fish`) into `dist/completions/` (`nyx.bash`, `_nyx`,
+   `nyx.fish`); CI diffs them against the built binary.
+5. Bump `pkgver` in `dist/arch/PKGBUILD` and the URL plus `sha256` in `dist/homebrew/nyx.rb`. Set the PKGBUILD
+   `sha256sums` from the tagged tarball.
+6. Build the Debian package with `cargo build --release -p nyx-cli -p nyx-remote-server && cargo deb -p nyx-cli
+   --no-build`. It ships both binaries, the systemd user unit, completions, docs and the unpacked extension.
+7. `node --test extensions/browser/test/` must pass. To publish a packed CRX, sign it with the key whose public half
+   is the manifest `key`; that private key is never stored in the repository.

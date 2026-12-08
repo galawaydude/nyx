@@ -1,0 +1,47 @@
+pkgname=nyx
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Post-quantum, local-first password manager"
+arch=('x86_64' 'aarch64')
+url="https://github.com/galawaydude/nyx"
+license=('MIT OR Apache-2.0')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo' 'cmake')
+optdepends=('pinentry: daemon-owned approval prompts')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p nyx-cli -p nyx-remote-server
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/nyx "$pkgdir/usr/bin/nyx"
+  install -Dm755 target/release/nyx-remote-server "$pkgdir/usr/bin/nyx-remote-server"
+  install -Dm644 dist/systemd/nyx-daemon.service "$pkgdir/usr/lib/systemd/user/nyx-daemon.service"
+  install -Dm644 dist/completions/nyx.bash "$pkgdir/usr/share/bash-completion/completions/nyx"
+  install -Dm644 dist/completions/_nyx "$pkgdir/usr/share/zsh/site-functions/_nyx"
+  install -Dm644 dist/completions/nyx.fish "$pkgdir/usr/share/fish/vendor_completions.d/nyx.fish"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/nyx/README.md"
+  install -Dm644 docs/ARCHITECTURE.md "$pkgdir/usr/share/doc/nyx/ARCHITECTURE.md"
+  install -d "$pkgdir/usr/share/nyx"
+  cp -r extensions/browser "$pkgdir/usr/share/nyx/browser-extension"
+  rm -rf "$pkgdir/usr/share/nyx/browser-extension/test"
+}

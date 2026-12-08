@@ -1,0 +1,20 @@
+[Unit]
+Description=Nyx password manager daemon
+Documentation=https://github.com/galawaydude/nyx
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/nyx daemon
+Restart=on-failure
+RestartSec=2
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target
