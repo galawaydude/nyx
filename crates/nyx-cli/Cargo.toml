@@ -46,4 +46,5 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+nyx-net = { path = "../nyx-net", features = ["test-support"] }
 tempfile.workspace = true

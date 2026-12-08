@@ -122,6 +122,23 @@ Invariants:
   connections / `--max-bytes` (`507`) / `--allow-prefix`. Clients can pin self-signed servers via
   `RemoteConfig::tls_pin_sha256` (verifying both SPKI SHA-256 and TLS handshake signatures).
 
+- **S3-compatible remotes** (`nyx-net/src/s3_remote.rs`, `nyx-sigv4`):
+  - `S3ObjectStore` implements `BlindObjectStore`, and `AnyObjectStore`/`RemoteSpec` let the daemon treat HTTP
+    and S3 remotes uniformly. `RemoteConfig.s3: Option<S3Settings>` is backward-compatible; the secret access key
+    reuses the encrypted `token` slot.
+  - Clients come from the same `guarded_client` as `HttpObjectStore`: DNS pinned to the vetted addresses, SSRF
+    policy, no proxy, no redirects, optional SPKI pin.
+  - Object keys are validated with `is_valid_object_key` before being prefixed and URI-encoded.
+  - List results must start with the configured prefix and the requested list prefix and pass key validation;
+    anything else is counted as quarantined.
+  - Pagination is bounded (1,000 keys/page, 1,000 pages, token loop and size checks); list XML is parsed with
+    `roxmltree` with DTDs disabled.
+  - `409` on a conditional `PUT` is resolved by reading the key back, never by assuming it exists.
+  - `nyx-sigv4` is I/O-free (canonical request, string to sign, HMAC key chain, `amz_date`). Its tests use AWS's
+    published signing-key, `get-vanilla` and S3 GET/PUT/list/lifecycle examples.
+  - `nyx-net`'s `test-support` feature provides `s3_mock::MockS3`, which re-verifies every request's SigV4
+    signature and payload hash and implements conditional PUT, GET, DELETE and paginated `ListObjectsV2`.
+
 ## 8. Origin Matching & PSL Refresh (`nyx-core/src/origin.rs`)
 
 - Vendors `public_suffix_list.dat` via `include_str!` with `*` wildcards and `!` exceptions, normalizing hosts

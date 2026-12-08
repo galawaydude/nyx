@@ -401,6 +401,27 @@ enum RemoteCmd {
         #[arg(long)]
         allow_private: bool,
     },
+    AddS3 {
+        name: String,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        bucket: String,
+        #[arg(long, default_value = "us-east-1")]
+        region: String,
+        #[arg(long, default_value = "")]
+        prefix: String,
+        #[arg(long = "access-key-id")]
+        access_key_id: Option<String>,
+        #[arg(long)]
+        virtual_hosted: bool,
+        #[arg(long = "pin-sha256")]
+        pin_sha256: Option<String>,
+        #[arg(long)]
+        allow_insecure_loopback: bool,
+        #[arg(long)]
+        allow_private: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1746,6 +1767,57 @@ async fn main() -> Result<()> {
                         allow_insecure_loopback,
                         allow_private,
                         tls_pin_sha256: pin_sha256,
+                        s3: None,
+                    },
+                    true,
+                )
+                .await?;
+                print_ok_or_err(resp)?;
+            }
+            RemoteCmd::AddS3 {
+                name,
+                endpoint,
+                bucket,
+                region,
+                prefix,
+                access_key_id,
+                virtual_hosted,
+                pin_sha256,
+                allow_insecure_loopback,
+                allow_private,
+            } => {
+                let access_key_id = match access_key_id {
+                    Some(k) => k,
+                    None => std::env::var("AWS_ACCESS_KEY_ID")
+                        .ok()
+                        .filter(|k| !k.is_empty())
+                        .map_or_else(|| read_prompt_line("Access key ID: "), Ok)?,
+                };
+                let secret = match std::env::var("AWS_SECRET_ACCESS_KEY") {
+                    Ok(t) if !t.is_empty() => Zeroizing::new(t),
+                    _ => read_secret_line("Secret access key: ")?,
+                };
+                let session_token = std::env::var("AWS_SESSION_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty())
+                    .map(Zeroizing::new);
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::RemoteAdd {
+                        name,
+                        url: endpoint,
+                        token: secret,
+                        allow_insecure_loopback,
+                        allow_private,
+                        tls_pin_sha256: pin_sha256,
+                        s3: Some(nyx_cli::proto::S3RemoteSpec {
+                            bucket,
+                            region,
+                            prefix,
+                            virtual_hosted,
+                            access_key_id,
+                            session_token,
+                        }),
                     },
                     true,
                 )

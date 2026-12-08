@@ -12,6 +12,9 @@ pub mod discovery;
 pub mod http_remote;
 pub mod limits;
 pub mod pair_transport;
+pub mod s3_remote;
+#[cfg(any(test, feature = "test-support"))]
+pub mod s3_mock;
 pub mod send_transport;
 pub mod sync_transport;
 pub mod tls;

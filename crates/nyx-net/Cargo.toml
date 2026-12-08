@@ -15,10 +15,12 @@ hmac.workspace = true
 nyx-core = { path = "../nyx-core" }
 nyx-crypto = { path = "../nyx-crypto" }
 nyx-send = { path = "../nyx-send" }
+nyx-sigv4 = { path = "../nyx-sigv4" }
 nyx-store = { path = "../nyx-store" }
 nyx-sync = { path = "../nyx-sync" }
 rand_core.workspace = true
 reqwest.workspace = true
+roxmltree.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,6 +30,14 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 url.workspace = true
 zeroize.workspace = true
+bytes = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+
+[features]
+test-support = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 
 [dev-dependencies]
 bytes.workspace = true

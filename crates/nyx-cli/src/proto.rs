@@ -251,6 +251,8 @@ pub enum DaemonRequest {
         allow_private: bool,
         #[serde(default)]
         tls_pin_sha256: Option<String>,
+        #[serde(default)]
+        s3: Option<S3RemoteSpec>,
     },
     SyncPeer {
         vault: Option<String>,
@@ -551,6 +553,7 @@ impl fmt::Debug for DaemonRequest {
                 allow_insecure_loopback,
                 allow_private,
                 tls_pin_sha256,
+                s3,
             } => f
                 .debug_struct("RemoteAdd")
                 .field("name", name)
@@ -559,6 +562,7 @@ impl fmt::Debug for DaemonRequest {
                 .field("allow_insecure_loopback", allow_insecure_loopback)
                 .field("allow_private", allow_private)
                 .field("tls_pin_sha256", tls_pin_sha256)
+                .field("s3", s3)
                 .finish(),
             Self::SyncPeer {
                 vault,
@@ -794,6 +798,33 @@ pub struct AutoSyncTargetStatus {
     pub last_ok_unix: Option<u64>,
     pub last_err: Option<String>,
     pub next_attempt_unix: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct S3RemoteSpec {
+    pub bucket: String,
+    pub region: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub virtual_hosted: bool,
+    pub access_key_id: String,
+    #[serde(default, with = "serde_opt_zeroizing_string")]
+    pub session_token: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for S3RemoteSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3RemoteSpec")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("prefix", &self.prefix)
+            .field("virtual_hosted", &self.virtual_hosted)
+            .field("access_key_id", &self.access_key_id)
+            .field("session_token", &self.session_token.as_ref().map(|_| REDACTED))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

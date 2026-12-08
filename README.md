@@ -4,7 +4,7 @@ A decentralized password manager and zero-trust secret broker, written in Rust.
 
 No accounts, no central servers. Vaults use post-quantum hybrid encryption (`ML-KEM-768 + X25519`), signed causal DAGs, crash-safe append-only storage, mutual-auth TLS 1.3 (`X25519MLKEM768` + RFC 7250 raw public keys) sync/pairing, and a local broker for running commands and AI agents without exposing raw secrets.
 
-> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; daemon-owned approval prompt, browser native messaging host and MV3 extension; Desktop UI next).
+> Status: alpha (core engine, live PQ networking & LAN discovery, self-hosted blind remote server, importers, auto-sync, clipboard hygiene, opt-in HIBP check, live Send, approvals, passkey foundation, CLI, broker & MCP implemented; daemon-owned approval prompt, browser native messaging host and MV3 extension, KeePass/1Password/browser importers, S3-compatible remotes; Desktop UI next).
 
 ## Quick Start
 
@@ -84,6 +84,31 @@ NYX_REMOTE_TOKEN=my-strong-token nyx remote add home https://192.168.1.10:8443 \
   --allow-private --pin-sha256 <64-hex>
 nyx sync remote home
 ```
+
+## S3-Compatible Remotes (AWS S3, Cloudflare R2, MinIO)
+
+Any S3-compatible bucket can act as a blind remote. Objects are the same encrypted, content-addressed frames the self-hosted server stores; the bucket never sees plaintext or vault names.
+
+```sh
+export AWS_SECRET_ACCESS_KEY=...          # or omit to be prompted; never passed on the command line
+nyx remote add-s3 r2 --endpoint https://<account>.r2.cloudflarestorage.com \
+  --bucket nyx --region auto --prefix vaults/ --access-key-id <id>
+nyx remote add-s3 aws --endpoint https://s3.eu-central-1.amazonaws.com \
+  --bucket my-nyx --region eu-central-1 --access-key-id <id>
+nyx remote add-s3 nas --endpoint https://192.168.1.20:9000 --bucket nyx \
+  --access-key-id <id> --allow-private --pin-sha256 <64-hex>   # MinIO on the LAN
+nyx sync remote r2
+```
+
+- Requests are signed with AWS Signature V4 (signed payload hash, optional `AWS_SESSION_TOKEN`). The pure signer lives in `crates/nyx-sigv4` and is tested against AWS's published examples.
+- New objects use conditional `PUT` with `If-None-Match: *`, so concurrent writers can't overwrite each other. AWS S3, R2 and recent MinIO support this; an endpoint that doesn't fails with HTTP 501.
+- Lists use paginated `ListObjectsV2`, with the same caps and quarantine of unexpected keys as the HTTP remote.
+- Addressing is path-style by default. `--virtual-hosted` switches to `https://<bucket>.<endpoint>`; bucket names containing dots are then refused.
+- The same SSRF policy as the HTTP remote applies:
+  - HTTPS only, except explicit loopback;
+  - private ranges only with `--allow-private`;
+  - link-local and cloud metadata addresses are always blocked;
+  - redirects are refused.
 
 ## Auto-Sync
 

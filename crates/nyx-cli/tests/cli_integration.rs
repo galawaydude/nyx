@@ -772,6 +772,7 @@ fn daemon_request_debug_redacts() {
             allow_insecure_loopback: false,
             allow_private: false,
             tls_pin_sha256: None,
+            s3: None,
         },
         DaemonRequest::ApprovalDecide {
             id: "req-1".into(),
@@ -3458,4 +3459,93 @@ fn e2e_import_kdbx_1pux_and_browser_csv() {
     assert!(out.contains("Imported 1 item(s)"), "{out}");
     let shop = run_nyx_ok(&dir, &["show", "Shop", "--reveal"], None, &[]);
     assert!(shop.contains("shop-pw-9"));
+}
+
+#[test]
+fn e2e_s3_remote_roundtrip_between_paired_devices() {
+    use nyx_net::s3_mock::MockS3;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("alice");
+    let dir_b = tmp.path().join("bob");
+    let (_daemon_a, _) = init_and_unlock_device(&dir_a, "alice", "shared", &[]);
+    let (_daemon_b, _) = init_and_unlock_device(&dir_b, "bob", "bob-local", &[]);
+
+    let mut pair_child = Command::new(nyx_bin())
+        .arg("--data-dir")
+        .arg(&dir_a)
+        .args(["pair", "start", "--vault", "shared", "--role", "editor", "--listen", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (p_addr, p_code, p_fp, _) = parse_pair_offer_from_lines(pair_child.stdout.take().unwrap());
+    run_nyx_ok(&dir_b, &["pair", "join", &p_addr, &p_code, "--expect-fp", &p_fp], None, &[]);
+    assert!(pair_child.wait_with_output().unwrap().status.success());
+
+    run_nyx_ok(
+        &dir_a,
+        &["add", "S3 Item", "-f", "password=s3-roundtrip-secret", "--vault", "shared"],
+        None,
+        &[],
+    );
+
+    let creds = nyx_net::s3_remote::credentials("AKIAE2ETEST0001", "e2e-secret-access-key", None);
+    let mock = rt.block_on(MockS3::start("nyx-e2e", "us-east-1", creds)).unwrap();
+    mock.state.lock().unwrap().page_size = 3;
+    let endpoint = mock.endpoint();
+    for d in [&dir_a, &dir_b] {
+        run_nyx_ok(
+            d,
+            &[
+                "remote", "add-s3", "origin", "--endpoint", &endpoint, "--bucket", "nyx-e2e", "--prefix", "vaults/",
+                "--access-key-id", "AKIAE2ETEST0001", "--allow-insecure-loopback",
+            ],
+            None,
+            &[("AWS_SECRET_ACCESS_KEY", "e2e-secret-access-key")],
+        );
+    }
+
+    let push = run_nyx(&dir_a, &["sync", "remote", "origin", "--vault", "shared"], None, &[]);
+    assert_eq!(push.status.code(), Some(0), "{}", String::from_utf8_lossy(&push.stderr));
+    {
+        let st = mock.state.lock().unwrap();
+        assert!(!st.objects.is_empty());
+        assert!(st.objects.keys().all(|k| k.starts_with("vaults/")), "{:?}", st.objects.keys().collect::<Vec<_>>());
+        assert!(
+            st.objects.values().all(|v| !v.windows(19).any(|w| w == b"s3-roundtrip-secret")),
+            "remote objects must be ciphertext only"
+        );
+        assert_eq!(st.auth_failures, 0);
+    }
+
+    let pull = run_nyx(&dir_b, &["sync", "remote", "origin", "--vault", "shared"], None, &[]);
+    assert_eq!(pull.status.code(), Some(0), "{}", String::from_utf8_lossy(&pull.stderr));
+    let shown = run_nyx_ok(&dir_b, &["show", "S3 Item", "--vault", "shared", "--reveal"], None, &[]);
+    assert!(shown.contains("s3-roundtrip-secret"), "{shown}");
+
+    run_nyx_ok(
+        &dir_a,
+        &[
+            "remote", "add-s3", "badkey", "--endpoint", &endpoint, "--bucket", "nyx-e2e",
+            "--access-key-id", "AKIAE2ETEST0001", "--allow-insecure-loopback",
+        ],
+        None,
+        &[("AWS_SECRET_ACCESS_KEY", "wrong-secret-value-123")],
+    );
+    let bad = run_nyx(&dir_a, &["sync", "remote", "badkey", "--vault", "shared"], None, &[]);
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("403"), "{bad_err}");
+    assert!(!bad_err.contains("wrong-secret-value-123"));
+    assert!(mock.state.lock().unwrap().auth_failures >= 1);
+
+    let invalid = run_nyx(
+        &dir_a,
+        &["remote", "add-s3", "x", "--endpoint", "https://169.254.169.254", "--bucket", "nyx-e2e", "--access-key-id", "AKIA1"],
+        None,
+        &[("AWS_SECRET_ACCESS_KEY", "s")],
+    );
+    assert!(!invalid.status.success(), "metadata endpoints must be refused");
 }

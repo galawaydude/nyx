@@ -434,7 +434,37 @@ impl HttpObjectStore {
 
     /// Construct and validate an `HttpObjectStore` asynchronously.
     pub async fn connect(config: HttpRemoteConfig) -> Result<Self> {
-        let url = Url::parse(config.base_url.trim())
+        let (client, url) = guarded_client(
+            &config.base_url,
+            config.allow_http_loopback,
+            config.allow_private,
+            config.tls_pin_sha256,
+            config.connect_timeout,
+            config.request_timeout,
+        )
+        .await?;
+        let base_url = url.as_str().trim_end_matches('/').to_string();
+
+        Ok(Self {
+            base_url,
+            token: config.token,
+            client,
+            retry_delays: config.retry_delays,
+            quarantined_list_keys: AtomicUsize::new(0),
+        })
+    }
+}
+
+pub(crate) async fn guarded_client(
+    base_url: &str,
+    allow_http_loopback: bool,
+    allow_private: bool,
+    tls_pin_sha256: Option<[u8; 32]>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<(reqwest::Client, Url)> {
+    {
+        let url = Url::parse(base_url.trim())
             .map_err(|e| NetError::InvalidUrl(format!("invalid remote URL: {e}")))?;
         if !url.username().is_empty()
             || url.password().is_some()
@@ -449,7 +479,7 @@ impl HttpObjectStore {
         let scheme = url.scheme();
         match scheme {
             "https" => {}
-            "http" if config.allow_http_loopback => {}
+            "http" if allow_http_loopback => {}
             "http" => {
                 return Err(NetError::InvalidUrl(
                     "plain HTTP is disallowed; use HTTPS (or explicit loopback flag for tests)"
@@ -469,8 +499,8 @@ impl HttpObjectStore {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout);
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout);
 
         match url.host() {
             Some(Host::Ipv4(v4)) => {
@@ -480,11 +510,7 @@ impl HttpObjectStore {
                         "plain HTTP is restricted strictly to loopback addresses".into(),
                     ));
                 }
-                if is_disallowed_ip_with_policy(
-                    ip,
-                    config.allow_http_loopback,
-                    config.allow_private,
-                ) {
+                if is_disallowed_ip_with_policy(ip, allow_http_loopback, allow_private) {
                     return Err(NetError::InvalidUrl(format!(
                         "remote IP {ip} is disallowed by SSRF policy"
                     )));
@@ -497,11 +523,7 @@ impl HttpObjectStore {
                         "plain HTTP is restricted strictly to loopback addresses".into(),
                     ));
                 }
-                if is_disallowed_ip_with_policy(
-                    ip,
-                    config.allow_http_loopback,
-                    config.allow_private,
-                ) {
+                if is_disallowed_ip_with_policy(ip, allow_http_loopback, allow_private) {
                     return Err(NetError::InvalidUrl(format!(
                         "remote IP {ip} is disallowed by SSRF policy"
                     )));
@@ -524,11 +546,7 @@ impl HttpObjectStore {
                             sa.ip()
                         )));
                     }
-                    if is_disallowed_ip_with_policy(
-                        sa.ip(),
-                        config.allow_http_loopback,
-                        config.allow_private,
-                    ) {
+                    if is_disallowed_ip_with_policy(sa.ip(), allow_http_loopback, allow_private) {
                         return Err(NetError::InvalidUrl(format!(
                             "resolved remote IP {} is disallowed by SSRF policy",
                             sa.ip()
@@ -542,7 +560,7 @@ impl HttpObjectStore {
             }
         }
 
-        if let Some(pin) = config.tls_pin_sha256 {
+        if let Some(pin) = tls_pin_sha256 {
             if scheme != "https" {
                 return Err(NetError::InvalidUrl(
                     "tls_pin_sha256 requires an https:// remote URL".into(),
@@ -561,17 +579,11 @@ impl HttpObjectStore {
         let client = builder
             .build()
             .map_err(|e| NetError::Http(format!("failed to build HTTP client: {e}")))?;
-        let base_url = url.as_str().trim_end_matches('/').to_string();
-
-        Ok(Self {
-            base_url,
-            token: config.token,
-            client,
-            retry_delays: config.retry_delays,
-            quarantined_list_keys: AtomicUsize::new(0),
-        })
+        Ok((client, url))
     }
+}
 
+impl HttpObjectStore {
     fn object_url(&self, key: &str) -> nyx_sync::Result<String> {
         if !is_valid_object_key(key) {
             return Err(SyncError::Rejected(format!("invalid remote object key: {key}")));
@@ -797,7 +809,7 @@ impl BlindObjectStore for HttpObjectStore {
     }
 }
 
-fn exec_future<F: Future>(fut: F) -> F::Output {
+pub(crate) fn exec_future<F: Future>(fut: F) -> F::Output {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         match handle.runtime_flavor() {
             tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -814,7 +826,7 @@ fn exec_future<F: Future>(fut: F) -> F::Output {
     }
 }
 
-async fn read_bounded_body(
+pub(crate) async fn read_bounded_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> nyx_sync::Result<Vec<u8>> {
@@ -841,13 +853,13 @@ async fn read_bounded_body(
     Ok(out)
 }
 
-fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
+pub(crate) fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
     let val = resp.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
     let secs: u64 = val.parse().ok()?;
     Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
 }
 
-fn jittered_delay(base: Duration) -> Duration {
+pub(crate) fn jittered_delay(base: Duration) -> Duration {
     let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
     // ±25% jitter => multiplier in [750, 1250] per-mille.
     let permille = 750 + u64::from(OsRng.next_u32() % 501);

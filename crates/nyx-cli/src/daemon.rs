@@ -39,7 +39,8 @@ use nyx_crypto::spake2::generate_pairing_code;
 use nyx_net::discovery::{
     LanDiscoveryHandle, LanDiscoveryProvider, derive_discovery_key, spawn_lan_discovery,
 };
-use nyx_net::http_remote::{HttpObjectStore, HttpRemoteConfig};
+use nyx_net::http_remote::HttpRemoteConfig;
+use nyx_net::s3_remote::{AnyObjectStore, RemoteSpec, S3RemoteConfig};
 use nyx_net::limits::NetLimits;
 use nyx_net::pair_transport::{
     PAIRING_TTL, PairListenerHandle, PairOfferSlot, dial_and_pair_with_addrs, serve_pair_listener,
@@ -1019,6 +1020,7 @@ async fn dispatch_request(
             allow_insecure_loopback: bool,
             allow_private: bool,
             tls_pin_sha256: Option<[u8; 32]>,
+            s3: Option<crate::proto::S3RemoteSpec>,
         },
         SyncPeer {
             vid: VaultId,
@@ -1075,12 +1077,7 @@ async fn dispatch_request(
 
     #[derive(Clone)]
     enum RemoteKind {
-        Http {
-            url: String,
-            token: Zeroizing<String>,
-            allow_private: bool,
-            tls_pin_sha256: Option<[u8; 32]>,
-        },
+        Remote(Box<RemoteConfig>),
         Dir {
             path: String,
         },
@@ -1331,6 +1328,7 @@ async fn dispatch_request(
                 allow_insecure_loopback,
                 allow_private,
                 tls_pin_sha256,
+                s3,
             } => {
                 let Some(ref mut s) = inner.session else {
                     return err_resp("locked", "vault is locked");
@@ -1353,6 +1351,7 @@ async fn dispatch_request(
                     allow_insecure_loopback,
                     allow_private,
                     tls_pin_sha256: parsed_pin,
+                    s3,
                 })
             }
             DaemonRequest::SyncPeer {
@@ -1466,12 +1465,7 @@ async fn dispatch_request(
                 s.last_active = Instant::now();
                 let (remote_kind, anchor_key) = if let Some(rc) = s.state.remotes.get(&target) {
                     (
-                        RemoteKind::Http {
-                            url: rc.url.clone(),
-                            token: Zeroizing::new(rc.token.clone()),
-                            allow_private: rc.allow_private,
-                            tls_pin_sha256: rc.tls_pin_sha256,
-                        },
+                        RemoteKind::Remote(Box::new(rc.clone())),
                         (target.clone(), vid),
                     )
                 } else {
@@ -1518,12 +1512,7 @@ async fn dispatch_request(
                 s.last_active = Instant::now();
                 let (remote_kind, anchor_key) = if let Some(rc) = s.state.remotes.get(&remote_dir) {
                     (
-                        RemoteKind::Http {
-                            url: rc.url.clone(),
-                            token: Zeroizing::new(rc.token.clone()),
-                            allow_private: rc.allow_private,
-                            tls_pin_sha256: rc.tls_pin_sha256,
-                        },
+                        RemoteKind::Remote(Box::new(rc.clone())),
                         (remote_dir.clone(), vid),
                     )
                 } else {
@@ -2140,12 +2129,23 @@ async fn dispatch_request(
             allow_insecure_loopback,
             allow_private,
             tls_pin_sha256,
+            s3,
         } => {
-            let cfg = HttpRemoteConfig::new(url.clone(), token.as_str())
-                .with_allow_http_loopback(allow_insecure_loopback)
-                .with_allow_private(allow_private)
-                .with_tls_pin_sha256(tls_pin_sha256);
-            if let Err(e) = HttpObjectStore::connect(cfg).await {
+            let candidate = RemoteConfig {
+                url: url.clone(),
+                token: token.to_string(),
+                allow_private,
+                tls_pin_sha256,
+                s3: s3.map(|s| nyx_store::device::S3Settings {
+                    bucket: s.bucket,
+                    region: s.region,
+                    prefix: s.prefix,
+                    virtual_hosted: s.virtual_hosted,
+                    access_key_id: s.access_key_id,
+                    session_token: s.session_token.map(|t| t.to_string()),
+                }),
+            };
+            if let Err(e) = AnyObjectStore::connect(remote_spec(&candidate, Some(allow_insecure_loopback))).await {
                 return err_resp("remote-invalid", &e.to_string());
             }
 
@@ -2154,15 +2154,7 @@ async fn dispatch_request(
                 return err_resp("locked", "vault is locked");
             };
             let mut staged = s.state.clone();
-            staged.remotes.insert(
-                name.clone(),
-                RemoteConfig {
-                    url,
-                    token: token.to_string(),
-                    allow_private,
-                    tls_pin_sha256,
-                },
-            );
+            staged.remotes.insert(name.clone(), candidate);
             if let Err(r) = inner.save_staged_state(staged) {
                 return r;
             }
@@ -2415,20 +2407,9 @@ async fn dispatch_request(
                 let store = VaultStore::open(&data_dir, vid)
                     .map_err(|e| nyx_sync::SyncError::Io(std::io::Error::other(e.to_string())))?;
                 let sync_res: nyx_sync::Result<RemoteSyncReport> = match remote_kind {
-                    RemoteKind::Http {
-                        url,
-                        token,
-                        allow_private,
-                        tls_pin_sha256,
-                    } => {
-                        let allow_loopback = url_is_explicit_loopback(&url);
-                        let cfg = HttpRemoteConfig::new(url, token.as_str())
-                            .with_allow_http_loopback(allow_loopback)
-                            .with_allow_private(allow_private)
-                            .with_tls_pin_sha256(tls_pin_sha256);
-                        let mut remote = HttpObjectStore::new(cfg).map_err(|e| {
-                            nyx_sync::SyncError::Rejected(e.to_string())
-                        })?;
+                    RemoteKind::Remote(rc) => {
+                        let mut remote = AnyObjectStore::new(remote_spec(&rc, None))
+                            .map_err(|e| nyx_sync::SyncError::Rejected(e.to_string()))?;
                         sync_with_remote(
                             &store,
                             &mut remote,
@@ -2520,18 +2501,8 @@ async fn dispatch_request(
                         nyx_sync::SyncError::Io(std::io::Error::other(e.to_string()))
                     })?;
                     let sync_res2: nyx_sync::Result<RemoteSyncReport> = match rk_clone {
-                        RemoteKind::Http {
-                            url,
-                            token,
-                            allow_private,
-                            tls_pin_sha256,
-                        } => {
-                            let allow_loopback = url_is_explicit_loopback(&url);
-                            let cfg = HttpRemoteConfig::new(url, token.as_str())
-                                .with_allow_http_loopback(allow_loopback)
-                                .with_allow_private(allow_private)
-                                .with_tls_pin_sha256(tls_pin_sha256);
-                            let mut remote = HttpObjectStore::new(cfg)
+                        RemoteKind::Remote(rc) => {
+                            let mut remote = AnyObjectStore::new(remote_spec(&rc, None))
                                 .map_err(|e| nyx_sync::SyncError::Rejected(e.to_string()))?;
                             sync_with_remote(
                                 &store,
@@ -5231,6 +5202,32 @@ fn normalize_listen_addrs(local: SocketAddr) -> Vec<String> {
     }
 }
 
+fn remote_spec(rc: &RemoteConfig, allow_loopback: Option<bool>) -> RemoteSpec {
+    let allow_loopback = allow_loopback.unwrap_or_else(|| url_is_explicit_loopback(&rc.url));
+    match &rc.s3 {
+        None => RemoteSpec::Http(
+            HttpRemoteConfig::new(rc.url.clone(), rc.token.as_str())
+                .with_allow_http_loopback(allow_loopback)
+                .with_allow_private(rc.allow_private)
+                .with_tls_pin_sha256(rc.tls_pin_sha256),
+        ),
+        Some(s3) => {
+            let mut c = S3RemoteConfig::new(
+                rc.url.clone(),
+                s3.bucket.clone(),
+                s3.region.clone(),
+                nyx_net::s3_remote::credentials(&s3.access_key_id, &rc.token, s3.session_token.as_deref()),
+            );
+            c.prefix = s3.prefix.clone();
+            c.virtual_hosted = s3.virtual_hosted;
+            c.allow_http_loopback = allow_loopback;
+            c.allow_private = rc.allow_private;
+            c.tls_pin_sha256 = rc.tls_pin_sha256;
+            RemoteSpec::S3(Box::new(c))
+        }
+    }
+}
+
 fn url_is_explicit_loopback(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
     let rest = if let Some(r) = trimmed.strip_prefix("http://") {
@@ -5951,12 +5948,7 @@ fn spawn_auto_sync_scheduler(
                             let store = VaultStore::open(&dd, vid).map_err(|e| {
                                 nyx_sync::SyncError::Io(std::io::Error::other(e.to_string()))
                             })?;
-                            let allow_loopback = url_is_explicit_loopback(&config.url);
-                            let cfg = HttpRemoteConfig::new(config.url, config.token.as_str())
-                                .with_allow_http_loopback(allow_loopback)
-                                .with_allow_private(config.allow_private)
-                                .with_tls_pin_sha256(config.tls_pin_sha256);
-                            let mut remote = HttpObjectStore::new(cfg)
+                            let mut remote = AnyObjectStore::new(remote_spec(&config, None))
                                 .map_err(|e| nyx_sync::SyncError::Rejected(e.to_string()))?;
                             // When parked, pass identity=None so we still pull fraud proofs / ClearFraud
                             // without pushing new DeviceHead statements.

@@ -6,6 +6,7 @@ members = [
     "crates/nyx-store",
     "crates/nyx-sync",
     "crates/nyx-net",
+    "crates/nyx-sigv4",
     "crates/nyx-broker",
     "crates/nyx-send",
     "crates/nyx-remote-server",

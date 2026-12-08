@@ -145,6 +145,34 @@ pub struct RemoteConfig {
     /// Optional SPKI SHA-256 certificate pin (32 bytes) for self-signed / pinned HTTPS remotes.
     #[serde(default)]
     pub tls_pin_sha256: Option<[u8; 32]>,
+    #[serde(default)]
+    pub s3: Option<S3Settings>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3Settings {
+    pub bucket: String,
+    pub region: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub virtual_hosted: bool,
+    pub access_key_id: String,
+    #[serde(default)]
+    pub session_token: Option<String>,
+}
+
+impl std::fmt::Debug for S3Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Settings")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("prefix", &self.prefix)
+            .field("virtual_hosted", &self.virtual_hosted)
+            .field("access_key_id", &self.access_key_id)
+            .field("session_token", &self.session_token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for RemoteConfig {
@@ -154,6 +182,7 @@ impl std::fmt::Debug for RemoteConfig {
             .field("token", &"[REDACTED]")
             .field("allow_private", &self.allow_private)
             .field("tls_pin_sha256", &self.tls_pin_sha256.map(hex::encode))
+            .field("s3", &self.s3)
             .finish()
     }
 }
@@ -538,8 +567,17 @@ mod tests {
             token: "super-secret-bearer-token".into(),
             allow_private: false,
             tls_pin_sha256: None,
+            s3: Some(S3Settings {
+                bucket: "b".into(),
+                region: "auto".into(),
+                prefix: String::new(),
+                virtual_hosted: false,
+                access_key_id: "AKIA".into(),
+                session_token: Some("sts-token-value".into()),
+            }),
         };
         let dbg = format!("{rc:?}");
+        assert!(!dbg.contains("sts-token-value"));
         assert!(dbg.contains("https://vault.example"));
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("super-secret-bearer-token"));

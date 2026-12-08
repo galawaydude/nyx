@@ -1,0 +1,13 @@
+[package]
+name = "nyx-sigv4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hmac.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
