@@ -3402,3 +3402,60 @@ fn e2e_native_host_passkey_create_and_get_with_prompt_approval() {
         .verify(&signed, &sig)
         .expect("assertion must verify against the SPKI returned at creation");
 }
+
+#[test]
+fn e2e_import_kdbx_1pux_and_browser_csv() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/import");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("alice");
+    let (_daemon, _) = init_and_unlock_device(&dir, "alice", "main", &[]);
+
+    let kdbx = fixtures.join("kdbx4-argon2d-aes-gzip.kdbx");
+    let wrong = run_nyx(
+        &dir,
+        &["import", "kdbx", kdbx.to_str().unwrap()],
+        Some("Probe-Pw-4410\n"),
+        &[],
+    );
+    assert!(!wrong.status.success());
+    let wrong_err = String::from_utf8_lossy(&wrong.stderr);
+    assert!(wrong_err.contains("wrong KeePass password"), "{wrong_err}");
+    assert!(!wrong_err.contains("Probe-Pw-4410"));
+
+    let out = run_nyx_ok(
+        &dir,
+        &["import", "kdbx", kdbx.to_str().unwrap()],
+        Some("correct horse battery staple\n"),
+        &[],
+    );
+    assert!(out.contains("Imported 6 item(s)"), "{out}");
+    let gh = run_nyx_ok(&dir, &["show", "GitHub", "--reveal"], None, &[]);
+    assert!(gh.contains("gh-secret-ü-€"), "{gh}");
+    let pk = run_nyx_ok(&dir, &["show", "Passkey login (passkey)"], None, &[]);
+    assert!(pk.contains("webauthn.example"), "{pk}");
+
+    let keyfile_db = fixtures.join("kdbx4-aeskdf-keyfile.kdbx");
+    let keyfile = fixtures.join("keyfile-v2.keyx");
+    let dry = run_nyx_ok(
+        &dir,
+        &["import", "kdbx", keyfile_db.to_str().unwrap(), "--key-file", keyfile.to_str().unwrap(), "--dry-run"],
+        Some("correct horse battery staple\n"),
+        &[],
+    );
+    assert!(dry.contains("6 items parsed"), "{dry}");
+    let misuse = run_nyx(&dir, &["import", "chrome-csv", keyfile.to_str().unwrap(), "--key-file", keyfile.to_str().unwrap()], None, &[]);
+    assert!(!misuse.status.success());
+
+    let pux = fixtures.join("sample.1pux");
+    let out = run_nyx_ok(&dir, &["import", "1pux", pux.to_str().unwrap()], None, &[]);
+    assert!(out.contains("Imported 2 item(s)"), "{out}");
+    let aws = run_nyx_ok(&dir, &["show", "AWS root", "--reveal"], None, &[]);
+    assert!(aws.contains("aws-pw-ü"), "{aws}");
+
+    let csv = tmp.path().join("chrome.csv");
+    std::fs::write(&csv, "name,url,username,password,note\nShop,https://shop.example/,buyer,shop-pw-9,\n").unwrap();
+    let out = run_nyx_ok(&dir, &["import", "chrome-csv", csv.to_str().unwrap()], None, &[]);
+    assert!(out.contains("Imported 1 item(s)"), "{out}");
+    let shop = run_nyx_ok(&dir, &["show", "Shop", "--reveal"], None, &[]);
+    assert!(shop.contains("shop-pw-9"));
+}

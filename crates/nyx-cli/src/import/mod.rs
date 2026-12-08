@@ -6,6 +6,10 @@
 pub mod bitwarden;
 pub mod csv;
 pub mod env;
+pub mod kdbx;
+pub mod onepux;
+pub(crate) mod salsa20;
+pub mod zip;
 
 use data_encoding::BASE64;
 use nyx_core::item::{
@@ -32,6 +36,10 @@ pub enum ImportFormat {
     OnePasswordCsv,
     KeePassXcCsv,
     Env,
+    ChromeCsv,
+    FirefoxCsv,
+    OnePux,
+    Kdbx,
 }
 
 impl ImportFormat {
@@ -41,9 +49,25 @@ impl ImportFormat {
             "1password-csv" | "1password" => Some(Self::OnePasswordCsv),
             "keepassxc-csv" | "keepassxc" => Some(Self::KeePassXcCsv),
             "env" | "dotenv" => Some(Self::Env),
+            "chrome-csv" | "chrome" | "chromium-csv" | "chromium" | "brave-csv" | "edge-csv" => {
+                Some(Self::ChromeCsv)
+            }
+            "firefox-csv" | "firefox" => Some(Self::FirefoxCsv),
+            "1pux" | "1password-1pux" => Some(Self::OnePux),
+            "kdbx" | "keepass" | "keepass-kdbx" | "keepassxc-kdbx" => Some(Self::Kdbx),
             _ => None,
         }
     }
+
+    pub fn is_binary(self) -> bool {
+        matches!(self, Self::OnePux | Self::Kdbx)
+    }
+}
+
+#[derive(Default)]
+pub struct ImportSecrets {
+    pub kdbx_password: Option<zeroize::Zeroizing<String>>,
+    pub kdbx_key_file: Option<zeroize::Zeroizing<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +86,13 @@ pub enum ImportErrorReason {
     InvalidEnvSyntax,
     TooManyTags,
     InvalidTag,
+    InvalidArchive,
+    ArchiveLimit,
+    UnsupportedFormat,
+    InvalidKdbx,
+    KdbxAuth,
+    KdfTooExpensive,
+    InvalidKeyFile,
 }
 
 impl fmt::Display for ImportErrorReason {
@@ -83,6 +114,13 @@ impl fmt::Display for ImportErrorReason {
             Self::InvalidEnvSyntax => f.write_str("malformed .env assignment"),
             Self::TooManyTags => f.write_str("item exceeds maximum tag count"),
             Self::InvalidTag => f.write_str("invalid or oversized tag"),
+            Self::InvalidArchive => f.write_str("malformed or corrupted archive"),
+            Self::ArchiveLimit => f.write_str("archive entry exceeds size or count limits"),
+            Self::UnsupportedFormat => f.write_str("unsupported file variant"),
+            Self::InvalidKdbx => f.write_str("malformed or corrupted KeePass database"),
+            Self::KdbxAuth => f.write_str("wrong KeePass password or key file"),
+            Self::KdfTooExpensive => f.write_str("KeePass key derivation parameters exceed safe limits"),
+            Self::InvalidKeyFile => f.write_str("unreadable KeePass key file"),
         }
     }
 }
@@ -207,6 +245,17 @@ pub fn import_item_id(import_id: &[u8; 16], index: u32) -> ItemId {
 
 /// Read a regular file with strict type and size bounds checked BEFORE allocation.
 pub fn read_bounded_regular_file(path: &Path) -> Result<String, ImportRowError> {
+    let raw = read_bounded_regular_file_bytes(path)?;
+    String::from_utf8(raw.to_vec()).map_err(|_| ImportRowError {
+        index: 0,
+        field: "file",
+        reason: ImportErrorReason::InvalidUtf8,
+    })
+}
+
+pub fn read_bounded_regular_file_bytes(
+    path: &Path,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, ImportRowError> {
     // Check via stat(2) first so FIFOs/devices are rejected without blocking on open(2).
     let meta = std::fs::metadata(path).map_err(|_| ImportRowError {
         index: 0,
@@ -253,7 +302,7 @@ pub fn read_bounded_regular_file(path: &Path) -> Result<String, ImportRowError> 
         });
     }
 
-    let mut raw = Vec::new();
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
     let mut limited = file.take(MAX_IMPORT_FILE_BYTES + 1);
     limited.read_to_end(&mut raw).map_err(|_| ImportRowError {
         index: 0,
@@ -267,11 +316,7 @@ pub fn read_bounded_regular_file(path: &Path) -> Result<String, ImportRowError> 
             reason: ImportErrorReason::FileTooLarge,
         });
     }
-    String::from_utf8(raw).map_err(|_| ImportRowError {
-        index: 0,
-        field: "file",
-        reason: ImportErrorReason::InvalidUtf8,
-    })
+    Ok(raw)
 }
 
 /// Parse an import file from disk into `ImportItem`s + redacted row rejections.
@@ -280,12 +325,21 @@ pub fn parse_import_file(
     path: &Path,
     extra_tags: &[String],
 ) -> Result<ImportParseResult, ImportRowError> {
-    let contents = read_bounded_regular_file(path)?;
+    parse_import_file_with(format, path, extra_tags, &ImportSecrets::default())
+}
+
+pub fn parse_import_file_with(
+    format: ImportFormat,
+    path: &Path,
+    extra_tags: &[String],
+    secrets: &ImportSecrets,
+) -> Result<ImportParseResult, ImportRowError> {
+    let raw = read_bounded_regular_file_bytes(path)?;
     let file_title = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("imported");
-    let mut res = parse_import_str(format, &contents, file_title)?;
+    let mut res = parse_import_bytes(format, &raw, file_title, secrets)?;
     if !extra_tags.is_empty() {
         for (idx, item) in res.items.iter_mut().enumerate() {
             let mut merged = item.tags.clone();
@@ -306,7 +360,71 @@ pub fn parse_import_str(
         ImportFormat::OnePasswordCsv => csv::parse_1password_csv(contents),
         ImportFormat::KeePassXcCsv => csv::parse_keepassxc_csv(contents),
         ImportFormat::Env => env::parse_env_file(contents, file_title),
+        ImportFormat::ChromeCsv => csv::parse_browser_csv(contents, csv::BrowserCsv::Chrome),
+        ImportFormat::FirefoxCsv => csv::parse_browser_csv(contents, csv::BrowserCsv::Firefox),
+        ImportFormat::OnePux | ImportFormat::Kdbx => Err(ImportRowError {
+            index: 0,
+            field: "file",
+            reason: ImportErrorReason::UnsupportedFormat,
+        }),
     }
+}
+
+pub fn parse_import_bytes(
+    format: ImportFormat,
+    raw: &[u8],
+    file_title: &str,
+    secrets: &ImportSecrets,
+) -> Result<ImportParseResult, ImportRowError> {
+    match format {
+        ImportFormat::OnePux => onepux::parse_1pux(raw),
+        ImportFormat::Kdbx => kdbx::parse_kdbx(raw, secrets),
+        _ => {
+            let text = std::str::from_utf8(raw).map_err(|_| ImportRowError {
+                index: 0,
+                field: "file",
+                reason: ImportErrorReason::InvalidUtf8,
+            })?;
+            parse_import_str(format, text, file_title)
+        }
+    }
+}
+
+pub(crate) fn unique_field_key(fields: &BTreeMap<String, FieldValue>, base: &str) -> String {
+    if !fields.contains_key(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base}_{n}"))
+        .find(|k| !fields.contains_key(k))
+        .unwrap_or_else(|| base.to_string())
+}
+
+pub(crate) fn sanitize_field_key(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if matches!(ch, ' ' | '-' | '_' | '.' | '/') && !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn url_host(raw: &str) -> Option<String> {
+    url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+        .filter(|h| !h.is_empty())
 }
 
 /// Split parsed items into IPC chunks bounded by `MAX_IMPORT_CHUNK_ITEMS` (500) and
@@ -364,6 +482,20 @@ pub(crate) fn push_bounded_field(
     }
     fields.insert(key.to_string(), FieldValue::typed(field_type, val));
     Ok(())
+}
+
+pub(crate) fn lenient_tags(raw: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in raw {
+        if let Ok(mut one) = clamp_tags(vec![t], 0)
+            && let Some(d) = one.pop()
+            && !out.contains(&d)
+            && out.len() < MAX_TAGS_PER_ITEM
+        {
+            out.push(d);
+        }
+    }
+    out
 }
 
 pub(crate) fn clamp_tags(raw: Vec<String>, index: usize) -> Result<Vec<String>, ImportRowError> {

@@ -10,7 +10,10 @@ use nyx_broker::policy::{RoutePolicy, build_secret_patterns, redact_with_pattern
 use nyx_broker::proc_guard::{current_proc_id, enable_child_subreaper, terminate_all_descendants};
 use nyx_broker::ssh_agent::{BrokeredSshKey, SshSignAudit, start_ssh_agent};
 use nyx_cli::clipboard::{ClipEnv, write_clipboard};
-use nyx_cli::import::{ImportFormat, chunk_import_items, parse_import_file};
+use nyx_cli::import::{
+    ImportFormat, ImportSecrets, chunk_import_items, parse_import_file_with,
+    read_bounded_regular_file_bytes,
+};
 use nyx_cli::{daemon, mcp, proto, send_daemon_request};
 use nyx_core::fold::SecretRef;
 use nyx_core::frame::SignedFrame;
@@ -178,9 +181,11 @@ enum Commands {
         clear_after: u64,
     },
     Import {
-        /// Format: bitwarden, 1password-csv, keepassxc-csv, or env
+        #[arg(help = "bitwarden, 1password-csv, 1pux, keepassxc-csv, kdbx, chrome-csv, firefox-csv, or env")]
         format: String,
         file: PathBuf,
+        #[arg(long = "key-file")]
+        key_file: Option<PathBuf>,
         #[arg(long)]
         vault: Option<String>,
         #[arg(short = 't', long = "tag")]
@@ -1006,12 +1011,32 @@ async fn main() -> Result<()> {
             tags,
             dry_run,
             resume,
+            key_file,
         } => {
             let Some(fmt) = ImportFormat::parse(&format) else {
-                bail!("unsupported import format '{format}'; expected bitwarden, 1password-csv, keepassxc-csv, or env");
+                bail!(
+                    "unsupported import format '{format}'; expected bitwarden, 1password-csv, 1pux, keepassxc-csv, kdbx, chrome-csv, firefox-csv, or env"
+                );
             };
-            let parsed = parse_import_file(fmt, &file, &tags)
+            let secrets = if fmt == ImportFormat::Kdbx {
+                let kdbx_key_file = key_file
+                    .as_deref()
+                    .map(read_bounded_regular_file_bytes)
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("key file: {e}"))?;
+                ImportSecrets {
+                    kdbx_password: Some(read_secret_line("KeePass database password: ")?),
+                    kdbx_key_file,
+                }
+            } else {
+                if key_file.is_some() {
+                    bail!("--key-file only applies to kdbx imports");
+                }
+                ImportSecrets::default()
+            };
+            let parsed = parse_import_file_with(fmt, &file, &tags, &secrets)
                 .map_err(|e| anyhow::anyhow!("import failed: {e}"))?;
+            drop(secrets);
             let rejected_count = parsed.rejected.len();
 
             if dry_run {

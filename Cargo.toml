@@ -26,12 +26,14 @@ await_holding_lock = "deny"
 let_underscore_must_use = "deny"
 
 [workspace.dependencies]
+aes = "0.8"
 anyhow = "1.0"
 argon2 = "0.5"
 aws-lc-rs = "1.19"
 bip39 = { version = "2.1", features = ["rand"] }
 blake3 = "1.5"
 bytes = "1.9"
+chacha20 = "0.9"
 chacha20poly1305 = "0.10"
 ciborium = "0.2"
 clap = { version = "4.5", features = ["derive"] }
@@ -39,6 +41,7 @@ clap_complete = "4.5"
 crc32fast = "1.4"
 curve25519-dalek = { version = "4.1", features = ["zeroize", "rand_core"] }
 data-encoding = "2.6"
+flate2 = "1.1"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 hex = "0.4"
 hmac = "0.12"
@@ -51,6 +54,7 @@ ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
 rand = "0.8"
 rand_core = { version = "0.6", features = ["getrandom"] }
 rcgen = "0.13"
+roxmltree = "0.20"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rpassword = "7.3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }

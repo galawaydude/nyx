@@ -134,8 +134,20 @@ Invariants:
 
 ## 9. Import Pipeline & Trust Boundary (`nyx-cli/src/import/`)
 
-- All untrusted file parsing (`bitwarden`, `1password-csv`, `keepassxc-csv`, `env`) executes exclusively in the
-  short-lived `nyx import` CLI process — never in the key-holding daemon.
+- All untrusted file parsing (`bitwarden`, `1password-csv`, `1pux`, `keepassxc-csv`, `kdbx`, `chrome-csv`,
+  `firefox-csv`, `env`) executes exclusively in the short-lived `nyx import` CLI process — never in the key-holding
+  daemon. The KeePass password and key file are read by that process (TTY or stdin, never argv or environment), held
+  in `Zeroizing` buffers, and dropped before any IPC.
+- `zip.rs`: central-directory driven reader; rejects multi-disk, ZIP64, encrypted and unknown-method entries; checks
+  declared vs actual size and CRC-32; inflates through a `take(limit + 1)` guard (export.data ≤ 256 MiB).
+- `kdbx.rs`: KDBX 3.1 (hashed blocks, `StreamStartBytes` check) and 4.x (header SHA-256, header HMAC for wrong-key
+  detection, per-block HMAC-SHA256 with `SHA-512(index ‖ HMAC base)`). AES-KDF / Argon2d / Argon2id with cost caps,
+  AES-256-CBC (PKCS#7 checked) or ChaCha20, gzip ≤ 256 MiB, inner stream Salsa20 (hand-rolled `salsa20.rs`, checked
+  against Bernstein's spec example and ECRYPT set 1 vector 0) or ChaCha20. XML via `roxmltree` with DTDs disabled.
+  Protected values are decrypted in document order, history included, so the keystream stays aligned.
+- Fixtures in `crates/nyx-cli/tests/fixtures/import/` are produced by `make-fixtures.js`, an independent writer that
+  uses Node's OpenSSL AES/ChaCha20/HMAC, `crypto.argon2Sync`, zlib and Info-ZIP (`node make-fixtures.js` regenerates
+  them).
 - Regular-file-only check (`stat` before `open` to reject FIFOs/devices), 64 MiB file cap, 50,000 items cap,
   1 MiB field cap, 1 KiB title cap, and structurally redacted `ImportRowError` (indices + static field names only).
 - CLI streams bounded `ImportChunk` requests (<= 500 items or 2 MiB); daemon packs `DataOp::CreateItem` ops into

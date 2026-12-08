@@ -46,9 +46,29 @@ nyx import bitwarden export.json --vault personal --tag imported
 nyx import 1password-csv 1p.csv --vault personal
 nyx import keepassxc-csv keepass.csv --vault personal
 nyx import env .env.prod --vault personal
+nyx import 1pux export.1pux --vault personal          # 1Password unencrypted export
+nyx import kdbx db.kdbx --vault personal              # prompts for the database password
+nyx import kdbx db.kdbx --key-file db.keyx            # password + key file
+nyx import chrome-csv "Chrome Passwords.csv"          # Chrome, Chromium, Brave, Edge
+nyx import firefox-csv logins.csv
 # Resume cleanly after interruption without duplicating items:
 nyx import bitwarden export.json --resume <32-hex-import-id>
 ```
+
+- `kdbx` reads KeePass 2.x databases in KDBX 3.1 and 4.x format:
+  - key derivation: AES-KDF, Argon2d or Argon2id;
+  - ciphers: AES-256 or ChaCha20;
+  - optional gzip;
+  - protected fields: Salsa20 or ChaCha20;
+  - password, key file (XML v1/v2, 32-byte binary, 64-hex, or any file hashed), or both.
+- What `kdbx` imports:
+  - groups become tags, along with KDBX 4.1 tags;
+  - protected custom fields become secret fields;
+  - KeePassXC `otp`, KeePass `TimeOtp-Secret-Base32` and TrayTOTP seeds become the `otp` field;
+  - KeePassXC passkeys become Nyx passkey items.
+- What `kdbx` skips: history, the recycle bin and attachments.
+- Key derivation settings above 2 GiB Argon2 memory, 1000 iterations or 10⁹ AES rounds are refused. That stops a hostile file from tying up the machine.
+- `1pux` reads the archive with a built-in ZIP reader (stored or deflate, CRC-checked, size-capped, no encrypted or ZIP64 entries). It maps 1Password categories to Nyx item kinds, and section fields by type (concealed, TOTP, email, URL, date, month/year, address, SSH key). Vault names and 1Password tags become tags; archived items get the `archived` tag. Attachments are not imported.
 
 ## Self-Hosted Remote (`nyx-remote-server`)
 

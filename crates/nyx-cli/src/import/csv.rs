@@ -5,7 +5,7 @@
 
 use super::{
     ImportErrorReason, ImportItem, ImportParseResult, ImportRowError, MAX_IMPORT_FIELD_BYTES,
-    MAX_IMPORT_ITEMS, MAX_IMPORT_TITLE_BYTES, clamp_tags, push_bounded_field,
+    MAX_IMPORT_ITEMS, MAX_IMPORT_TITLE_BYTES, clamp_tags, push_bounded_field, url_host,
 };
 use nyx_core::item::{FieldType, FieldValue, ItemKind};
 use std::collections::BTreeMap;
@@ -168,6 +168,94 @@ fn sanitize_unknown_col(raw: &str, col_idx: usize) -> String {
     } else {
         trimmed
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserCsv {
+    Chrome,
+    Firefox,
+}
+
+pub fn parse_browser_csv(input: &str, browser: BrowserCsv) -> Result<ImportParseResult, ImportRowError> {
+    let rows = parse_rfc4180(input)?;
+    let Some(header_row) = rows.first() else {
+        return Ok(ImportParseResult::default());
+    };
+    let headers: Vec<String> = header_row.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+    let col = |name: &str| headers.iter().position(|h| h == name);
+    let (url_c, user_c, pass_c) = (col("url"), col("username"), col("password"));
+    if url_c.is_none() || pass_c.is_none() {
+        return Err(ImportRowError {
+            index: 0,
+            field: "header",
+            reason: ImportErrorReason::InvalidCsv,
+        });
+    }
+    let (name_c, note_c) = match browser {
+        BrowserCsv::Chrome => (col("name"), col("note").or_else(|| col("notes"))),
+        BrowserCsv::Firefox => (None, None),
+    };
+    let realm_c = col("httprealm");
+    let mut res = ImportParseResult::default();
+    for (idx, row) in rows.iter().enumerate().skip(1) {
+        if res.items.len() >= MAX_IMPORT_ITEMS {
+            return Err(ImportRowError {
+                index: idx,
+                field: "row",
+                reason: ImportErrorReason::TooManyItems,
+            });
+        }
+        let get = |c: Option<usize>| c.and_then(|i| row.get(i)).map(|s| s.as_str()).unwrap_or("");
+        let (url, username, password) = (get(url_c), get(user_c), get(pass_c));
+        if url.is_empty() && username.is_empty() && password.is_empty() {
+            continue;
+        }
+        let mut title = get(name_c).trim().to_string();
+        if title.is_empty() {
+            title = url_host(url).unwrap_or_else(|| format!("imported-login-{idx}"));
+        }
+        if title.len() > MAX_IMPORT_TITLE_BYTES {
+            res.rejected.push(ImportRowError {
+                index: idx,
+                field: "title",
+                reason: ImportErrorReason::TitleTooLarge,
+            });
+            continue;
+        }
+        let mut fields: BTreeMap<String, FieldValue> = BTreeMap::new();
+        let pushed = (|| {
+            if !username.is_empty() {
+                push_bounded_field(&mut fields, "username", FieldType::Text, username, idx)?;
+            }
+            if !password.is_empty() {
+                push_bounded_field(&mut fields, "password", FieldType::Secret, password, idx)?;
+            }
+            if !url.is_empty() {
+                push_bounded_field(&mut fields, "url", FieldType::Url, url, idx)?;
+            }
+            let note = get(note_c);
+            if !note.is_empty() {
+                push_bounded_field(&mut fields, "notes", FieldType::Note, note, idx)?;
+            }
+            let realm = get(realm_c);
+            if !realm.is_empty() {
+                push_bounded_field(&mut fields, "http_realm", FieldType::Text, realm, idx)?;
+            }
+            Ok::<(), ImportRowError>(())
+        })();
+        if let Err(e) = pushed {
+            res.rejected.push(e);
+            continue;
+        }
+        res.items.push(ImportItem {
+            kind: ItemKind::Login,
+            title,
+            fields,
+            tags: Vec::new(),
+            url_match: None,
+        });
+    }
+    Ok(res)
 }
 
 pub fn parse_1password_csv(input: &str) -> Result<ImportParseResult, ImportRowError> {
@@ -438,4 +526,40 @@ pub fn parse_keepassxc_csv(input: &str) -> Result<ImportParseResult, ImportRowEr
     }
 
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_csv() {
+        let raw = "name,url,username,password,note\r\nGitHub,https://github.com/login,octocat,\"p,w\"\"1\",hi\r\n,https://www.bank.example/,me,pw2,\r\n,,,,\r\n";
+        let r = parse_browser_csv(raw, BrowserCsv::Chrome).unwrap();
+        assert_eq!(r.items.len(), 2);
+        assert_eq!(r.items[0].title, "GitHub");
+        assert_eq!(r.items[0].fields["password"].as_str(), Some("p,w\"1"));
+        assert_eq!(r.items[0].fields["password"].field_type, FieldType::Secret);
+        assert_eq!(r.items[0].fields["notes"].as_str(), Some("hi"));
+        assert_eq!(r.items[1].title, "bank.example");
+        assert!(!r.items[1].fields.contains_key("notes"));
+    }
+
+    #[test]
+    fn firefox_csv() {
+        let raw = "\"url\",\"username\",\"password\",\"httpRealm\",\"formActionOrigin\",\"guid\",\"timeCreated\",\"timeLastUsed\",\"timePasswordChanged\"\n\"https://accounts.example.com\",\"alice\",\"s3cret\",,\"https://accounts.example.com\",\"{abc}\",\"1700000000000\",\"1700000000000\",\"1700000000000\"\n\"https://intranet.local\",\"bob\",\"pw\",\"Corp Realm\",,\"{def}\",\"1\",\"1\",\"1\"\n";
+        let r = parse_browser_csv(raw, BrowserCsv::Firefox).unwrap();
+        assert_eq!(r.items.len(), 2);
+        assert_eq!(r.items[0].title, "accounts.example.com");
+        assert_eq!(r.items[0].fields.len(), 3);
+        assert!(!r.items[0].fields.contains_key("guid"));
+        assert_eq!(r.items[1].fields["http_realm"].as_str(), Some("Corp Realm"));
+    }
+
+    #[test]
+    fn browser_csv_requires_known_header() {
+        let e = parse_browser_csv("title,secret\nx,y\n", BrowserCsv::Chrome).unwrap_err();
+        assert_eq!(e.reason, ImportErrorReason::InvalidCsv);
+        assert!(parse_browser_csv("", BrowserCsv::Firefox).unwrap().items.is_empty());
+    }
 }
