@@ -1,0 +1,1614 @@
+#![forbid(unsafe_code)]
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use nyx_broker::proc_guard::{current_proc_id, proc_id_for_pid};
+use nyx_broker::ssh_agent::{BrokeredSshKey, start_ssh_agent};
+use nyx_cli::daemon::{run_daemon, send_daemon_request, socket_path};
+use nyx_cli::proto::{
+    DaemonRequest, DaemonResponse, FieldHistoryEntry, ItemDetail, ItemSummary, MissingPeerRefGroup,
+    ResolvedSecret,
+};
+use nyx_core::frame::{EpochBundle, FrameBody, MemberOp, MemberRole, SignedFrame};
+use nyx_core::health::HealthReport;
+use nyx_core::item::{DataOp, ItemId, ItemKind};
+use nyx_core::membership::MembershipState;
+use nyx_crypto::kdf::Argon2Config;
+use nyx_crypto::keys::{DeviceIdentity, RecoveryRoot};
+use nyx_store::activity::ActivityKind;
+use nyx_store::device::DeviceStore;
+use nyx_store::vault_store::VaultStore;
+use nyx_sync::remote::{DeviceHeadPayload, SignedDeviceHead};
+use rand_core::{OsRng, RngCore};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
+use zeroize::Zeroizing;
+
+const TEST_PASSPHRASE: &str = "correct-horse-battery-staple-99";
+const SSH_AGENT_FAILURE: u8 = 5;
+const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
+const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+
+fn nyx_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_nyx"))
+}
+
+fn free_loopback_addr() -> SocketAddr {
+    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = l.local_addr().expect("local_addr");
+    drop(l);
+    addr
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+    data_dir: Option<PathBuf>,
+}
+
+impl ChildGuard {
+    fn new(child: Child, data_dir: Option<PathBuf>) -> Self {
+        Self {
+            child: Some(child),
+            data_dir,
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(ref data_dir) = self.data_dir {
+            let _ = Command::new(nyx_bin())
+                .arg("--data-dir")
+                .arg(data_dir)
+                .arg("stop")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn run_nyx(data_dir: &Path, args: &[&str], stdin_data: Option<&str>, envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(nyx_bin());
+    cmd.arg("--data-dir").arg(data_dir).args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn nyx");
+    if let Some(input) = stdin_data {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(input.as_bytes()).expect("write stdin");
+        drop(stdin);
+    }
+    child.wait_with_output().expect("wait nyx")
+}
+
+fn run_nyx_ok(data_dir: &Path, args: &[&str], stdin_data: Option<&str>, envs: &[(&str, &str)]) -> String {
+    let out = run_nyx(data_dir, args, stdin_data, envs);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "nyx {:?} failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        args,
+        out.status.code(),
+        stdout,
+        stderr
+    );
+    stdout
+}
+
+fn start_daemon_cli(data_dir: &Path, listen_addrs: &[&str]) -> ChildGuard {
+    let mut cmd = Command::new(nyx_bin());
+    cmd.arg("--data-dir").arg(data_dir).arg("daemon");
+    for addr in listen_addrs {
+        cmd.arg("--listen").arg(addr);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = cmd.spawn().expect("spawn nyx daemon");
+    let sock = socket_path(data_dir);
+    for _ in 0..100 {
+        if sock.exists() && StdTcpListener::bind("127.0.0.1:0").is_ok() {
+            if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    ChildGuard::new(child, Some(data_dir.to_path_buf()))
+}
+
+fn init_and_unlock_device(data_dir: &Path, device: &str, vault: &str, listen_addrs: &[&str]) -> (ChildGuard, String) {
+    let init_out = run_nyx_ok(
+        data_dir,
+        &["init", "--device", device, "--vault", vault, "--passphrase-stdin", "--fast-kdf"],
+        Some(&format!("{TEST_PASSPHRASE}\n")),
+        &[],
+    );
+    let mnemonic = extract_24_word_mnemonic(&init_out)
+        .unwrap_or_else(|| panic!("failed to parse mnemonic from init output:\n{init_out}"));
+    let guard = start_daemon_cli(data_dir, listen_addrs);
+    run_nyx_ok(
+        data_dir,
+        &["unlock", "--passphrase-stdin"],
+        Some(&format!("{TEST_PASSPHRASE}\n")),
+        &[],
+    );
+    (guard, mnemonic)
+}
+
+fn extract_24_word_mnemonic(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() == 24 && words.iter().all(|w| w.chars().all(|c| c.is_ascii_lowercase())) {
+            return Some(words.join(" "));
+        }
+    }
+    None
+}
+
+async fn wait_for_socket(sock: &Path) {
+    for _ in 0..100 {
+        if sock.exists() && UnixStream::connect(sock).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("daemon socket did not appear at {}", sock.display());
+}
+
+fn write_ssh_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+fn write_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
+    write_ssh_u32(buf, data.len() as u32);
+    buf.extend_from_slice(data);
+}
+
+fn read_ssh_string<'a>(cur: &mut &'a [u8]) -> Option<&'a [u8]> {
+    if cur.len() < 4 {
+        return None;
+    }
+    let len = u32::from_be_bytes([cur[0], cur[1], cur[2], cur[3]]) as usize;
+    *cur = &cur[4..];
+    if cur.len() < len {
+        return None;
+    }
+    let (head, tail) = cur.split_at(len);
+    *cur = tail;
+    Some(head)
+}
+
+async fn ssh_agent_roundtrip(sock_path: &Path, msg: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut stream = UnixStream::connect(sock_path).await?;
+    stream.write_all(&(msg.len() as u32).to_be_bytes()).await?;
+    stream.write_all(msg).await?;
+    stream.flush().await?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut reply = vec![0u8; len];
+    stream.read_exact(&mut reply).await?;
+    Ok(reply)
+}
+
+async fn ssh_agent_request_identities_and_sign(sock_path: &Path, payload_to_sign: &[u8]) -> Vec<u8> {
+    let mut stream = UnixStream::connect(sock_path)
+        .await
+        .expect("connect to SSH agent");
+
+    // 1. REQUEST_IDENTITIES
+    let req1 = [SSH_AGENTC_REQUEST_IDENTITIES];
+    stream
+        .write_all(&(req1.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&req1).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await.unwrap();
+    let len1 = u32::from_be_bytes(len_buf) as usize;
+    let mut rep1 = vec![0u8; len1];
+    stream.read_exact(&mut rep1).await.unwrap();
+    assert_eq!(rep1[0], SSH_AGENT_IDENTITIES_ANSWER);
+    let mut cur = &rep1[1..];
+    assert!(cur.len() >= 4);
+    let nkeys = u32::from_be_bytes([cur[0], cur[1], cur[2], cur[3]]);
+    cur = &cur[4..];
+    assert!(nkeys >= 1, "expected at least 1 SSH key");
+    let pub_blob = read_ssh_string(&mut cur).expect("pub_blob").to_vec();
+    let _comment = read_ssh_string(&mut cur).expect("comment");
+
+    // Extract 32-byte Ed25519 verifying key from pub_blob
+    let mut pcur = pub_blob.as_slice();
+    let ktype = read_ssh_string(&mut pcur).expect("ktype");
+    assert_eq!(ktype, b"ssh-ed25519");
+    let pk_bytes = read_ssh_string(&mut pcur).expect("pk_bytes");
+    let vk = VerifyingKey::from_bytes(pk_bytes.try_into().expect("32-byte pk"))
+        .expect("valid verifying key");
+
+    // 2. SIGN_REQUEST
+    let mut req2 = vec![SSH_AGENTC_SIGN_REQUEST];
+    write_ssh_string(&mut req2, &pub_blob);
+    write_ssh_string(&mut req2, payload_to_sign);
+    write_ssh_u32(&mut req2, 0);
+    stream
+        .write_all(&(req2.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&req2).await.unwrap();
+    stream.flush().await.unwrap();
+
+    stream.read_exact(&mut len_buf).await.unwrap();
+    let len2 = u32::from_be_bytes(len_buf) as usize;
+    let mut rep2 = vec![0u8; len2];
+    stream.read_exact(&mut rep2).await.unwrap();
+    assert_eq!(rep2[0], SSH_AGENT_SIGN_RESPONSE);
+    let mut scur = &rep2[1..];
+    let sig_blob = read_ssh_string(&mut scur).expect("sig_blob");
+    let mut sb_cur = sig_blob;
+    let stype = read_ssh_string(&mut sb_cur).expect("stype");
+    assert_eq!(stype, b"ssh-ed25519");
+    let sig_bytes = read_ssh_string(&mut sb_cur).expect("sig_bytes");
+    let sig = Signature::from_slice(sig_bytes).expect("64-byte sig");
+    vk.verify(payload_to_sign, &sig)
+        .expect("SSH agent signature must verify");
+    sig_bytes.to_vec()
+}
+
+fn generate_hex_ed25519_key() -> (String, [u8; 32]) {
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let vk = sk.verifying_key();
+    (hex::encode(seed), *vk.as_bytes())
+}
+
+// ============================================================================
+// Mock HTTP BlindObjectStore server (for E2E `nyx remote add` / `nyx sync remote`)
+// ============================================================================
+
+#[derive(Default)]
+struct MockHttpStoreState {
+    expected_token: String,
+    objects: BTreeMap<String, Vec<u8>>,
+    extra_list_keys: Vec<String>,
+}
+
+struct MockHttpServer {
+    base_url: String,
+    state: Arc<Mutex<MockHttpStoreState>>,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+}
+
+impl MockHttpServer {
+    async fn start(token: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock http");
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(MockHttpStoreState {
+            expected_token: token.to_string(),
+            objects: BTreeMap::new(),
+            extra_list_keys: Vec::new(),
+        }));
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { continue };
+                        let st_c = st.clone();
+                        tokio::spawn(async move {
+                            let _ = serve_mock_http_conn(stream, st_c).await;
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            state,
+            shutdown: tx,
+        }
+    }
+
+    fn inject_extra_list_key(&self, key: impl Into<String>) {
+        self.state.lock().unwrap().extra_list_keys.push(key.into());
+    }
+
+    fn put_raw(&self, key: impl Into<String>, val: Vec<u8>) {
+        self.state.lock().unwrap().objects.insert(key.into(), val);
+    }
+
+    fn stop(self) {
+        let _ = self.shutdown.send(());
+    }
+}
+
+async fn serve_mock_http_conn(
+    stream: TcpStream,
+    state: Arc<Mutex<MockHttpStoreState>>,
+) -> std::io::Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = TokioBufReader::new(read_half);
+
+    loop {
+        let mut req_line = String::new();
+        let n = reader.read_line(&mut req_line).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let parts: Vec<&str> = req_line.trim_end().split_whitespace().collect();
+        if parts.len() < 2 {
+            return Ok(());
+        }
+        let method = parts[0].to_string();
+        let target = parts[1].to_string();
+
+        let mut content_length: usize = 0;
+        let mut auth_header = String::new();
+        let mut if_none_match = false;
+        loop {
+            let mut hline = String::new();
+            let hn = reader.read_line(&mut hline).await?;
+            if hn == 0 || hline == "\r\n" || hline == "\n" {
+                break;
+            }
+            if let Some((k, v)) = hline.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vv = v.trim();
+                if kl == "content-length" {
+                    content_length = vv.parse().unwrap_or(0);
+                } else if kl == "authorization" {
+                    auth_header = vv.to_string();
+                } else if kl == "if-none-match" && vv == "*" {
+                    if_none_match = true;
+                }
+            }
+        }
+
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body).await?;
+        }
+
+        let (status, resp_body, content_type) = {
+            let mut st = state.lock().unwrap();
+            let expected = format!("Bearer {}", st.expected_token);
+            if auth_header != expected {
+                (401u16, b"unauthorized".to_vec(), "text/plain")
+            } else if let Some(key) = target.strip_prefix("/o/") {
+                match method.as_str() {
+                    "PUT" => {
+                        if if_none_match && st.objects.contains_key(key) {
+                            (412, b"precondition failed".to_vec(), "text/plain")
+                        } else {
+                            st.objects.insert(key.to_string(), body);
+                            (201, Vec::new(), "application/octet-stream")
+                        }
+                    }
+                    "GET" => match st.objects.get(key) {
+                        Some(data) => (200, data.clone(), "application/octet-stream"),
+                        None => (404, Vec::new(), "text/plain"),
+                    },
+                    "DELETE" => {
+                        if st.objects.remove(key).is_some() {
+                            (204, Vec::new(), "text/plain")
+                        } else {
+                            (404, Vec::new(), "text/plain")
+                        }
+                    }
+                    _ => (405, Vec::new(), "text/plain"),
+                }
+            } else if let Some(query) = target.strip_prefix("/l?") {
+                let mut prefix = String::new();
+                for kv in query.split('&') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        if k == "prefix" {
+                            prefix = percent_decode(v);
+                        }
+                    }
+                }
+                let mut keys: Vec<String> = st
+                    .objects
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for extra in &st.extra_list_keys {
+                    keys.push(extra.clone());
+                }
+                let payload = serde_json::to_vec(&json!({ "keys": keys, "next": null })).unwrap();
+                (200, payload, "application/json")
+            } else {
+                (404, Vec::new(), "text/plain")
+            }
+        };
+
+        let reason = match status {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            412 => "Precondition Failed",
+            _ => "Error",
+        };
+        let hdr = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: keep-alive\r\n\r\n",
+            resp_body.len()
+        );
+        write_half.write_all(hdr.as_bytes()).await?;
+        if !resp_body.is_empty() {
+            write_half.write_all(&resp_body).await?;
+        }
+        write_half.flush().await?;
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let mut out = Vec::with_capacity(input.len());
+    let b = input.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ============================================================================
+// Helper test entrypoint invoked inside `nyx run --ssh-key`
+// ============================================================================
+
+#[test]
+fn ssh_agent_probe_helper() {
+    let Ok(out_file) = std::env::var("NYX_SSH_PROBE_OUT") else {
+        return;
+    };
+    let sock_str = std::env::var("SSH_AUTH_SOCK").expect("SSH_AUTH_SOCK must be set in child");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let _sig = ssh_agent_request_identities_and_sign(
+            Path::new(&sock_str),
+            b"nyx-ssh-agent-sign-probe-payload",
+        )
+        .await;
+    });
+    std::fs::write(out_file, sock_str).expect("write probe output");
+}
+
+// ============================================================================
+// Required Tests (1 - 5)
+// ============================================================================
+
+#[tokio::test]
+async fn crash_between_rename_and_state_leaves_no_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().to_path_buf();
+
+    // 1. Initialize device state with ZERO vaults in `vault_names`.
+    let ds = DeviceStore::new(&data_dir).unwrap();
+    let (_root, _dev, state) = ds
+        .init(
+            "joiner-device".into(),
+            TEST_PASSPHRASE.as_bytes(),
+            Argon2Config::fast_for_tests(),
+        )
+        .unwrap();
+    assert!(state.vault_names.is_empty());
+
+    // 2. Simulate staged vault install (`VaultStore::install_vault_staged`) WITHOUT writing
+    //    `vault_names` into DeviceStatePayload (crash between rename and save_state).
+    let alice = DeviceIdentity::generate();
+    let rec = RecoveryRoot::generate();
+    let (create, vid, k0) =
+        SignedFrame::create_vault(&alice, &rec, "orphaned-vault".into(), "alice".into()).unwrap();
+    let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&create)).unwrap();
+    let d1 = SignedFrame::sign_data_ops(
+        &alice,
+        vid,
+        1,
+        vec![],
+        vec![create.hash()],
+        m0.current_epoch_id,
+        &k0,
+        &[DataOp::CreateItem {
+            id: ItemId::random(),
+            kind: ItemKind::Note,
+            title: "orphan".into(),
+            fields: BTreeMap::new(),
+            tags: vec![],
+            favorite: false,
+            created_day: None,
+            expires_day: None,
+            rotation_days: None,
+        }],
+    )
+    .unwrap();
+    VaultStore::install_vault_staged(&data_dir, vid, &[create], &[d1]).unwrap();
+    let orphan_dir = data_dir.join("vaults").join(vid.to_hex());
+    assert!(orphan_dir.exists(), "staged vault dir should exist before unlock");
+
+    // 3. Start daemon and Unlock -> orphan vault dir must be pruned, VaultList empty.
+    let dd = data_dir.clone();
+    let daemon_task = tokio::spawn(async move { run_daemon(dd, vec![], false).await });
+    wait_for_socket(&socket_path(&data_dir)).await;
+
+    let resp = send_daemon_request(
+        &data_dir,
+        &DaemonRequest::Unlock {
+            passphrase: Zeroizing::new(TEST_PASSPHRASE.into()),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(resp, DaemonResponse::Ok { .. }), "unlock failed: {resp:?}");
+
+    let vaults_resp = send_daemon_request(&data_dir, &DaemonRequest::VaultList, false)
+        .await
+        .unwrap();
+    match vaults_resp {
+        DaemonResponse::Vaults { vaults } => assert!(vaults.is_empty(), "expected no vaults, got {vaults:?}"),
+        other => panic!("unexpected VaultList response: {other:?}"),
+    }
+
+    assert!(!orphan_dir.exists(), "orphan vault directory must be deleted on unlock");
+
+    let _ = send_daemon_request(&data_dir, &DaemonRequest::Stop, false).await;
+    let _ = daemon_task.await;
+}
+
+#[tokio::test]
+async fn crash_after_append_repins_on_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().to_path_buf();
+
+    // 1. Initialize device and create vault with `old_rec`.
+    let ds = DeviceStore::new(&data_dir).unwrap();
+    let (root, dev, mut state) = ds
+        .init(
+            "owner-device".into(),
+            TEST_PASSPHRASE.as_bytes(),
+            Argon2Config::fast_for_tests(),
+        )
+        .unwrap();
+    let old_rec = RecoveryRoot::generate();
+    let (create, vid, k0) =
+        SignedFrame::create_vault(&dev, &old_rec, "repin-vault".into(), "owner-device".into())
+            .unwrap();
+    let store = VaultStore::open(&data_dir, vid).unwrap();
+    store.append_member_frame(&create).unwrap();
+
+    state.default_vault = Some(vid);
+    state.vault_names.insert(vid, "repin-vault".into());
+    assert!(state.pinned_recovery_rotations.is_empty());
+    let (_, _, _, gen1, slot) = ds.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    ds.save_state(gen1, slot, &root, &state).unwrap();
+
+    // 2. Append a valid `RotateRecovery` frame WITHOUT updating `pinned_recovery_rotations`
+    //    in device state (simulates crash right after `append_member_frame`).
+    let m0 = MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&create)).unwrap();
+    let new_rec = RecoveryRoot::generate();
+    let new_rec_bundle = new_rec.public_bundle();
+    let recipients = [&dev.public_bundle().kem_key, &new_rec_bundle.kem_key];
+    let (new_epoch, _) =
+        EpochBundle::mint(m0.current_epoch() + 1, &recipients, Some((m0.current_epoch_id, &*k0)))
+            .unwrap();
+    let rot_frame = SignedFrame::sign_recovery(
+        &old_rec,
+        vid,
+        m0.next_seq(old_rec.sign_id()).unwrap(),
+        m0.heads.iter().copied().collect(),
+        FrameBody::Member(MemberOp::RotateRecovery {
+            new_recovery: new_rec_bundle,
+            new_epoch,
+        }),
+    )
+    .unwrap();
+    let rot_hash = store.append_member_frame(&rot_frame).unwrap();
+
+    // 3. Start daemon and Unlock -> daemon loads vaults and repins cleanly on load.
+    let dd = data_dir.clone();
+    let daemon_task = tokio::spawn(async move { run_daemon(dd, vec![], false).await });
+    wait_for_socket(&socket_path(&data_dir)).await;
+
+    let unlock_resp = send_daemon_request(
+        &data_dir,
+        &DaemonRequest::Unlock {
+            passphrase: Zeroizing::new(TEST_PASSPHRASE.into()),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(unlock_resp, DaemonResponse::Ok { .. }));
+
+    let members_resp = send_daemon_request(
+        &data_dir,
+        &DaemonRequest::MemberList { vault: None },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        members_resp,
+        DaemonResponse::Members { ref fraud_proofs, .. } if fraud_proofs.is_empty()
+    ));
+
+    let _ = send_daemon_request(&data_dir, &DaemonRequest::Stop, false).await;
+    let _ = daemon_task.await;
+
+    // 4. Verify pin was persisted into DeviceStatePayload on disk.
+    let (_, _, reloaded_state, _, _) = ds.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    let vault_pins = reloaded_state
+        .pinned_recovery_rotations
+        .get(&vid)
+        .expect("vault pins must be persisted on load");
+    assert_eq!(
+        vault_pins.get(&old_rec.sign_id()),
+        Some(&rot_hash),
+        "RotateRecovery frame must be repinned automatically on load"
+    );
+}
+
+#[test]
+fn daemon_request_debug_redacts() {
+    let secrets = [
+        "SECRET_MASTER_PASSPHRASE_987654",
+        "SECRET_FIELD_API_KEY_112233",
+        "SECRET_AUDIT_TOKEN_445566",
+        "SECRET_PAIRING_CODE_778899",
+        "SECRET_MNEMONIC_ALPHA_BRAVO_CHARLIE",
+        "SECRET_REMOTE_BEARER_TOKEN_001122",
+        "SECRET_RESOLVED_VALUE_334455",
+        "SECRET_TOTP_CODE_667788",
+        "SECRET_RECOVERY_MNEMONIC_990011",
+    ];
+
+    let reqs = vec![
+        DaemonRequest::Unlock {
+            passphrase: Zeroizing::new(secrets[0].into()),
+        },
+        DaemonRequest::ItemAdd {
+            vault: Some("main".into()),
+            kind: "login".into(),
+            title: "MyLogin".into(),
+            fields: BTreeMap::from([("password".into(), secrets[1].into())]),
+            tags: vec![],
+            favorite: false,
+            expires_day: None,
+            rotation_days: None,
+        },
+        DaemonRequest::ItemEdit {
+            vault: Some("main".into()),
+            query: "MyLogin".into(),
+            title: None,
+            fields: BTreeMap::from([("token".into(), secrets[1].into())]),
+            favorite: None,
+        },
+        DaemonRequest::RecordBrokerAudit {
+            audit_token: secrets[2].into(),
+            route_alias: "openai".into(),
+            method: "POST".into(),
+            path: "/v1/chat".into(),
+            status: 200,
+            latency_ms: 12,
+            redacted_count: 1,
+            outcome: "ok".into(),
+        },
+        DaemonRequest::PairJoin {
+            addr: "127.0.0.1:4444".into(),
+            code: Zeroizing::new(secrets[3].into()),
+            expect_fp: None,
+        },
+        DaemonRequest::RecoveryRotatePrepare {
+            vault: Some("main".into()),
+            current_mnemonic: Zeroizing::new(secrets[4].into()),
+        },
+        DaemonRequest::RecoveryClearFraud {
+            vault: Some("main".into()),
+            who: "bob".into(),
+            mnemonic: Zeroizing::new(secrets[4].into()),
+        },
+        DaemonRequest::RemoteAdd {
+            name: "origin".into(),
+            url: "https://example.invalid".into(),
+            token: Zeroizing::new(secrets[5].into()),
+            allow_insecure_loopback: false,
+        },
+    ];
+
+    for req in &reqs {
+        let dbg_str = format!("{req:?}");
+        assert!(
+            dbg_str.contains("[REDACTED]"),
+            "expected [REDACTED] in Debug output: {dbg_str}"
+        );
+        for s in &secrets {
+            assert!(
+                !dbg_str.contains(s),
+                "secret '{s}' leaked in DaemonRequest Debug output: {dbg_str}"
+            );
+        }
+    }
+
+    let resps = vec![
+        DaemonResponse::Tainted {
+            run_id: "run-1".into(),
+            audit_token: secrets[2].into(),
+        },
+        DaemonResponse::VaultCreated {
+            vault_id: "vid-1".into(),
+            name: "main".into(),
+            recovery_mnemonic: secrets[8].into(),
+        },
+        DaemonResponse::Item {
+            detail: ItemDetail {
+                summary: ItemSummary {
+                    id: "id-1".into(),
+                    short_id: "id-1".into(),
+                    kind: "login".into(),
+                    title: "Item1".into(),
+                    favorite: false,
+                    tags: vec![],
+                    field_names: vec!["password".into()],
+                    deleted: false,
+                    expires_day: None,
+                },
+                fields: BTreeMap::from([("password".into(), secrets[1].into())]),
+            },
+        },
+        DaemonResponse::Code {
+            code: secrets[7].into(),
+            period: 30,
+            remaining_secs: 15,
+        },
+        DaemonResponse::Resolved {
+            secrets: vec![ResolvedSecret {
+                reference: "nyx://main/Item1/password".into(),
+                vault: "main".into(),
+                item_title: "Item1".into(),
+                field: "password".into(),
+                value: secrets[6].into(),
+            }],
+        },
+        DaemonResponse::PairOffer {
+            code: secrets[3].into(),
+            addrs: vec!["127.0.0.1:1234".into()],
+            approver_fp: "abcd".into(),
+            expires_secs: 300,
+        },
+        DaemonResponse::RecoveryPrepared {
+            prepare_id: "prep-1".into(),
+            new_mnemonic: secrets[8].into(),
+        },
+    ];
+
+    for resp in &resps {
+        let dbg_str = format!("{resp:?}");
+        assert!(
+            dbg_str.contains("[REDACTED]"),
+            "expected [REDACTED] in DaemonResponse Debug output: {dbg_str}"
+        );
+        for s in &secrets {
+            assert!(
+                !dbg_str.contains(s),
+                "secret '{s}' leaked in DaemonResponse Debug output: {dbg_str}"
+            );
+        }
+    }
+
+    // Touch non-secret helper structs to ensure they compile cleanly in tests too
+    let _ = HealthReport {
+        total_items: 0,
+        critical: 0,
+        warnings: 0,
+        info: 0,
+        findings: vec![],
+    };
+    let _ = FieldHistoryEntry {
+        field: "pw".into(),
+        author: "aa".into(),
+        seq: 1,
+        changed_day: None,
+        present: true,
+    };
+    let _ = MissingPeerRefGroup {
+        device_name: "bob".into(),
+        peer_id: "bb".into(),
+        frame_hashes: vec![],
+    };
+}
+
+#[tokio::test]
+async fn ssh_agent_rejects_outside_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("agent-dir").join("agent.sock");
+    let (hex_key, _) = generate_hex_ed25519_key();
+    let key = BrokeredSshKey::parse_ed25519_private_key(&hex_key, "test-key".into()).unwrap();
+
+    // Spawn an unrelated child process (`sleep 15`) and set IT as `allowed_root`.
+    // The current test process (its parent) and any sibling child are OUTSIDE `allowed_root`'s tree!
+    let mut allowed_child = Command::new("sleep")
+        .arg("15")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let allowed_root = proc_id_for_pid(allowed_child.id()).expect("proc_id_for_pid");
+
+    let agent = start_ssh_agent(&sock_path, vec![key], Some(allowed_root), None)
+        .await
+        .expect("start_ssh_agent");
+
+    // Attempt REQUEST_IDENTITIES from the test process (outside `allowed_root`'s subtree).
+    let res = ssh_agent_roundtrip(&sock_path, &[SSH_AGENTC_REQUEST_IDENTITIES]).await;
+    assert!(
+        res.is_err() || res.as_ref().is_ok_and(|r| r.first() == Some(&SSH_AGENT_FAILURE)),
+        "outside-tree process must be rejected by SSH agent, got {res:?}"
+    );
+
+    // Also verify inside-tree access works when `allowed_root = current_proc_id()`.
+    agent.shutdown();
+    let _ = allowed_child.kill();
+    let _ = allowed_child.wait();
+
+    let key2 = BrokeredSshKey::parse_ed25519_private_key(&hex_key, "test-key-2".into()).unwrap();
+    let agent2 = start_ssh_agent(&sock_path, vec![key2], current_proc_id(), None)
+        .await
+        .expect("start_ssh_agent self");
+    let sig = ssh_agent_request_identities_and_sign(&sock_path, b"hello-nyx").await;
+    assert_eq!(sig.len(), 64);
+    agent2.shutdown();
+}
+
+#[test]
+fn ssh_agent_closed_after_run_and_rejects_outside_tree_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let runtime_dir = tmp.path().join("xdg-runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let (_daemon, _mnemonic) = init_and_unlock_device(&data_dir, "dev-a", "personal", &[]);
+
+    let (hex_key, _) = generate_hex_ed25519_key();
+    let field_arg = format!("private={hex_key}");
+    run_nyx_ok(
+        &data_dir,
+        &["add", "deploy-ssh", "--kind", "ssh", "-f", &field_arg],
+        None,
+        &[],
+    );
+
+    // 1. Run child probe via `nyx run --ssh-key` and verify signing + cleanup after exit.
+    let probe_out = tmp.path().join("probe_sock.txt");
+    let exe_str = nyx_bin_test_exe();
+    let probe_out_str = probe_out.to_string_lossy().into_owned();
+    let xdg_str = runtime_dir.to_string_lossy().into_owned();
+
+    let out = Command::new(nyx_bin())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("run")
+        .arg("--ssh-key")
+        .arg("nyx://personal/deploy-ssh/private")
+        .arg("--")
+        .arg(&exe_str)
+        .arg("--exact")
+        .arg("ssh_agent_probe_helper")
+        .env("XDG_RUNTIME_DIR", &xdg_str)
+        .env("NYX_SSH_PROBE_OUT", &probe_out_str)
+        .output()
+        .expect("run nyx run --ssh-key");
+    assert!(
+        out.status.success(),
+        "nyx run --ssh-key failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sock_used = std::fs::read_to_string(&probe_out).expect("probe_sock.txt must exist");
+    let sock_path = PathBuf::from(sock_used.trim());
+    let run_dir = sock_path.parent().expect("socket parent dir");
+    assert!(
+        !sock_path.exists(),
+        "SSH_AUTH_SOCK must be removed after nyx run exits: {}",
+        sock_path.display()
+    );
+    assert!(
+        !run_dir.exists(),
+        "SSH agent run-* directory must be removed after nyx run exits: {}",
+        run_dir.display()
+    );
+
+    // Verify BrokerSshSign audit log entry was recorded!
+    let act_json = run_nyx_ok(&data_dir, &["activity", "--limit", "50", "--json"], None, &[]);
+    let parsed: DaemonResponse = serde_json::from_str(&act_json).expect("parse activity json");
+    match parsed {
+        DaemonResponse::Activity { rows, .. } => {
+            assert!(
+                rows.iter().any(|r| r.kind == ActivityKind::BrokerSshSign),
+                "expected BrokerSshSign audit entry in activity log, got: {rows:?}"
+            );
+        }
+        other => panic!("unexpected activity response: {other:?}"),
+    }
+
+    // 2. Also verify an outside-tree process cannot connect to `nyx run --ssh-key` agent socket.
+    let leak_sock_file = tmp.path().join("live_sock.txt");
+    let leak_cmd = format!("echo \"$SSH_AUTH_SOCK\" > '{}'; sleep 5", leak_sock_file.display());
+    let mut running = Command::new(nyx_bin())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("run")
+        .arg("--ssh-key")
+        .arg("nyx://personal/deploy-ssh/private")
+        .arg("--")
+        .arg("sh")
+        .arg("-c")
+        .arg(&leak_cmd)
+        .env("XDG_RUNTIME_DIR", &xdg_str)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nyx run sleep");
+
+    let mut live_sock = None;
+    for _ in 0..100 {
+        if let Ok(s) = std::fs::read_to_string(&leak_sock_file) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                live_sock = Some(PathBuf::from(trimmed));
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let live_sock_path = live_sock.expect("live SSH_AUTH_SOCK did not appear");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let outside_res = rt.block_on(ssh_agent_roundtrip(
+        &live_sock_path,
+        &[SSH_AGENTC_REQUEST_IDENTITIES],
+    ));
+    assert!(
+        outside_res.is_err()
+            || outside_res
+                .as_ref()
+                .is_ok_and(|r| r.first() == Some(&SSH_AGENT_FAILURE)),
+        "outside-tree process must be rejected on live nyx run SSH_AUTH_SOCK, got {outside_res:?}"
+    );
+
+    let _ = running.kill();
+    let _ = running.wait();
+}
+
+fn nyx_bin_test_exe() -> String {
+    std::env::current_exe()
+        .expect("current_exe")
+        .to_string_lossy()
+        .into_owned()
+}
+
+// ============================================================================
+// End-to-End CLI / Daemon Tests (6)
+// ============================================================================
+
+fn parse_pair_offer_from_lines<R: std::io::Read>(reader: R) -> (String, String, String, Vec<String>) {
+    let mut buf = BufReader::new(reader);
+    let mut captured = String::new();
+    let mut code: Option<String> = None;
+    let mut addr: Option<String> = None;
+    let mut fp: Option<String> = None;
+    let mut line = String::new();
+
+    for _ in 0..40 {
+        line.clear();
+        let n = buf.read_line(&mut line).expect("read pair start stdout");
+        if n == 0 {
+            break;
+        }
+        captured.push_str(&line);
+        for tok in line.split_whitespace() {
+            let t = tok.trim_matches(|c: char| c == ',' || c == '"' || c == '\'' || c == ')');
+            // 64-char hex approver fingerprint
+            if fp.is_none()
+                && t.len() == 64
+                && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                fp = Some(t.to_string());
+            }
+            // Loopback address 127.0.0.1:<port>
+            if addr.is_none() && t.starts_with("127.0.0.1:") {
+                addr = Some(t.to_string());
+            }
+            // Pairing code (hyphenated base32/crockford words like XXXX-XXXX-XXXX)
+            if code.is_none() && t.contains('-') && t.len() >= 11 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                if !t.starts_with("--") {
+                    code = Some(t.to_string());
+                }
+            }
+        }
+        if code.is_some() && addr.is_some() && fp.is_some() {
+            break;
+        }
+    }
+    let extra_lines = vec![captured];
+    (
+        addr.expect("pair start must print listen addr"),
+        code.expect("pair start must print pairing code"),
+        fp.expect("pair start must print approver_fp"),
+        extra_lines,
+    )
+}
+
+#[test]
+fn e2e_pairing_member_management_and_peer_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("alice");
+    let dir_b = tmp.path().join("bob");
+
+    let addr_a = free_loopback_addr().to_string();
+    let addr_b = free_loopback_addr().to_string();
+
+    let (_daemon_a, _mnem_a) = init_and_unlock_device(&dir_a, "alice", "shared", &[&addr_a]);
+    let (_daemon_b, _mnem_b) = init_and_unlock_device(&dir_b, "bob", "bob-local", &[&addr_b]);
+
+    // Alice adds a secret item before pairing
+    run_nyx_ok(
+        &dir_a,
+        &["add", "prod-db", "-f", "password=super-secret-db-pw"],
+        None,
+        &[],
+    );
+
+    // 1. `nyx pair start` on Alice + `nyx pair join` on Bob over loopback TLS
+    let mut pair_child = Command::new(nyx_bin())
+        .arg("--data-dir")
+        .arg(&dir_a)
+        .args(["pair", "start", "--vault", "shared", "--role", "editor", "--listen", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pair start");
+
+    let stdout_pipe = pair_child.stdout.take().unwrap();
+    let (pair_addr, pair_code, approver_fp, _) = parse_pair_offer_from_lines(stdout_pipe);
+
+    let join_out = run_nyx_ok(
+        &dir_b,
+        &["pair", "join", &pair_addr, &pair_code, "--expect-fp", &approver_fp],
+        None,
+        &[],
+    );
+    assert!(join_out.contains("shared"), "pair join output: {join_out}");
+
+    let pair_status = pair_child.wait().expect("wait pair start");
+    assert!(pair_status.success(), "pair start must exit 0");
+
+    // Bob can read Alice's item in `shared`
+    let bob_show = run_nyx_ok(
+        &dir_b,
+        &["show", "prod-db", "--vault", "shared", "--reveal"],
+        None,
+        &[],
+    );
+    assert!(bob_show.contains("super-secret-db-pw"));
+
+    // 2. `nyx member list` / `role` / `rotate` / `remove`
+    let mlist = run_nyx_ok(&dir_a, &["member", "list", "--vault", "shared"], None, &[]).to_ascii_lowercase();
+    assert!(mlist.contains("alice") && mlist.contains("owner"), "mlist: {mlist}");
+    assert!(mlist.contains("bob") && mlist.contains("editor"), "mlist: {mlist}");
+
+    run_nyx_ok(
+        &dir_a,
+        &["member", "role", "bob", "reader", "--vault", "shared"],
+        None,
+        &[],
+    );
+    let mlist2 = run_nyx_ok(&dir_a, &["member", "list", "--vault", "shared"], None, &[]).to_ascii_lowercase();
+    assert!(mlist2.contains("reader"), "mlist2: {mlist2}");
+
+    // Sync peer while Bob is `reader` (Alice -> Bob over TCP/TLS loopback) -> exit 0
+    let sync_out = run_nyx(
+        &dir_b,
+        &["sync", "peer", &addr_a, "--vault", "shared"],
+        None,
+        &[],
+    );
+    assert_eq!(sync_out.status.code(), Some(0), "clean sync peer as reader must exit 0: {:?}", sync_out);
+
+    // Demote Bob to broker-only (loses raw secret read -> triggers epoch rotation)
+    run_nyx_ok(
+        &dir_a,
+        &["member", "role", "bob", "broker-only", "--vault", "shared"],
+        None,
+        &[],
+    );
+    let mlist3 = run_nyx_ok(&dir_a, &["member", "list", "--vault", "shared"], None, &[]).to_ascii_lowercase();
+    assert!(mlist3.contains("broker-only"), "mlist3: {mlist3}");
+
+    // Manual epoch rotation + new item written under rotated epoch
+    run_nyx_ok(&dir_a, &["member", "rotate", "--vault", "shared"], None, &[]);
+    run_nyx_ok(
+        &dir_a,
+        &["add", "post-demote-secret", "--vault", "shared", "-f", "password=post-demote-secret-val"],
+        None,
+        &[],
+    );
+
+    // Sync peer as BrokerOnly -> Owner: sync completes symmetrically without leaking new epoch key,
+    // and Bob ends parked with AwaitingEpochKey (exit code 4).
+    let sync_broker_only = run_nyx(
+        &dir_b,
+        &["sync", "peer", &addr_a, "--vault", "shared"],
+        None,
+        &[],
+    );
+    assert_eq!(
+        sync_broker_only.status.code(),
+        Some(4),
+        "BrokerOnly sync peer must exit 4 (AwaitingEpochKey): stdout={} stderr={}",
+        String::from_utf8_lossy(&sync_broker_only.stdout),
+        String::from_utf8_lossy(&sync_broker_only.stderr)
+    );
+    let bob_reveal_denied = run_nyx(
+        &dir_b,
+        &["show", "post-demote-secret", "--vault", "shared", "--reveal"],
+        None,
+        &[],
+    );
+    assert!(!bob_reveal_denied.status.success(), "BrokerOnly must not reveal secrets");
+
+    // Remove Bob
+    run_nyx_ok(
+        &dir_a,
+        &["member", "remove", "bob", "--vault", "shared"],
+        None,
+        &[],
+    );
+    let mlist4 = run_nyx_ok(&dir_a, &["member", "list", "--vault", "shared"], None, &[]).to_ascii_lowercase();
+    assert!(mlist4.contains("removed"), "mlist4: {mlist4}");
+
+    // Syncing Bob after removal yields parked exit code 4!
+    let sync_after_remove = run_nyx(
+        &dir_b,
+        &["sync", "peer", &addr_a, "--vault", "shared"],
+        None,
+        &[],
+    );
+    // Either sync fails because server removed bob from allow_set (error), or if synced via dir/remote -> exit 4.
+    assert!(!sync_after_remove.status.success());
+}
+
+#[test]
+fn e2e_recovery_rotate_clear_fraud_and_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("alice");
+    let (_daemon_a, mnem_1) = init_and_unlock_device(&dir_a, "alice", "main", &[]);
+
+    // 1. `nyx recovery rotate` via non-interactive multi-prompt stdin!
+    let mut rot_child = Command::new(nyx_bin())
+        .arg("--data-dir")
+        .arg(&dir_a)
+        .args(["recovery", "rotate", "--vault", "main"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn recovery rotate");
+
+    let mut rot_stdin = rot_child.stdin.take().unwrap();
+    writeln!(rot_stdin, "{mnem_1}").unwrap();
+    rot_stdin.flush().unwrap();
+
+    let mut stdout_reader = BufReader::new(rot_child.stdout.take().unwrap());
+    let mut new_mnem_words: Option<Vec<String>> = None;
+    let mut line = String::new();
+    let mut full_out = String::new();
+    for _ in 0..50 {
+        line.clear();
+        if stdout_reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        full_out.push_str(&line);
+        if new_mnem_words.is_none() {
+            if let Some(m) = extract_24_word_mnemonic(&line) {
+                new_mnem_words = Some(m.split_whitespace().map(str::to_string).collect());
+            }
+        }
+        // Detect word verification prompts like "word #3" or "Word 3"
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("word") {
+            if let Some(ref words) = new_mnem_words {
+                for tok in lower.split(|c: char| !c.is_ascii_digit()) {
+                    if let Ok(idx) = tok.parse::<usize>() {
+                        if (1..=24).contains(&idx) {
+                            writeln!(rot_stdin, "{}", words[idx - 1]).unwrap();
+                            rot_stdin.flush().unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(rot_stdin);
+    let rot_status = rot_child.wait().expect("wait recovery rotate");
+    assert!(
+        rot_status.success(),
+        "recovery rotate failed ({:?}):\n{full_out}",
+        rot_status.code()
+    );
+    let new_words = new_mnem_words.expect("recovery rotate must output new 24-word mnemonic");
+    let mnem_2 = new_words.join(" ");
+    assert_ne!(mnem_1, mnem_2);
+
+    // 2. Inject equivocating frames by a second owner `bob` + conflicting RotateRecovery by `old_rec`
+    //    to exercise `nyx recovery clear-fraud` and `nyx recovery pin`!
+    let ds = DeviceStore::new(&dir_a).unwrap();
+    let (_, alice_id, state, _, _) = ds.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    let vid = state.default_vault.unwrap();
+    let store = VaultStore::open(&dir_a, vid).unwrap();
+    let mf = store.read_member_frames().unwrap();
+    let pins = state
+        .pinned_recovery_rotations
+        .get(&vid)
+        .cloned()
+        .unwrap_or_default();
+    let m_cur = MembershipState::resolve_with_pins(Some(vid), &mf, &pins).unwrap();
+
+    // Add Bob as Owner, then append two equivocating RotateEpoch frames from Bob at seq=1.
+    let bob = DeviceIdentity::generate();
+    let consent = nyx_core::frame::sign_join_consent(&bob, vid, MemberRole::Owner);
+    let add_bob = SignedFrame::sign_device(
+        &alice_id,
+        vid,
+        m_cur.next_seq(alice_id.sign_id()).unwrap(),
+        m_cur.heads.iter().copied().collect(),
+        FrameBody::Member(MemberOp::Add {
+            member: bob.public_bundle(),
+            role: MemberRole::Owner,
+            device_name: "bob-eq".into(),
+            join_consent: consent,
+            rewrap: None,
+        }),
+    )
+    .unwrap();
+    let add_bob_h = store.append_member_frame(&add_bob).unwrap();
+
+    let (ep_a, _) = EpochBundle::mint(m_cur.current_epoch() + 1, &[&alice_id.public_bundle().kem_key], None).unwrap();
+    let (ep_b, _) = EpochBundle::mint(m_cur.current_epoch() + 1, &[&bob.public_bundle().kem_key], None).unwrap();
+    let eq_a = SignedFrame::sign_device(
+        &bob,
+        vid,
+        1,
+        vec![add_bob_h],
+        FrameBody::Member(MemberOp::RotateEpoch { new_epoch: ep_a }),
+    )
+    .unwrap();
+    let eq_b = SignedFrame::sign_device(
+        &bob,
+        vid,
+        1,
+        vec![add_bob_h],
+        FrameBody::Member(MemberOp::RotateEpoch { new_epoch: ep_b }),
+    )
+    .unwrap();
+    store.append_member_frame(&eq_a).unwrap();
+    store.append_member_frame(&eq_b).unwrap();
+
+    // Verify member list reports fraud proof
+    let mlist = run_nyx_ok(&dir_a, &["member", "list", "--vault", "main"], None, &[]);
+    assert!(
+        mlist.to_ascii_lowercase().contains("fraud") || mlist.to_ascii_lowercase().contains("equivocation"),
+        "expected fraud proof in member list:\n{mlist}"
+    );
+
+    // Run `nyx recovery clear-fraud bob-eq` (non-interactive multi-prompt stdin: mnemonic + confirmation)
+    run_nyx_ok(
+        &dir_a,
+        &["recovery", "clear-fraud", "bob-eq", "--vault", "main"],
+        Some(&format!("{mnem_2}\nyes\n")),
+        &[],
+    );
+
+    let mlist_after = run_nyx_ok(&dir_a, &["member", "list", "--vault", "main"], None, &[]);
+    assert!(
+        !mlist_after.to_ascii_lowercase().contains("equivocation"),
+        "fraud proof should be cleared:\n{mlist_after}"
+    );
+
+    // 3. `nyx recovery pin <rotation-hash>`
+    let mf_after = store.read_member_frames().unwrap();
+    let rot_hash = mf_after
+        .iter()
+        .find_map(|f| {
+            let (h, p) = f.verify_and_decode().ok()?;
+            matches!(p.body, FrameBody::Member(MemberOp::RotateRecovery { .. })).then_some(h)
+        })
+        .expect("RotateRecovery frame must exist");
+    let rot_prefix = rot_hash.short_hex();
+    run_nyx_ok(
+        &dir_a,
+        &["recovery", "pin", &rot_prefix, "--vault", "main"],
+        None,
+        &[],
+    );
+}
+
+#[test]
+fn e2e_remote_add_sync_exit_codes_and_auto_rotate() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("alice");
+    let dir_b = tmp.path().join("bob");
+    let dir_c = tmp.path().join("charlie");
+
+    let (_daemon_a, _mnem_a) = init_and_unlock_device(&dir_a, "alice", "shared", &[]);
+    let (_daemon_b, _mnem_b) = init_and_unlock_device(&dir_b, "bob", "bob-local", &[]);
+    let (_daemon_c, _mnem_c) = init_and_unlock_device(&dir_c, "charlie", "charlie-local", &[]);
+
+    // Pair Bob as Owner (rank > Alice) and Charlie as broker-only.
+    for (peer_dir, role) in [(&dir_b, "owner"), (&dir_c, "broker-only")] {
+        let mut pair_child = Command::new(nyx_bin())
+            .arg("--data-dir")
+            .arg(&dir_a)
+            .args(["pair", "start", "--vault", "shared", "--role", role, "--listen", "127.0.0.1:0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (p_addr, p_code, p_fp, _) = parse_pair_offer_from_lines(pair_child.stdout.take().unwrap());
+        run_nyx_ok(
+            peer_dir,
+            &["pair", "join", &p_addr, &p_code, "--expect-fp", &p_fp],
+            None,
+            &[],
+        );
+        assert!(pair_child.wait().unwrap().success());
+    }
+
+    // Start mock HTTP BlindObjectStore
+    let token = "mock-remote-secret-bearer-token";
+    let server = rt.block_on(MockHttpServer::start(token));
+
+    for d in [&dir_a, &dir_b] {
+        run_nyx_ok(
+            d,
+            &["remote", "add", "origin", &server.base_url, "--allow-insecure-loopback"],
+            None,
+            &[("NYX_REMOTE_TOKEN", token)],
+        );
+    }
+
+    // 1. Clean sync -> exit 0 (Alice pushes, Bob pulls Charlie's membership too)
+    let clean_out = run_nyx(
+        &dir_a,
+        &["sync", "remote", "origin", "--vault", "shared"],
+        None,
+        &[],
+    );
+    assert_eq!(clean_out.status.code(), Some(0), "clean remote sync must exit 0");
+    let clean_b = run_nyx(
+        &dir_b,
+        &["sync", "remote", "origin", "--vault", "shared"],
+        None,
+        &[],
+    );
+    assert_eq!(clean_b.status.code(), Some(0), "clean remote sync on bob must exit 0");
+
+    // 2. Bob (higher-rank Owner) promotes Charlie (`broker-only` -> `editor`) without rotating
+    //    -> `needs_rotation = true`.
+    //    When Bob syncs, Bob is NOT the lowest-MemberRank active Owner, so Bob MUST NOT auto-rotate.
+    //    When Alice (lowest-MemberRank active Owner) syncs, Alice MUST auto-rotate!
+    run_nyx_ok(
+        &dir_b,
+        &["member", "role", "charlie", "editor", "--vault", "shared"],
+        None,
+        &[],
+    );
+    let sync_b_no_rot = run_nyx(
+        &dir_b,
+        &["sync", "remote", "origin", "--vault", "shared"],
+        None,
+        &[],
+    );
+    // Bob is parked as NeedsCleanTipRotation (exit 4) because Bob must NOT auto-rotate!
+    assert_eq!(
+        sync_b_no_rot.status.code(),
+        Some(4),
+        "higher-rank Owner Bob must NOT auto-rotate and should remain parked (4), got {:?}",
+        sync_b_no_rot.status.code()
+    );
+    let vlist_b = run_nyx_ok(&dir_b, &["vault", "list"], None, &[]);
+    assert!(
+        vlist_b.contains("epoch=0"),
+        "higher-rank Owner Bob must NOT auto-rotate epoch:\n{vlist_b}"
+    );
+
+    let sync_a_rot = run_nyx(
+        &dir_a,
+        &["sync", "remote", "origin", "--vault", "shared"],
+        None,
+        &[],
+    );
+    assert_eq!(sync_a_rot.status.code(), Some(0), "lowest-rank Owner Alice should auto-rotate and finish clean");
+    let vlist_a = run_nyx_ok(&dir_a, &["vault", "list"], None, &[]);
+    assert!(
+        vlist_a.contains("epoch=1"),
+        "lowest-MemberRank Owner Alice must auto-rotate to epoch=1 after sync:\n{vlist_a}"
+    );
+
+    // 3. Inject a foreign key into mock HTTP remote -> `quarantined_objects > 0` -> exit code 3!
+    let ds_a = DeviceStore::new(&dir_a).unwrap();
+    let (_, _, st_a, _, _) = ds_a.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    let vid = st_a.default_vault.unwrap();
+    server.inject_extra_list_key(format!("{}/d/not-a-valid-hash.txt", vid.to_hex()));
+
+    let warn_out = run_nyx(
+        &dir_b,
+        &["sync", "remote", "origin", "--vault", "shared"],
+        None,
+        &[],
+    );
+    assert_eq!(
+        warn_out.status.code(),
+        Some(3),
+        "sync remote with quarantined object must exit 3, got {:?}\nstdout: {}\nstderr: {}",
+        warn_out.status.code(),
+        String::from_utf8_lossy(&warn_out.stdout),
+        String::from_utf8_lossy(&warn_out.stderr)
+    );
+
+    // 4. Also test missing_peer_refs -> exit code 3 with warning naming peer & frame!
+    let server2 = rt.block_on(MockHttpServer::start(token));
+    run_nyx_ok(
+        &dir_a,
+        &["remote", "add", "origin2", &server2.base_url, "--allow-insecure-loopback"],
+        None,
+        &[("NYX_REMOTE_TOKEN", token)],
+    );
+    let (_, bob_id, _, _, _) = DeviceStore::new(&dir_b)
+        .unwrap()
+        .unlock(TEST_PASSPHRASE.as_bytes())
+        .unwrap();
+    let absent_hash = nyx_core::frame::FrameHash([0x55; 32]);
+    let head = SignedDeviceHead::sign(
+        &bob_id,
+        &DeviceHeadPayload {
+            vault_id: vid,
+            author: bob_id.sign_id(),
+            head_seq: 1,
+            member_wire_hashes: vec![],
+            data_wire_hashes: vec![absent_hash],
+        },
+    )
+    .unwrap();
+    let mut head_bytes = Vec::new();
+    ciborium::into_writer(&head, &mut head_bytes).unwrap();
+    server2.put_raw(
+        format!("{}/h/{}.head", vid.to_hex(), bob_id.sign_id().to_hex()),
+        head_bytes,
+    );
+    let missing_out = run_nyx(
+        &dir_a,
+        &["sync", "remote", "origin2", "--vault", "shared"],
+        None,
+        &[],
+    );
+    assert_eq!(
+        missing_out.status.code(),
+        Some(3),
+        "sync remote with missing_peer_refs must exit 3"
+    );
+    let missing_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&missing_out.stdout),
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+    assert!(missing_combined.contains("bob"), "warning should name peer 'bob':\n{missing_combined}");
+
+    // 5. Parked vault on remote sync -> exit code 4!
+    let store_a = VaultStore::open(&dir_a, vid).unwrap();
+    let mf_a = store_a.read_member_frames().unwrap();
+    let pins_a = DeviceStore::new(&dir_a)
+        .unwrap()
+        .unlock(TEST_PASSPHRASE.as_bytes())
+        .unwrap()
+        .2
+        .pinned_recovery_rotations
+        .get(&vid)
+        .cloned()
+        .unwrap_or_default();
+    let m_a = MembershipState::resolve_with_pins(Some(vid), &mf_a, &pins_a).unwrap();
+    let parked_dir = tmp.path().join("parked-remote-dir");
+    // Append two equivocating frames from Alice at Alice's exact next_seq -> parked!
+    let (_, alice_id, _, _, _) = ds_a.unlock(TEST_PASSPHRASE.as_bytes()).unwrap();
+    let alice_next = m_a.next_seq(alice_id.sign_id()).unwrap();
+    let (ep1, _) = EpochBundle::mint(m_a.current_epoch() + 1, &[&alice_id.public_bundle().kem_key], None).unwrap();
+    let (ep2, _) = EpochBundle::mint(m_a.current_epoch() + 1, &[&alice_id.public_bundle().kem_key], None).unwrap();
+    let f1 = SignedFrame::sign_device(
+        &alice_id,
+        vid,
+        alice_next,
+        m_a.heads.iter().copied().collect(),
+        FrameBody::Member(MemberOp::RotateEpoch { new_epoch: ep1 }),
+    )
+    .unwrap();
+    let f2 = SignedFrame::sign_device(
+        &alice_id,
+        vid,
+        alice_next,
+        m_a.heads.iter().copied().collect(),
+        FrameBody::Member(MemberOp::RotateEpoch { new_epoch: ep2 }),
+    )
+    .unwrap();
+    store_a.append_member_frame(&f1).unwrap();
+    store_a.append_member_frame(&f2).unwrap();
+
+    let parked_out = run_nyx(
+        &dir_a,
+        &["sync", "remote", &parked_dir.to_string_lossy(), "--vault", "shared"],
+        None,
+        &[],
+    );
+    assert_eq!(
+        parked_out.status.code(),
+        Some(4),
+        "sync remote while parked must exit 4, got {:?}\nstdout: {}\nstderr: {}",
+        parked_out.status.code(),
+        String::from_utf8_lossy(&parked_out.stdout),
+        String::from_utf8_lossy(&parked_out.stderr)
+    );
+
+    server.stop();
+    server2.stop();
+}

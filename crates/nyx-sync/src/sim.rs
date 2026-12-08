@@ -99,6 +99,7 @@ mod tests {
                 ),
                 run_approver(
                     &mut s_app,
+                    node.id.net_id(),
                     &code,
                     &alice.id,
                     &alice.store,

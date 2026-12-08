@@ -2,16 +2,13 @@
 
 //! `nyx` — Post-quantum local-first vault & zero-trust secret broker CLI.
 
-mod daemon;
-mod mcp;
-mod proto;
-
-use crate::proto::{DaemonRequest, DaemonResponse};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nyx_broker::http_broker::{BrokerRoute, RouteAuth, generate_placeholder, start_broker};
 use nyx_broker::policy::{RoutePolicy, build_secret_patterns, redact_with_patterns};
 use nyx_broker::proc_guard::{current_proc_id, enable_child_subreaper, terminate_all_descendants};
+use nyx_broker::ssh_agent::{BrokeredSshKey, SshSignAudit, start_ssh_agent};
+use nyx_cli::{daemon, mcp, proto, send_daemon_request};
 use nyx_core::fold::SecretRef;
 use nyx_core::frame::SignedFrame;
 use nyx_core::health::generate_password;
@@ -24,14 +21,14 @@ use nyx_send::{
 };
 use nyx_store::device::DeviceStore;
 use nyx_store::vault_store::VaultStore;
+use proto::{DaemonRequest, DaemonResponse};
 use rand_core::{OsRng, RngCore};
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, Read};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 use zeroize::Zeroizing;
 
@@ -64,7 +61,12 @@ enum Commands {
         #[arg(long, hide = true)]
         fast_kdf: bool,
     },
-    Daemon,
+    Daemon {
+        #[arg(long, num_args = 0..=1, default_missing_value = "0.0.0.0:47475")]
+        listen: Option<String>,
+        #[arg(long)]
+        lan: bool,
+    },
     Status {
         #[arg(long)]
         json: bool,
@@ -178,6 +180,8 @@ enum Commands {
         tls: bool,
         #[arg(long = "route")]
         routes: Vec<String>,
+        #[arg(long = "ssh-key")]
+        ssh_keys: Vec<String>,
         #[arg(long)]
         no_mask: bool,
         #[arg(last = true, required = true)]
@@ -196,14 +200,25 @@ enum Commands {
         #[command(subcommand)]
         sub: RequestCmd,
     },
+    Pair {
+        #[command(subcommand)]
+        sub: PairCmd,
+    },
+    Member {
+        #[command(subcommand)]
+        sub: MemberCmd,
+    },
     Recovery {
         #[command(subcommand)]
         sub: RecoveryCmd,
     },
+    Remote {
+        #[command(subcommand)]
+        sub: RemoteCmd,
+    },
     Sync {
-        remote_dir: PathBuf,
-        #[arg(long)]
-        vault: Option<String>,
+        #[command(subcommand)]
+        sub: SyncCmd,
     },
     Activity {
         #[arg(long, default_value_t = 25)]
@@ -263,6 +278,75 @@ enum RequestCmd {
 }
 
 #[derive(Subcommand)]
+enum PairCmd {
+    Start {
+        #[arg(long)]
+        vault: Option<String>,
+        #[arg(long, default_value = "editor")]
+        role: String,
+        #[arg(long)]
+        listen: Option<String>,
+    },
+    Join {
+        addr: String,
+        code: Option<String>,
+        #[arg(long = "expect-fp")]
+        expect_fp: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemberCmd {
+    List {
+        #[arg(long)]
+        vault: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Role {
+        who: String,
+        role: String,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    Remove {
+        who: String,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    Rotate {
+        #[arg(long)]
+        vault: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteCmd {
+    Add {
+        name: String,
+        url: String,
+        #[arg(long)]
+        allow_insecure_loopback: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    Peer {
+        addr: Option<String>,
+        #[arg(long = "expect-fp")]
+        expect_fp: Option<String>,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    Remote {
+        target: String,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum RecoveryCmd {
     Split {
         #[arg(short = 'm', long, default_value_t = 3)]
@@ -275,6 +359,20 @@ enum RecoveryCmd {
     Combine {
         #[arg(required = true)]
         shards: Vec<String>,
+    },
+    Rotate {
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    ClearFraud {
+        who: String,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    Pin {
+        rotation_hash: String,
+        #[arg(long)]
+        vault: Option<String>,
     },
 }
 
@@ -293,74 +391,56 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(home).join(".local/share/nyx")
 }
 
+fn read_secret_line(prompt: &str) -> Result<Zeroizing<String>> {
+    if std::io::stdin().is_terminal() {
+        let pw = rpassword::prompt_password(prompt)?;
+        return Ok(Zeroizing::new(pw));
+    }
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = Zeroizing::new(String::new());
+    let n = std::io::stdin().lock().read_line(&mut line)?;
+    if n == 0 {
+        bail!("unexpected EOF while reading prompt");
+    }
+    Ok(Zeroizing::new(
+        line.trim_end_matches(&['\r', '\n'][..]).to_string(),
+    ))
+}
+
+fn read_prompt_line(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let n = std::io::stdin().lock().read_line(&mut line)?;
+    if n == 0 {
+        bail!("unexpected EOF while reading prompt");
+    }
+    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
 fn read_passphrase(from_stdin: bool, prompt: &str) -> Result<Zeroizing<String>> {
     if let Ok(env_pw) = std::env::var("NYX_PASSPHRASE") {
         if !env_pw.is_empty() {
             return Ok(Zeroizing::new(env_pw));
         }
     }
-    if from_stdin || !std::io::stdin().is_terminal() {
-        let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s)?;
-        let trimmed = s.trim_end_matches(&['\r', '\n'][..]).to_string();
-        if trimmed.is_empty() {
+    let val = if from_stdin || !std::io::stdin().is_terminal() {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut line = Zeroizing::new(String::new());
+        let n = std::io::stdin().lock().read_line(&mut line)?;
+        if n == 0 {
             bail!("empty passphrase on stdin");
         }
-        return Ok(Zeroizing::new(trimmed));
-    }
-    let pw = rpassword::prompt_password(prompt)?;
-    Ok(Zeroizing::new(pw))
-}
-
-pub async fn send_daemon_request(
-    data_dir: &Path,
-    req: &DaemonRequest,
-    auto_start: bool,
-) -> Result<DaemonResponse> {
-    let sock = daemon::socket_path(data_dir);
-    let stream = match UnixStream::connect(&sock).await {
-        Ok(s) => s,
-        Err(_) if auto_start => {
-            spawn_background_daemon(data_dir)?;
-            let mut connected = None;
-            for _ in 0..50 {
-                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                if let Ok(s) = UnixStream::connect(&sock).await {
-                    connected = Some(s);
-                    break;
-                }
-            }
-            connected.context("failed to connect to auto-started nyx daemon")?
-        }
-        Err(e) => return Err(e).context("nyx daemon not running"),
+        Zeroizing::new(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+    } else {
+        Zeroizing::new(rpassword::prompt_password(prompt)?)
     };
-
-    let (read_half, mut write_half) = stream.into_split();
-    let mut payload = serde_json::to_string(req)?;
-    payload.push('\n');
-    write_half.write_all(payload.as_bytes()).await?;
-    write_half.flush().await?;
-
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
-    let resp: DaemonResponse =
-        serde_json::from_str(line.trim()).context("invalid daemon response")?;
-    Ok(resp)
-}
-
-fn spawn_background_daemon(data_dir: &Path) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    std::process::Command::new(exe)
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("spawn background nyx daemon")?;
-    Ok(())
+    if val.is_empty() {
+        bail!("empty passphrase on stdin");
+    }
+    Ok(val)
 }
 
 #[tokio::main]
@@ -369,8 +449,9 @@ async fn main() -> Result<()> {
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
 
     match cli.cmd {
-        Commands::Daemon => {
-            daemon::run_daemon(data_dir).await?;
+        Commands::Daemon { listen, lan } => {
+            let listen_addrs: Vec<String> = listen.into_iter().collect();
+            daemon::run_daemon(data_dir, listen_addrs, lan).await?;
         }
         Commands::Init {
             device,
@@ -461,9 +542,7 @@ async fn main() -> Result<()> {
             let pw = read_passphrase(passphrase_stdin, "Master passphrase: ")?;
             let resp = send_daemon_request(
                 &data_dir,
-                &DaemonRequest::Unlock {
-                    passphrase: pw.to_string(),
-                },
+                &DaemonRequest::Unlock { passphrase: pw },
                 true,
             )
             .await?;
@@ -806,11 +885,12 @@ async fn main() -> Result<()> {
             broker,
             tls,
             routes,
+            ssh_keys,
             no_mask,
             command,
         } => {
             run_sandboxed_command(
-                &data_dir, envs, env_file, broker, tls, routes, no_mask, command,
+                &data_dir, envs, env_file, broker, tls, routes, ssh_keys, no_mask, command,
             )
             .await?;
         }
@@ -978,6 +1058,162 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Pair { sub } => match sub {
+            PairCmd::Start {
+                vault,
+                role,
+                listen,
+            } => {
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::PairStart {
+                        vault,
+                        role,
+                        listen_addr: listen,
+                    },
+                    true,
+                )
+                .await?;
+                match resp {
+                    DaemonResponse::PairOffer {
+                        code,
+                        addrs,
+                        approver_fp,
+                        expires_secs,
+                    } => {
+                        println!("Pairing offer active (expires in {expires_secs}s):");
+                        println!("  code:        {code}");
+                        println!("  approver_fp: {approver_fp}");
+                        for a in &addrs {
+                            println!("  addr:        {a}");
+                        }
+                        println!("Waiting for joining device (Ctrl-C to cancel)...");
+                        let _ = std::io::stdout().flush();
+
+                        tokio::select! {
+                            res = send_daemon_request(&data_dir, &DaemonRequest::PairWait, false) => {
+                                match res? {
+                                    DaemonResponse::Paired {
+                                        device_name,
+                                        sign_key,
+                                        net_key,
+                                    } => {
+                                        let _ = writeln!(
+                                            std::io::stdout(),
+                                            "Paired device '{device_name}' (sign_key={sign_key}, net_key={net_key})"
+                                        );
+                                    }
+                                    other => print_ok_or_err(other)?,
+                                }
+                            }
+                            _ = tokio::signal::ctrl_c() => {
+                                let _ = send_daemon_request(&data_dir, &DaemonRequest::PairCancel, false).await;
+                                let _ = writeln!(std::io::stdout(), "Pairing cancelled.");
+                            }
+                        }
+                    }
+                    other => print_ok_or_err(other)?,
+                }
+            }
+            PairCmd::Join {
+                addr,
+                code,
+                expect_fp,
+            } => {
+                let secret_code = match code {
+                    Some(c) => Zeroizing::new(c),
+                    None => read_secret_line("Enter pairing code: ")?,
+                };
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::PairJoin {
+                        addr,
+                        code: secret_code,
+                        expect_fp,
+                    },
+                    true,
+                )
+                .await?;
+                match resp {
+                    DaemonResponse::Joined {
+                        vault_id,
+                        vault_name,
+                        role,
+                    } => {
+                        println!("Joined vault '{vault_name}' ({vault_id}) as {role}");
+                    }
+                    other => print_ok_or_err(other)?,
+                }
+            }
+        },
+        Commands::Member { sub } => match sub {
+            MemberCmd::List { vault, json } => {
+                let resp =
+                    send_daemon_request(&data_dir, &DaemonRequest::MemberList { vault }, true)
+                        .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else if let DaemonResponse::Members {
+                    vault_id,
+                    vault_name,
+                    members,
+                    needs_rotation,
+                    parking_reason,
+                    fraud_proofs,
+                } = resp
+                {
+                    println!("Vault '{vault_name}' ({vault_id})");
+                    if needs_rotation {
+                        println!("  status: needs epoch rotation");
+                    }
+                    if let Some(ref reason) = parking_reason {
+                        println!("  PARKED: {reason}");
+                    }
+                    for m in &members {
+                        let state = if m.active { "active" } else { "removed" };
+                        println!(
+                            "  {:<16}  role={:<11}  state={:<7}  sign={}  net={}",
+                            m.device_name, m.role, state, m.sign_key, m.net_key
+                        );
+                    }
+                    if !fraud_proofs.is_empty() {
+                        println!("  Fraud proofs:");
+                        for fp in &fraud_proofs {
+                            println!(
+                                "    author={}  seq={}  frame_a={}  frame_b={}",
+                                fp.author, fp.seq, fp.frame_a, fp.frame_b
+                            );
+                        }
+                    }
+                } else {
+                    print_ok_or_err(resp)?;
+                }
+            }
+            MemberCmd::Role { who, role, vault } => {
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::MemberSetRole { vault, who, role },
+                    true,
+                )
+                .await?;
+                print_ok_or_err(resp)?;
+            }
+            MemberCmd::Remove { who, vault } => {
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::MemberRemove { vault, who },
+                    true,
+                )
+                .await?;
+                print_ok_or_err(resp)?;
+            }
+            MemberCmd::Rotate { vault } => {
+                let resp =
+                    send_daemon_request(&data_dir, &DaemonRequest::MemberRotate { vault }, true)
+                        .await?;
+                print_ok_or_err(resp)?;
+            }
+        },
         Commands::Recovery { sub } => match sub {
             RecoveryCmd::Split {
                 threshold,
@@ -986,7 +1222,7 @@ async fn main() -> Result<()> {
             } => {
                 let phrase = match mnemonic {
                     Some(m) => Zeroizing::new(m),
-                    None => read_passphrase(false, "Enter 24-word recovery mnemonic: ")?,
+                    None => read_secret_line("Enter 24-word recovery mnemonic: ")?,
                 };
                 let root = RecoveryRoot::from_mnemonic(&phrase)?;
                 let shards = split_secret(root.entropy_bytes(), threshold, shares)?;
@@ -1007,32 +1243,196 @@ async fn main() -> Result<()> {
                 let root = RecoveryRoot::from_entropy(arr);
                 println!("{}", *root.to_mnemonic()?);
             }
-        },
-        Commands::Sync { remote_dir, vault } => {
-            let resp = send_daemon_request(
-                &data_dir,
-                &DaemonRequest::SyncRemoteDir {
-                    vault,
-                    remote_dir: remote_dir.to_string_lossy().into_owned(),
-                },
-                true,
-            )
-            .await?;
-            match resp {
-                DaemonResponse::SyncReport {
-                    pushed_members,
-                    pulled_members,
-                    pushed_data,
-                    pulled_data,
-                    quarantined_objects,
-                } => {
+            RecoveryCmd::Rotate { vault } => {
+                let current_mnemonic =
+                    read_secret_line("Enter current 24-word recovery mnemonic: ")?;
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::RecoveryRotatePrepare {
+                        vault,
+                        current_mnemonic,
+                    },
+                    true,
+                )
+                .await?;
+                let (prepare_id, new_mnemonic) = match resp {
+                    DaemonResponse::RecoveryPrepared {
+                        prepare_id,
+                        new_mnemonic,
+                    } => (prepare_id, Zeroizing::new(new_mnemonic)),
+                    other => {
+                        print_ok_or_err(other)?;
+                        return Ok(());
+                    }
+                };
+                let words: Vec<&str> = new_mnemonic.split_whitespace().collect();
+                if words.len() < 2 {
+                    bail!("unexpected recovery mnemonic word count");
+                }
+                let mut i1 = (OsRng.next_u32() as usize) % words.len();
+                let mut i2 = (OsRng.next_u32() as usize) % words.len();
+                while i2 == i1 {
+                    i2 = (OsRng.next_u32() as usize) % words.len();
+                }
+                if i1 > i2 {
+                    std::mem::swap(&mut i1, &mut i2);
+                }
+                println!("New 24-word recovery mnemonic (store offline; never transmitted):");
+                println!("{}", *new_mnemonic);
+                let _ = std::io::stdout().flush();
+
+                for idx in [i1, i2] {
+                    let prompt = format!("Retype word #{}: ", idx + 1);
+                    println!("{prompt}");
+                    let _ = std::io::stdout().flush();
+                    let entered = read_secret_line(&prompt)?;
+                    if entered.trim() != words[idx] {
+                        bail!("confirmation word #{} did not match", idx + 1);
+                    }
+                }
+                let commit_resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::RecoveryRotateCommit { prepare_id },
+                    true,
+                )
+                .await?;
+                print_ok_or_err(commit_resp)?;
+            }
+            RecoveryCmd::ClearFraud { who, vault } => {
+                let list_resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::MemberList {
+                        vault: vault.clone(),
+                    },
+                    true,
+                )
+                .await?;
+                let (members, fraud_proofs) = match list_resp {
+                    DaemonResponse::Members {
+                        members,
+                        fraud_proofs,
+                        ..
+                    } => (members, fraud_proofs),
+                    other => {
+                        print_ok_or_err(other)?;
+                        return Ok(());
+                    }
+                };
+                let q_lower = who.trim().to_ascii_lowercase();
+                let matching_fps: Vec<_> = fraud_proofs
+                    .into_iter()
+                    .filter(|fp| {
+                        fp.author.starts_with(&q_lower)
+                            || members.iter().any(|m| {
+                                m.sign_key == fp.author
+                                    && (m.device_name.eq_ignore_ascii_case(who.trim())
+                                        || (!q_lower.is_empty() && m.sign_key.starts_with(&q_lower)))
+                            })
+                    })
+                    .collect();
+                if matching_fps.is_empty() {
+                    bail!("no active fraud proofs matching '{who}'");
+                }
+                println!("Active fraud proof(s) for '{who}':");
+                for fp in &matching_fps {
                     println!(
-                        "Sync complete: members (+{pushed_members} / -{pulled_members}), data (+{pushed_data} / -{pulled_data}), quarantined={quarantined_objects}"
+                        "  author={}  seq={}  frame_a={}  frame_b={}",
+                        fp.author, fp.seq, fp.frame_a, fp.frame_b
                     );
                 }
-                other => print_ok_or_err(other)?,
+                let _ = std::io::stdout().flush();
+
+                let mnemonic = read_secret_line("Enter 24-word recovery mnemonic: ")?;
+                println!("Type 'yes' to clear these fraud proof(s):");
+                let _ = std::io::stdout().flush();
+
+                let confirm = read_prompt_line("Confirm: ")?;
+                if !matches!(
+                    confirm.trim().to_ascii_lowercase().as_str(),
+                    "yes" | "confirm"
+                ) {
+                    bail!("fraud proof clearing aborted");
+                }
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::RecoveryClearFraud {
+                        vault,
+                        who,
+                        mnemonic,
+                    },
+                    true,
+                )
+                .await?;
+                print_ok_or_err(resp)?;
             }
-        }
+            RecoveryCmd::Pin {
+                rotation_hash,
+                vault,
+            } => {
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::RecoveryPin {
+                        vault,
+                        rotation_hash,
+                    },
+                    true,
+                )
+                .await?;
+                print_ok_or_err(resp)?;
+            }
+        },
+        Commands::Remote { sub } => match sub {
+            RemoteCmd::Add {
+                name,
+                url,
+                allow_insecure_loopback,
+            } => {
+                let token = match std::env::var("NYX_REMOTE_TOKEN") {
+                    Ok(t) if !t.is_empty() => Zeroizing::new(t),
+                    _ => read_secret_line("Remote bearer token: ")?,
+                };
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::RemoteAdd {
+                        name,
+                        url,
+                        token,
+                        allow_insecure_loopback,
+                    },
+                    true,
+                )
+                .await?;
+                print_ok_or_err(resp)?;
+            }
+        },
+        Commands::Sync { sub } => match sub {
+            SyncCmd::Peer {
+                addr,
+                expect_fp,
+                vault,
+            } => {
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::SyncPeer {
+                        vault,
+                        addr,
+                        expect_fp,
+                    },
+                    true,
+                )
+                .await?;
+                handle_sync_report(resp)?;
+            }
+            SyncCmd::Remote { target, vault } => {
+                let resp = send_daemon_request(
+                    &data_dir,
+                    &DaemonRequest::SyncRemote { vault, target },
+                    true,
+                )
+                .await?;
+                handle_sync_report(resp)?;
+            }
+        },
         Commands::Activity { limit, json } => {
             let resp =
                 send_daemon_request(&data_dir, &DaemonRequest::Activity { limit }, true).await?;
@@ -1068,6 +1468,7 @@ async fn run_sandboxed_command(
     enable_broker: bool,
     enable_tls: bool,
     route_specs: Vec<String>,
+    ssh_keys: Vec<String>,
     no_mask: bool,
     command: Vec<String>,
 ) -> Result<()> {
@@ -1133,6 +1534,35 @@ async fn run_sandboxed_command(
         }
     }
 
+    // Resolve `--ssh-key` references via a separate `ResolveRefs { purpose: "ssh-agent" }` call
+    // BEFORE `RunTaint` (never placed into `child_env` or `mask_secrets`).
+    let mut ssh_resolved: Vec<(String, Zeroizing<String>)> = Vec::new();
+    if !ssh_keys.is_empty() {
+        let mut unique_ssh_refs = ssh_keys;
+        unique_ssh_refs.sort();
+        unique_ssh_refs.dedup();
+        let resp = send_daemon_request(
+            data_dir,
+            &DaemonRequest::ResolveRefs {
+                refs: unique_ssh_refs,
+                purpose: "ssh-agent".into(),
+            },
+            true,
+        )
+        .await?;
+        match resp {
+            DaemonResponse::Resolved { mut secrets } => {
+                for mut s in secrets.drain(..) {
+                    let comment = format!("{}/{}", s.item_title, s.field);
+                    let val = Zeroizing::new(std::mem::take(&mut s.value));
+                    ssh_resolved.push((comment, val));
+                }
+            }
+            DaemonResponse::Error { code, message } => bail!("{code}: {message}"),
+            _ => bail!("unexpected daemon response"),
+        }
+    }
+
     // C5: Register process-tree taint strictly via SO_PEERCRED & FAIL CLOSED if registration fails!
     let (run_id, audit_token) =
         match send_daemon_request(data_dir, &DaemonRequest::RunTaint, true).await? {
@@ -1158,143 +1588,230 @@ async fn run_sandboxed_command(
         }
     }
 
+    let ssh_audit_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let mut running_ssh_agent = None;
+    let mut ssh_sock_dir: Option<PathBuf> = None;
     let mut ca_temp_path: Option<PathBuf> = None;
-    let running_broker = if enable_broker && !parsed_routes.is_empty() {
-        let mut broker_routes = Vec::new();
-        let mut route_env_exports = Vec::new();
+    let mut running_broker = None;
 
-        for pr in parsed_routes {
-            let real_secret = resolved_map
-                .get(&pr.secret_ref)
-                .cloned()
-                .unwrap_or(pr.secret_ref);
-            let placeholder = generate_placeholder();
-            let auth = match pr.header_name {
-                Some(h) => RouteAuth::Header {
-                    header_name: h,
-                    placeholder: placeholder.clone(),
-                    secret: real_secret,
-                },
-                None => RouteAuth::Bearer {
-                    placeholder: placeholder.clone(),
-                    secret: real_secret,
-                },
+    let run_result: Result<i32> = async {
+        if !ssh_resolved.is_empty() {
+            let mut parsed_keys = Vec::with_capacity(ssh_resolved.len());
+            for (comment, raw_key) in ssh_resolved.drain(..) {
+                parsed_keys.push(BrokeredSshKey::parse_ed25519_private_key(
+                    raw_key.as_str(),
+                    comment,
+                )?);
+            }
+
+            let base_runtime_dir = match std::env::var("XDG_RUNTIME_DIR") {
+                Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir).join("nyx"),
+                _ => PathBuf::from(format!("/tmp/nyx-{}", current_uid())),
             };
-            route_env_exports.push((pr.alias.clone(), pr.env_var, pr.base_env_var, placeholder));
-            broker_routes.push(BrokerRoute {
-                alias: pr.alias,
-                upstream_base: pr.upstream,
-                auth,
-                policy: pr.policy,
-            });
+            nyx_store::ensure_private_dir(&base_runtime_dir)?;
+            let sock_dir = base_runtime_dir.join(format!("run-{run_id}"));
+            let sock_path = sock_dir.join("agent.sock");
+            ssh_sock_dir = Some(sock_dir);
+
+            let audit_dir = data_dir.to_path_buf();
+            let audit_tok = audit_token.clone();
+            let handles_ref = ssh_audit_handles.clone();
+            let ssh_audit_cb: SshSignAudit =
+                Arc::new(move |comment: &str, peer_pid: Option<u32>| {
+                    let d = audit_dir.clone();
+                    let tok = audit_tok.clone();
+                    let key_comment = comment.to_string();
+                    let pid_str = peer_pid
+                        .map(|p| format!("pid={p}"))
+                        .unwrap_or_else(|| "pid=?".into());
+                    let jh = tokio::spawn(async move {
+                        let _ = send_daemon_request(
+                            &d,
+                            &DaemonRequest::RecordBrokerAudit {
+                                audit_token: tok,
+                                route_alias: "ssh-agent".into(),
+                                method: "SIGN".into(),
+                                path: format!("{key_comment} ({pid_str})"),
+                                status: 200,
+                                latency_ms: 0,
+                                redacted_count: 0,
+                                outcome: "ok".into(),
+                            },
+                            false,
+                        )
+                        .await;
+                    });
+                    if let Ok(mut guard) = handles_ref.lock() {
+                        guard.push(jh);
+                    }
+                });
+
+            let agent = start_ssh_agent(
+                &sock_path,
+                parsed_keys,
+                current_proc_id(),
+                Some(ssh_audit_cb),
+            )
+            .await?;
+            child_env.insert(
+                "SSH_AUTH_SOCK".into(),
+                agent.socket_path.to_string_lossy().into_owned(),
+            );
+            running_ssh_agent = Some(agent);
         }
 
-        let audit_dir = data_dir.to_path_buf();
-        let audit_tok = audit_token.clone();
-        let audit_cb = Arc::new(move |ev: nyx_broker::http_broker::BrokerAuditEvent| {
-            let d = audit_dir.clone();
-            let tok = audit_tok.clone();
-            tokio::spawn(async move {
-                let _ = send_daemon_request(
-                    &d,
-                    &DaemonRequest::RecordBrokerAudit {
-                        audit_token: tok,
-                        route_alias: ev.route_alias,
-                        method: ev.method,
-                        path: ev.path,
-                        status: ev.status,
-                        latency_ms: ev.latency_ms,
-                        redacted_count: ev.redacted_count,
-                        outcome: ev.outcome,
+        if enable_broker && !parsed_routes.is_empty() {
+            let mut broker_routes = Vec::new();
+            let mut route_env_exports = Vec::new();
+
+            for pr in parsed_routes {
+                let real_secret = resolved_map
+                    .get(&pr.secret_ref)
+                    .cloned()
+                    .unwrap_or(pr.secret_ref);
+                let placeholder = generate_placeholder();
+                let auth = match pr.header_name {
+                    Some(h) => RouteAuth::Header {
+                        header_name: h,
+                        placeholder: placeholder.clone(),
+                        secret: real_secret,
                     },
-                    false,
-                )
-                .await;
+                    None => RouteAuth::Bearer {
+                        placeholder: placeholder.clone(),
+                        secret: real_secret,
+                    },
+                };
+                route_env_exports.push((
+                    pr.alias.clone(),
+                    pr.env_var,
+                    pr.base_env_var,
+                    placeholder,
+                ));
+                broker_routes.push(BrokerRoute {
+                    alias: pr.alias,
+                    upstream_base: pr.upstream,
+                    auth,
+                    policy: pr.policy,
+                });
+            }
+
+            let audit_dir = data_dir.to_path_buf();
+            let audit_tok = audit_token.clone();
+            let audit_cb = Arc::new(move |ev: nyx_broker::http_broker::BrokerAuditEvent| {
+                let d = audit_dir.clone();
+                let tok = audit_tok.clone();
+                tokio::spawn(async move {
+                    let _ = send_daemon_request(
+                        &d,
+                        &DaemonRequest::RecordBrokerAudit {
+                            audit_token: tok,
+                            route_alias: ev.route_alias,
+                            method: ev.method,
+                            path: ev.path,
+                            status: ev.status,
+                            latency_ms: ev.latency_ms,
+                            redacted_count: ev.redacted_count,
+                            outcome: ev.outcome,
+                        },
+                        false,
+                    )
+                    .await;
+                });
             });
-        });
 
-        let rb = start_broker(broker_routes, enable_tls, current_proc_id(), Some(audit_cb)).await?;
-        let base_url = rb.base_url();
-        child_env.insert("NYX_BROKER_URL".into(), base_url.clone());
+            let rb =
+                start_broker(broker_routes, enable_tls, current_proc_id(), Some(audit_cb)).await?;
+            let base_url = rb.base_url();
+            child_env.insert("NYX_BROKER_URL".into(), base_url.clone());
 
-        if let Some(ref pem) = rb.ca_pem {
-            // C5: Independent random filename (NEVER contains run_id!)
-            // Medium: Append ephemeral CA onto system trust bundle so non-broker HTTPS still works!
-            let mut rand_name = [0u8; 16];
-            OsRng.fill_bytes(&mut rand_name);
-            let ca_path = std::env::temp_dir().join(format!("nyx-ca-{}.pem", hex::encode(rand_name)));
-            let mut combined = String::new();
-            for sys_bundle in [
-                "/etc/ssl/certs/ca-certificates.crt",
-                "/etc/pki/tls/certs/ca-bundle.crt",
-                "/etc/ssl/cert.pem",
-            ] {
-                if let Ok(existing) = std::fs::read_to_string(sys_bundle) {
-                    combined.push_str(&existing);
-                    combined.push('\n');
-                    break;
+            if let Some(ref pem) = rb.ca_pem {
+                // C5: Independent random filename (NEVER contains run_id!)
+                // Medium: Append ephemeral CA onto system trust bundle so non-broker HTTPS still works!
+                let mut rand_name = [0u8; 16];
+                OsRng.fill_bytes(&mut rand_name);
+                let ca_path =
+                    std::env::temp_dir().join(format!("nyx-ca-{}.pem", hex::encode(rand_name)));
+                let mut combined = String::new();
+                for sys_bundle in [
+                    "/etc/ssl/certs/ca-certificates.crt",
+                    "/etc/pki/tls/certs/ca-bundle.crt",
+                    "/etc/ssl/cert.pem",
+                ] {
+                    if let Ok(existing) = std::fs::read_to_string(sys_bundle) {
+                        combined.push_str(&existing);
+                        combined.push('\n');
+                        break;
+                    }
+                }
+                combined.push_str(pem);
+                std::fs::write(&ca_path, combined)?;
+                nyx_store::restrict_file_mode(&ca_path)?;
+                let ca_str = ca_path.to_string_lossy().into_owned();
+                child_env.insert("SSL_CERT_FILE".into(), ca_str.clone());
+                child_env.insert("NODE_EXTRA_CA_CERTS".into(), ca_str.clone());
+                child_env.insert("REQUESTS_CA_BUNDLE".into(), ca_str);
+                ca_temp_path = Some(ca_path);
+            }
+
+            for (alias, env_var, base_env_var, placeholder) in route_env_exports {
+                if let Some(ev) = env_var {
+                    child_env.insert(ev, placeholder);
+                }
+                if let Some(bev) = base_env_var {
+                    child_env.insert(bev, format!("{base_url}/{alias}"));
                 }
             }
-            combined.push_str(pem);
-            std::fs::write(&ca_path, combined)?;
-            nyx_store::restrict_file_mode(&ca_path)?;
-            let ca_str = ca_path.to_string_lossy().into_owned();
-            child_env.insert("SSL_CERT_FILE".into(), ca_str.clone());
-            child_env.insert("NODE_EXTRA_CA_CERTS".into(), ca_str.clone());
-            child_env.insert("REQUESTS_CA_BUNDLE".into(), ca_str);
-            ca_temp_path = Some(ca_path);
+            running_broker = Some(rb);
         }
 
-        for (alias, env_var, base_env_var, placeholder) in route_env_exports {
-            if let Some(ev) = env_var {
-                child_env.insert(ev, placeholder);
-            }
-            if let Some(bev) = base_env_var {
-                child_env.insert(bev, format!("{base_url}/{alias}"));
-            }
+        let mut cmd = Command::new(&command[0]);
+        cmd.args(&command[1..]);
+        for (k, v) in &child_env {
+            cmd.env(k, v);
         }
-        Some(rb)
-    } else {
-        None
-    };
 
-    let mut cmd = Command::new(&command[0]);
-    cmd.args(&command[1..]);
-    for (k, v) in &child_env {
-        cmd.env(k, v);
+        let code = if no_mask || mask_secrets.is_empty() {
+            let mut child = cmd.spawn().context("spawn command")?;
+            wait_child_or_signal(&mut child).await
+        } else {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = cmd.spawn().context("spawn command")?;
+            let out = child.stdout.take().unwrap();
+            let err = child.stderr.take().unwrap();
+            let patterns = Arc::new(build_secret_patterns(&mask_secrets));
+            let p1 = patterns.clone();
+            let p2 = patterns;
+
+            // Streaming redaction with holdback window (no unbounded read_to_end OOM!)
+            let t_out = tokio::spawn(async move {
+                let _ = stream_redact(out, tokio::io::stdout(), &p1).await;
+            });
+            let t_err = tokio::spawn(async move {
+                let _ = stream_redact(err, tokio::io::stderr(), &p2).await;
+            });
+            let code = wait_child_or_signal(&mut child).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let _ = tokio::join!(t_out, t_err);
+            })
+            .await;
+            code
+        };
+        Ok(code)
     }
+    .await;
 
-    let exit_code = if no_mask || mask_secrets.is_empty() {
-        let mut child = cmd.spawn().context("spawn command")?;
-        wait_child_or_signal(&mut child).await
-    } else {
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().context("spawn command")?;
-        let out = child.stdout.take().unwrap();
-        let err = child.stderr.take().unwrap();
-        let patterns = Arc::new(build_secret_patterns(&mask_secrets));
-        let p1 = patterns.clone();
-        let p2 = patterns;
-
-        // Streaming redaction with holdback window (no unbounded read_to_end OOM!)
-        let t_out = tokio::spawn(async move {
-            let _ = stream_redact(out, tokio::io::stdout(), &p1).await;
-        });
-        let t_err = tokio::spawn(async move {
-            let _ = stream_redact(err, tokio::io::stderr(), &p2).await;
-        });
-        let code = wait_child_or_signal(&mut child).await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let _ = tokio::join!(t_out, t_err);
-        })
-        .await;
-        code
-    };
-
-    // C5(b): Terminate & reap subreaped descendants, AND ALWAYS call `RunUntaint` before exiting
-    // so the daemon snapshots and records any stubborn survivors BEFORE our root process exits!
+    // C5(b): Terminate & reap subreaped descendants, shut down SSH agent + broker, remove
+    // ephemeral socket/CA paths, flush pending SSH audit tasks, AND ALWAYS call `RunUntaint`
+    // even if `Command::spawn()` failed or `terminate_all_descendants` reports survivors!
     if let Some(me) = current_proc_id() {
         let _ = terminate_all_descendants(me);
+    }
+    if let Some(agent) = running_ssh_agent {
+        agent.shutdown();
+    }
+    if let Some(dir) = ssh_sock_dir {
+        let _ = std::fs::remove_dir_all(&dir);
     }
     if let Some(rb) = running_broker {
         rb.shutdown();
@@ -1302,12 +1819,71 @@ async fn run_sandboxed_command(
     if let Some(p) = ca_temp_path {
         let _ = std::fs::remove_file(p);
     }
+    let pending_audits = ssh_audit_handles
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    for jh in pending_audits {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), jh).await;
+    }
     let _ = send_daemon_request(data_dir, &DaemonRequest::RunUntaint { run_id }, false).await;
 
+    let exit_code = run_result?;
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
     Ok(())
+}
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return meta.uid();
+        }
+    }
+    0
+}
+
+fn handle_sync_report(resp: DaemonResponse) -> Result<()> {
+    match resp {
+        DaemonResponse::SyncReport {
+            pushed_members,
+            pulled_members,
+            pushed_data,
+            pulled_data,
+            quarantined_objects,
+            missing_peer_refs,
+            parking_reason,
+        } => {
+            println!(
+                "Sync complete: members (+{pushed_members} / -{pulled_members}), data (+{pushed_data} / -{pulled_data}), quarantined={quarantined_objects}"
+            );
+            if quarantined_objects > 0 {
+                eprintln!(
+                    "WARNING: {quarantined_objects} invalid/quarantined remote object(s) ignored"
+                );
+            }
+            for group in &missing_peer_refs {
+                eprintln!(
+                    "WARNING: missing referenced frame(s) from device '{}' ({}): {}",
+                    group.device_name,
+                    group.peer_id,
+                    group.frame_hashes.join(", ")
+                );
+            }
+            if let Some(ref reason) = parking_reason {
+                eprintln!("WARNING: vault writes are parked: {reason}");
+                std::process::exit(4);
+            }
+            if quarantined_objects > 0 || !missing_peer_refs.is_empty() {
+                std::process::exit(3);
+            }
+            Ok(())
+        }
+        other => print_ok_or_err(other),
+    }
 }
 
 /// Stream `reader` -> `writer` incrementally while holding back at most `max_pattern_len` trailing

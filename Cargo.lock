@@ -1227,11 +1227,14 @@ name = "nyx-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ciborium",
  "clap",
+ "ed25519-dalek",
  "hex",
  "nyx-broker",
  "nyx-core",
  "nyx-crypto",
+ "nyx-net",
  "nyx-send",
  "nyx-store",
  "nyx-sync",
@@ -1239,6 +1242,7 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "zeroize",
 ]
@@ -1285,6 +1289,37 @@ dependencies = [
  "subtle",
  "thiserror",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "nyx-net"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "hex",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nyx-core",
+ "nyx-crypto",
+ "nyx-store",
+ "nyx-sync",
+ "rand_core 0.6.4",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "url",
  "zeroize",
 ]
 

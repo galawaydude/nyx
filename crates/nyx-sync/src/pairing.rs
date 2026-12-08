@@ -113,6 +113,15 @@ impl PairingOffer {
         }
     }
 
+    pub fn from_code(raw: &str) -> Result<Self> {
+        let code = normalize_pairing_code(raw)?;
+        Ok(Self {
+            code,
+            created_at: Instant::now(),
+            consumed: false,
+        })
+    }
+
     pub fn is_valid(&self) -> bool {
         !self.consumed && self.created_at.elapsed() < PAIRING_TTL
     }
@@ -124,6 +133,46 @@ impl PairingOffer {
         device_name: String,
         pinned_recovery_rotations: &mut BTreeMap<KeyId, nyx_core::frame::FrameHash>,
         channel_binding: &[u8],
+    ) -> Result<WelcomeBundle> {
+        self.run_joiner_inner(
+            stream,
+            joiner,
+            device_name,
+            pinned_recovery_rotations,
+            channel_binding,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_joiner_verified<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut S,
+        joiner: &DeviceIdentity,
+        device_name: String,
+        pinned_recovery_rotations: &mut BTreeMap<KeyId, nyx_core::frame::FrameHash>,
+        channel_binding: &[u8],
+        authenticated_server_net_id: KeyId,
+    ) -> Result<WelcomeBundle> {
+        self.run_joiner_inner(
+            stream,
+            joiner,
+            device_name,
+            pinned_recovery_rotations,
+            channel_binding,
+            Some(authenticated_server_net_id),
+        )
+        .await
+    }
+
+    async fn run_joiner_inner<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut S,
+        joiner: &DeviceIdentity,
+        device_name: String,
+        pinned_recovery_rotations: &mut BTreeMap<KeyId, nyx_core::frame::FrameHash>,
+        channel_binding: &[u8],
+        expected_approver_net_id: Option<KeyId>,
     ) -> Result<WelcomeBundle> {
         if !self.is_valid() {
             return Err(SyncError::PairingBurned);
@@ -235,6 +284,17 @@ impl PairingOffer {
                 "welcome bundle does not admit this device with the consented role".into(),
             ));
         }
+        if let Some(server_net_id) = expected_approver_net_id {
+            let rec = membership.active_members.get(&joiner.sign_id()).ok_or_else(|| {
+                SyncError::Rejected("welcome bundle missing joiner member record".into())
+            })?;
+            let adder = membership.active_members.get(&rec.added_by);
+            if !adder.is_some_and(|m| m.bundle.net_key == server_net_id) {
+                return Err(SyncError::Rejected(
+                    "welcome bundle Add author net_key does not match authenticated server".into(),
+                ));
+            }
+        }
         if admitted_role.can_read_raw_secrets() {
             let keys = membership.derive_epoch_keys(joiner.kem_secret());
             if !keys.contains_key(&membership.current_epoch_id) {
@@ -272,6 +332,7 @@ impl Default for PairingOffer {
 
 pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
+    authenticated_peer_net_id: KeyId,
     raw_code: &str,
     approver: &DeviceIdentity,
     store: &nyx_store::vault_store::VaultStore,
@@ -306,6 +367,11 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     let req_pt = open(&session.shared_key, &pairing_aad("joiner", 1), &sealed_req)?;
     let req: JoinRequest =
         ciborium::from_reader(req_pt.as_slice()).map_err(|e| SyncError::Codec(e.to_string()))?;
+    if req.member.net_key != authenticated_peer_net_id {
+        return Err(SyncError::Rejected(
+            "join request net_key does not match authenticated transport peer".into(),
+        ));
+    }
 
     let vid = store.vault_id();
     let member_frames = store.read_member_frames()?;
@@ -330,6 +396,20 @@ pub async fn run_approver<S: AsyncRead + AsyncWrite + Unpin>(
     if membership.removed_members.contains(&req.member.sign_key) {
         return Err(SyncError::Rejected(
             "cannot pair a previously removed device".into(),
+        ));
+    }
+    if !membership.is_active_member(req.member.sign_key)
+        && membership.is_active_net_peer(req.member.net_key)
+    {
+        return Err(SyncError::Rejected(
+            "join request net_key is already in use by another active member".into(),
+        ));
+    }
+    if req.member.sign_key == membership.recovery_root.sign_key
+        || membership.retired_recovery_keys.contains(&req.member.sign_key)
+    {
+        return Err(SyncError::Rejected(
+            "join request sign_key conflicts with recovery root key".into(),
         ));
     }
     let my_keys = membership.derive_epoch_keys(approver.kem_secret());
@@ -451,4 +531,110 @@ fn chunk_frames(frames: &[SignedFrame]) -> Vec<Vec<SignedFrame>> {
         chunks.push(cur);
     }
     chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_core::frame::SignedFrame;
+    use nyx_crypto::keys::RecoveryRoot;
+    use nyx_store::vault_store::VaultStore;
+
+    #[test]
+    fn pairing_offer_from_code_normalizes_and_validates() {
+        let generated = PairingOffer::new();
+        let parsed = PairingOffer::from_code(&generated.code.to_uppercase()).unwrap();
+        assert_eq!(parsed.code, generated.code);
+        assert!(parsed.is_valid());
+        assert!(PairingOffer::from_code("not-a-valid-code").is_err());
+    }
+
+    #[tokio::test]
+    async fn run_approver_rejects_net_key_mismatch_and_run_joiner_verified_checks_author() {
+        let rec = RecoveryRoot::generate();
+        let alice = DeviceIdentity::generate();
+        let (create, vid, _k0) =
+            SignedFrame::create_vault(&alice, &rec, "vault".into(), "alice".into()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = VaultStore::open(dir.path(), vid).unwrap();
+        store.append_member_frame(&create).unwrap();
+
+        let bob = DeviceIdentity::generate();
+        let wrong_peer = DeviceIdentity::generate();
+
+        // Approver must reject when authenticated transport net_id != req.member.net_key.
+        {
+            let mut offer = PairingOffer::new();
+            let code = offer.code.clone();
+            let mut join_pins = BTreeMap::new();
+            let mut app_pins = BTreeMap::new();
+            let (s_join, s_app) = tokio::io::duplex(64 * 1024);
+            let alice_net_id = alice.net_id();
+            let wrong_net_id = wrong_peer.net_id();
+            let (jr, ar) = tokio::join!(
+                async {
+                    let mut s_join = s_join;
+                    offer
+                        .run_joiner_verified(
+                            &mut s_join,
+                            &bob,
+                            "bob".into(),
+                            &mut join_pins,
+                            b"binding",
+                            alice_net_id,
+                        )
+                        .await
+                },
+                async {
+                    let mut s_app = s_app;
+                    run_approver(
+                        &mut s_app,
+                        wrong_net_id,
+                        &code,
+                        &alice,
+                        &store,
+                        &mut app_pins,
+                        MemberRole::Editor,
+                        b"binding",
+                    )
+                    .await
+                }
+            );
+            assert!(ar.is_err());
+            assert!(jr.is_err());
+        }
+
+        // Joiner must reject if authenticated_server_net_id != Add author's net_key.
+        {
+            let mut offer = PairingOffer::new();
+            let code = offer.code.clone();
+            let mut join_pins = BTreeMap::new();
+            let mut app_pins = BTreeMap::new();
+            let (mut s_join, mut s_app) = tokio::io::duplex(64 * 1024);
+            let (jr, ar) = tokio::join!(
+                offer.run_joiner_verified(
+                    &mut s_join,
+                    &bob,
+                    "bob".into(),
+                    &mut join_pins,
+                    b"binding",
+                    wrong_peer.net_id(),
+                ),
+                run_approver(
+                    &mut s_app,
+                    bob.net_id(),
+                    &code,
+                    &alice,
+                    &store,
+                    &mut app_pins,
+                    MemberRole::Editor,
+                    b"binding",
+                )
+            );
+            assert!(ar.is_ok());
+            assert!(matches!(jr, Err(SyncError::Rejected(_))));
+            // Pins must not be updated on rejection.
+            assert!(join_pins.is_empty());
+        }
+    }
 }

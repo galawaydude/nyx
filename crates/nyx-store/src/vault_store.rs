@@ -49,6 +49,111 @@ impl VaultStore {
         })
     }
 
+    /// Stage a newly joined vault into a private `.tmp-*` directory, write & fsync
+    /// `members.log` then `wal-0.log`, fsync the staging directory, atomically rename to
+    /// `vaults/<vault_id>`, and fsync `vaults/`. Cleans up the staging dir on any failure.
+    pub fn install_vault_staged(
+        root_dir: &Path,
+        vault_id: VaultId,
+        member_frames: &[SignedFrame],
+        data_frames: &[SignedFrame],
+    ) -> Result<Self> {
+        static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let vaults_dir = root_dir.join("vaults");
+        ensure_private_dir(&vaults_dir)?;
+        let final_dir = vaults_dir.join(vault_id.to_hex());
+        if final_dir.exists() {
+            return Err(StoreError::Codec("vault directory already exists".into()));
+        }
+
+        let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut entropy = Vec::with_capacity(36);
+        entropy.extend_from_slice(&vault_id.0);
+        entropy.extend_from_slice(&std::process::id().to_le_bytes());
+        entropy.extend_from_slice(&seq.to_le_bytes());
+        entropy.extend_from_slice(&nanos.to_le_bytes());
+        let rand_hex = hex::encode(&hash_32(&entropy)[..4]);
+
+        let staging_dir = vaults_dir.join(format!(".tmp-{}-{}", vault_id.to_hex(), rand_hex));
+        ensure_private_dir(&staging_dir)?;
+
+        let stage_res = (|| -> Result<()> {
+            let members_log = RecordLog::open_or_create(staging_dir.join("members.log"))?;
+            for mf in member_frames {
+                let _ = mf.verify()?;
+                let bytes = mf.to_bytes()?;
+                members_log.append(&bytes)?;
+            }
+            std::fs::File::open(members_log.path())?.sync_all()?;
+
+            let wal_log = RecordLog::open_or_create(staging_dir.join("wal-0.log"))?;
+            for df in data_frames {
+                let _ = df.verify()?;
+                let bytes = df.to_bytes()?;
+                wal_log.append(&bytes)?;
+            }
+            std::fs::File::open(wal_log.path())?.sync_all()?;
+
+            fsync_dir(&staging_dir)?;
+            Ok(())
+        })();
+
+        if let Err(e) = stage_res {
+            drop(std::fs::remove_dir_all(&staging_dir));
+            return Err(e);
+        }
+
+        if final_dir.exists() {
+            drop(std::fs::remove_dir_all(&staging_dir));
+            return Err(StoreError::Codec("vault directory already exists".into()));
+        }
+
+        if let Err(e) = std::fs::rename(&staging_dir, &final_dir) {
+            drop(std::fs::remove_dir_all(&staging_dir));
+            return Err(e.into());
+        }
+        fsync_dir(&vaults_dir)?;
+        Self::open(root_dir, vault_id)
+    }
+
+    /// Remove any leftover `.tmp-*` staging directories and any vault directories not present in
+    /// `known_vaults`. Returns the number of removed directories.
+    pub fn prune_orphan_vault_dirs(
+        root_dir: &Path,
+        known_vaults: &BTreeSet<VaultId>,
+    ) -> Result<usize> {
+        let vaults_dir = root_dir.join("vaults");
+        if !vaults_dir.exists() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        for entry in std::fs::read_dir(&vaults_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".tmp-") {
+                std::fs::remove_dir_all(entry.path())?;
+                removed += 1;
+            } else if let Ok(vid) = VaultId::from_hex(&name)
+                && !known_vaults.contains(&vid)
+            {
+                std::fs::remove_dir_all(entry.path())?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            fsync_dir(&vaults_dir)?;
+        }
+        Ok(removed)
+    }
+
     pub fn vault_id(&self) -> VaultId {
         self.vault_id
     }
@@ -453,5 +558,59 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(gaps, 0);
         assert_ne!(rows[1].prev_hash, [0u8; 32]);
+    }
+
+    #[test]
+    fn install_vault_staged_and_prune_orphan_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = nyx_crypto::keys::DeviceIdentity::generate();
+        let rec = RecoveryRoot::generate();
+        let (create, vid, k0) =
+            SignedFrame::create_vault(&dev, &rec, "staged".into(), "dev".into()).unwrap();
+        let m0 = MembershipState::resolve_for_vault(Some(vid), &[create.clone()]).unwrap();
+        let d1 = SignedFrame::sign_data_ops(
+            &dev,
+            vid,
+            1,
+            vec![],
+            vec![create.hash()],
+            m0.current_epoch_id,
+            &k0,
+            &[DataOp::CreateItem {
+                id: ItemId::random(),
+                kind: ItemKind::Note,
+                title: "note".into(),
+                fields: BTreeMap::new(),
+                tags: vec![],
+                favorite: false,
+                created_day: None,
+                expires_day: None,
+                rotation_days: None,
+            }],
+        )
+        .unwrap();
+
+        let store =
+            VaultStore::install_vault_staged(tmp.path(), vid, &[create], &[d1]).unwrap();
+        assert_eq!(store.read_member_frames().unwrap().len(), 1);
+        assert_eq!(store.read_data_frames().unwrap().len(), 1);
+
+        // Rejects installing again over existing vault dir.
+        assert!(VaultStore::install_vault_staged(tmp.path(), vid, &[], &[]).is_err());
+
+        // Create a leftover .tmp-* dir and an unknown vault dir.
+        let vaults_dir = tmp.path().join("vaults");
+        let stale_tmp = vaults_dir.join(".tmp-deadbeef");
+        std::fs::create_dir_all(&stale_tmp).unwrap();
+        let unknown_vid = VaultId([0xaa; 16]);
+        let unknown_dir = vaults_dir.join(unknown_vid.to_hex());
+        std::fs::create_dir_all(&unknown_dir).unwrap();
+
+        let known = BTreeSet::from([vid]);
+        let pruned = VaultStore::prune_orphan_vault_dirs(tmp.path(), &known).unwrap();
+        assert_eq!(pruned, 2);
+        assert!(!stale_tmp.exists());
+        assert!(!unknown_dir.exists());
+        assert!(vaults_dir.join(vid.to_hex()).exists());
     }
 }

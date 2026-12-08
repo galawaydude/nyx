@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const MAX_WIRE_MSG: usize = 16 * 1024 * 1024;
+pub const MAX_WIRE_MSG: usize = 16 * 1024 * 1024;
 const CHUNK_TARGET_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SESSION_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_SESSION_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SyncMsg {
@@ -333,19 +333,27 @@ where
         let have_msg = SyncMsg::DataHave {
             known_data_hashes: local_data_set.iter().copied().collect(),
         };
-        let peer_have = if is_initiator {
+        let peer_data_set: BTreeSet<FrameHash> = if is_initiator {
             write_msg(stream, &have_msg).await?;
-            read_msg(stream).await?
+            match read_msg(stream).await? {
+                SyncMsg::DataHave { known_data_hashes } => known_data_hashes.into_iter().collect(),
+                SyncMsg::Done => return Ok(stats),
+                SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
+                _ => return Err(SyncError::Rejected("expected DataHave".into())),
+            }
         } else {
-            let m = read_msg(stream).await?;
-            write_msg(stream, &have_msg).await?;
-            m
-        };
-
-        let peer_data_set: BTreeSet<FrameHash> = match peer_have {
-            SyncMsg::DataHave { known_data_hashes } => known_data_hashes.into_iter().collect(),
-            SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
-            _ => return Err(SyncError::Rejected("expected DataHave".into())),
+            match read_msg(stream).await? {
+                SyncMsg::DataHave { known_data_hashes } => {
+                    write_msg(stream, &have_msg).await?;
+                    known_data_hashes.into_iter().collect()
+                }
+                SyncMsg::Done => {
+                    write_msg(stream, &SyncMsg::Done).await?;
+                    return Ok(stats);
+                }
+                SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
+                _ => return Err(SyncError::Rejected("expected DataHave".into())),
+            }
         };
 
         let data_to_send: Vec<SignedFrame> = local_data
@@ -387,11 +395,119 @@ where
 
     if is_initiator {
         write_msg(stream, &SyncMsg::Done).await?;
-        let _ = read_msg(stream).await?;
+        match read_msg(stream).await? {
+            SyncMsg::Done => {}
+            SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
+            _ => return Err(SyncError::Rejected("expected Done".into())),
+        }
     } else {
-        let _ = read_msg(stream).await?;
+        match read_msg(stream).await? {
+            SyncMsg::Done | SyncMsg::DataHave { .. } => {}
+            SyncMsg::Reject { reason } => return Err(SyncError::Rejected(reason)),
+            _ => return Err(SyncError::Rejected("expected Done".into())),
+        }
         write_msg(stream, &SyncMsg::Done).await?;
     }
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_core::frame::{FrameBody, MemberOp, MemberRole, sign_join_consent};
+    use nyx_core::item::{DataOp, FieldValue, ItemId, ItemKind};
+    use nyx_crypto::keys::{DeviceIdentity, RecoveryRoot};
+
+    #[tokio::test]
+    async fn broker_only_and_owner_sync_symmetric_without_leaking_data() {
+        let rec = RecoveryRoot::generate();
+        let alice = DeviceIdentity::generate();
+        let bob = DeviceIdentity::generate();
+
+        let (create, vid, k0) =
+            SignedFrame::create_vault(&alice, &rec, "v".into(), "alice".into()).unwrap();
+        let m0 =
+            MembershipState::resolve_for_vault(Some(vid), std::slice::from_ref(&create)).unwrap();
+        let consent = sign_join_consent(&bob, vid, MemberRole::BrokerOnly);
+        let add_bob = SignedFrame::sign_device(
+            &alice,
+            vid,
+            2,
+            vec![create.hash()],
+            FrameBody::Member(MemberOp::Add {
+                member: bob.public_bundle(),
+                role: MemberRole::BrokerOnly,
+                device_name: "bob".into(),
+                join_consent: consent,
+                rewrap: None,
+            }),
+        )
+        .unwrap();
+
+        let d1 = SignedFrame::sign_data_ops(
+            &alice,
+            vid,
+            1,
+            vec![],
+            vec![add_bob.hash()],
+            m0.current_epoch_id,
+            &k0,
+            &[DataOp::CreateItem {
+                id: ItemId::random(),
+                kind: ItemKind::Login,
+                title: "Secret".into(),
+                fields: BTreeMap::from([("pw".into(), FieldValue::secret("topsecret"))]),
+                tags: vec![],
+                favorite: false,
+                created_day: None,
+                expires_day: None,
+                rotation_days: None,
+            }],
+        )
+        .unwrap();
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = VaultStore::open(dir_a.path(), vid).unwrap();
+        store_a.append_member_frame(&create).unwrap();
+        store_a.append_member_frame(&add_bob).unwrap();
+        store_a.append_data_frame(&d1).unwrap();
+
+        let store_b = VaultStore::open(dir_b.path(), vid).unwrap();
+        store_b.append_member_frame(&create).unwrap();
+        store_b.append_member_frame(&add_bob).unwrap();
+
+        // 1. BrokerOnly (bob) as initiator, Owner (alice) as responder
+        {
+            let (mut s_bob, mut s_alice) = tokio::io::duplex(64 * 1024);
+            let mut pins_a = BTreeMap::new();
+            let mut pins_b = BTreeMap::new();
+            let (res_b, res_a) = tokio::join!(
+                run_sync_session(&mut s_bob, alice.net_id(), &store_b, &mut pins_b, true),
+                run_sync_session(&mut s_alice, bob.net_id(), &store_a, &mut pins_a, false),
+            );
+            let st_b = res_b.expect("BrokerOnly initiator sync must succeed");
+            let st_a = res_a.expect("Owner responder sync must succeed");
+            assert_eq!(st_b.data_received, 0);
+            assert_eq!(st_a.data_sent, 0);
+            assert!(store_b.read_data_frames().unwrap().is_empty());
+        }
+
+        // 2. Owner (alice) as initiator, BrokerOnly (bob) as responder
+        {
+            let (mut s_alice, mut s_bob) = tokio::io::duplex(64 * 1024);
+            let mut pins_a = BTreeMap::new();
+            let mut pins_b = BTreeMap::new();
+            let (res_a, res_b) = tokio::join!(
+                run_sync_session(&mut s_alice, bob.net_id(), &store_a, &mut pins_a, true),
+                run_sync_session(&mut s_bob, alice.net_id(), &store_b, &mut pins_b, false),
+            );
+            let st_a = res_a.expect("Owner initiator sync must succeed");
+            let st_b = res_b.expect("BrokerOnly responder sync must succeed");
+            assert_eq!(st_a.data_sent, 0);
+            assert_eq!(st_b.data_received, 0);
+            assert!(store_b.read_data_frames().unwrap().is_empty());
+        }
+    }
 }

@@ -43,6 +43,83 @@ pub struct RemoteAnchor {
     pub device_max_seq: BTreeMap<KeyId, u64>,
 }
 
+/// How a peer network address was learned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AddrSource {
+    Manual,
+    Pairing,
+    Lan,
+}
+
+/// Network endpoint for a peer device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAddr {
+    pub host: String,
+    pub port: u16,
+    pub source: AddrSource,
+    pub last_ok_day: Option<u32>,
+}
+
+/// Stored metadata and bounded address book for a known peer device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEntry {
+    pub sign_key: KeyId,
+    pub device_name: String,
+    pub addrs: Vec<PeerAddr>,
+}
+
+impl PeerEntry {
+    pub const MAX_ADDRS: usize = 8;
+
+    /// Insert or refresh a peer address, keeping at most 8 addresses.
+    pub fn upsert_addr(&mut self, addr: PeerAddr) {
+        if let Some(idx) = self
+            .addrs
+            .iter()
+            .position(|a| a.host == addr.host && a.port == addr.port)
+        {
+            let mut existing = self.addrs.remove(idx);
+            // Prefer Manual < Pairing < Lan when upgrading source; preserve higher priority
+            // when only refreshing last_ok_day.
+            existing.source = existing.source.min(addr.source);
+            existing.last_ok_day = match (existing.last_ok_day, addr.last_ok_day) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (None, Some(b)) => Some(b),
+                (a, None) => a,
+            };
+            self.addrs.insert(0, existing);
+            return;
+        }
+
+        self.addrs.insert(0, addr);
+        while self.addrs.len() > Self::MAX_ADDRS {
+            if let Some((evict_idx, _)) = self.addrs.iter().enumerate().max_by_key(|(i, a)| {
+                (a.source, std::cmp::Reverse(a.last_ok_day), *i)
+            }) {
+                self.addrs.remove(evict_idx);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Authenticated remote blind-object-store configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteConfig {
+    pub url: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for RemoteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteConfig")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Sensitive device state encrypted under the 256-bit `device_root`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceStatePayload {
@@ -57,6 +134,12 @@ pub struct DeviceStatePayload {
     pub pinned_recovery_rotations: BTreeMap<VaultId, BTreeMap<KeyId, FrameHash>>,
     pub auto_approve_vaults: Vec<String>,
     pub unlock_timeout_secs: u64,
+    #[serde(default)]
+    pub peers: BTreeMap<KeyId, PeerEntry>,
+    #[serde(default)]
+    pub remotes: BTreeMap<String, RemoteConfig>,
+    #[serde(default)]
+    pub listen_addrs: Vec<String>,
 }
 
 pub struct DeviceStore {
@@ -117,6 +200,9 @@ impl DeviceStore {
             pinned_recovery_rotations: BTreeMap::new(),
             auto_approve_vaults: Vec::new(),
             unlock_timeout_secs: 900,
+            peers: BTreeMap::new(),
+            remotes: BTreeMap::new(),
+            listen_addrs: Vec::new(),
         };
         let passphrase_slot =
             seal_with_passphrase(passphrase, ROOT_AAD, device_root.as_bytes(), argon2)?;
@@ -296,5 +382,89 @@ impl DeviceStore {
         }
         out.sort_by_key(|(g, _)| *g);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backwards_compatible_cbor_deserializes_new_fields_as_empty() {
+        #[derive(Serialize)]
+        struct LegacyPayload {
+            device_name: String,
+            device_seed: [u8; 32],
+            default_vault: Option<VaultId>,
+            vault_names: BTreeMap<VaultId, String>,
+            remote_anchors: BTreeMap<(String, VaultId), RemoteAnchor>,
+            pinned_recovery_rotations: BTreeMap<VaultId, BTreeMap<KeyId, FrameHash>>,
+            auto_approve_vaults: Vec<String>,
+            unlock_timeout_secs: u64,
+        }
+
+        let legacy = LegacyPayload {
+            device_name: "laptop".into(),
+            device_seed: [7u8; 32],
+            default_vault: None,
+            vault_names: BTreeMap::new(),
+            remote_anchors: BTreeMap::new(),
+            pinned_recovery_rotations: BTreeMap::new(),
+            auto_approve_vaults: vec!["main".into()],
+            unlock_timeout_secs: 900,
+        };
+        let mut buf = Vec::new();
+        ciborium::into_writer(&legacy, &mut buf).unwrap();
+
+        let decoded: DeviceStatePayload = ciborium::from_reader(buf.as_slice()).unwrap();
+        assert_eq!(decoded.device_name, "laptop");
+        assert_eq!(decoded.device_seed, [7u8; 32]);
+        assert!(decoded.peers.is_empty());
+        assert!(decoded.remotes.is_empty());
+        assert!(decoded.listen_addrs.is_empty());
+    }
+
+    #[test]
+    fn remote_config_debug_redacts_token_and_peer_entry_caps_at_8() {
+        let rc = RemoteConfig {
+            url: "https://vault.example".into(),
+            token: "super-secret-bearer-token".into(),
+        };
+        let dbg = format!("{rc:?}");
+        assert!(dbg.contains("https://vault.example"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret-bearer-token"));
+
+        let mut peer = PeerEntry {
+            sign_key: KeyId([1u8; 32]),
+            device_name: "peer-1".into(),
+            addrs: Vec::new(),
+        };
+        for i in 0..10u16 {
+            peer.upsert_addr(PeerAddr {
+                host: format!("10.0.0.{i}"),
+                port: 4000 + i,
+                source: if i == 0 {
+                    AddrSource::Manual
+                } else {
+                    AddrSource::Lan
+                },
+                last_ok_day: Some(100 + u32::from(i)),
+            });
+        }
+        assert_eq!(peer.addrs.len(), 8);
+        assert!(peer.addrs.iter().any(|a| a.host == "10.0.0.0" && a.source == AddrSource::Manual));
+
+        // Upserting existing address with Lan preserves Manual and moves to front.
+        peer.upsert_addr(PeerAddr {
+            host: "10.0.0.0".into(),
+            port: 4000,
+            source: AddrSource::Lan,
+            last_ok_day: Some(200),
+        });
+        assert_eq!(peer.addrs.len(), 8);
+        assert_eq!(peer.addrs[0].host, "10.0.0.0");
+        assert_eq!(peer.addrs[0].source, AddrSource::Manual);
+        assert_eq!(peer.addrs[0].last_ok_day, Some(200));
     }
 }

@@ -116,6 +116,12 @@ impl DeviceIdentity {
         let digest = derive_key_parts(domain, &[message]);
         self.sign_key.sign(&digest).to_bytes()
     }
+
+    /// Plain Ed25519 signature over raw `msg` (no domain hash), used strictly for
+    /// TLS 1.3 `CertificateVerify` without exporting `net_key` private bytes.
+    pub fn net_sign_raw(&self, msg: &[u8]) -> [u8; 64] {
+        self.net_key.sign(msg).to_bytes()
+    }
 }
 
 impl std::fmt::Debug for DeviceIdentity {
@@ -197,5 +203,33 @@ impl std::fmt::Debug for RecoveryRoot {
         f.debug_struct("RecoveryRoot")
             .field("sign_id", &self.sign_id().short_hex())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_sign_raw_verifies_under_net_id_only() {
+        let id = DeviceIdentity::generate();
+        let msg = b"tls-certificate-verify-transcript";
+        let raw_sig = id.net_sign_raw(msg);
+        let sig = Signature::from_bytes(&raw_sig);
+
+        id.net_id()
+            .verifying_key()
+            .unwrap()
+            .verify_strict(msg, &sig)
+            .expect("net_sign_raw must verify under net_id");
+
+        assert!(
+            id.sign_id()
+                .verifying_key()
+                .unwrap()
+                .verify_strict(msg, &sig)
+                .is_err(),
+            "net_sign_raw must NOT verify under sign_id"
+        );
     }
 }

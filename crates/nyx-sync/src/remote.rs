@@ -30,6 +30,9 @@ pub trait BlindObjectStore {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
     fn delete(&mut self, key: &str) -> Result<()>;
+    fn take_quarantined_list_keys(&mut self) -> usize {
+        0
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -497,6 +500,7 @@ pub fn sync_with_remote<R: BlindObjectStore>(
 
     anchor.member_hashes = known_m_wire.into_iter().collect();
     anchor.data_hashes = known_d_wire.into_iter().collect();
+    report.quarantined_objects += remote.take_quarantined_list_keys();
 
     Ok(report)
 }
